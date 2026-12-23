@@ -135,6 +135,12 @@ solve x: (ars - me) {
     (x >> chaos) = (x >> order)
     x != @"Umberto Eco"
 }
+
+# Universal claim across a horizon (∀): reports holds/refuted and ranks
+# Socratic counterexamples by horizon membership × violation severity.
+every x: Religion { x & "personal deity" != () }
+every x: me { spark(x) != () }
+every x: SubGroup { x - SuperTheme = () }
 ```
 
 Inside `{ ... }`, constraints may be separated by newlines and/or `;`; the REPL uses a
@@ -142,6 +148,12 @@ continuation prompt `..> ` until braces balance, and `:load` / `glas play` / `:s
 round-trip multi-line blocks. A horizon (`x: H`) evaluates `H` once, scores all
 eligible symbols and documents against it (without excluding `H`'s own constituent
 documents), and restricts the parallel solver to the qualifying horizon members.
+`every x: H { ... }` is the universal counterpart: it keeps only the core horizon
+(explicit positive-pole constituent documents plus strong semantic members, with a
+small-crystal fallback), checks each member in parallel, and ranks counterexamples
+by `h_score * (0.60 + 0.40 * violation_severity)`. On `✗ refuted`, `_` and `:open 1`
+point at the chief Socratic counterexample; on `✓ holds`, they point at the chief
+supporting witness.
 
 ### Cultivation weights and idempotence
 

@@ -10,7 +10,7 @@ use crate::algebra::{
     Crystal, LawMode, Outcome, ScoredBead, Value, COHERENCE_MIN, TAU_FLOOR,
 };
 use crate::cartridge::CartridgeData;
-use crate::engine::{Engine, RunResult, SolveReport, SymbolKind};
+use crate::engine::{Engine, EveryReport, RunResult, SolveReport, SymbolKind};
 use crate::{GlasError, Result};
 
 struct Paint {
@@ -332,6 +332,105 @@ pub fn render_solve_lines(
     lines
 }
 
+pub fn render_every_lines(
+    report: &EveryReport,
+    law: LawMode,
+    color: bool,
+) -> Vec<String> {
+    let p = Paint { color };
+    let mut lines = Vec::new();
+    let pct = if report.total == 0 {
+        0
+    } else {
+        ((report.held as f32 / report.total as f32) * 100.0).round() as i32
+    };
+    let verdict = if report.counterexamples.is_empty() {
+        "✓ holds"
+    } else {
+        "✗ refuted"
+    };
+    lines.push(p.bold(&format!(
+        "{} · every {}: {}  [held {}/{} ({}%) · {}]",
+        verdict,
+        report.var,
+        report.horizon,
+        report.held,
+        report.total,
+        pct,
+        law.name()
+    )));
+    if !report.counterexamples.is_empty() {
+        lines.push(p.dim("  counterexamples:"));
+        for (i, it) in report.counterexamples.iter().take(4).enumerate() {
+            let title = it
+                .value
+                .witnesses()
+                .first()
+                .map(|w| format!("  \"{}\"", truncate(&w.title, 40)))
+                .unwrap_or_default();
+            let fail = it
+                .failed
+                .as_deref()
+                .map(|f| format!("  fails: {}", truncate(f, 56)))
+                .unwrap_or_default();
+            lines.push(p.dim(&format!(
+                "    #{}  {} = {}   {:.2}{}{}",
+                i + 1,
+                report.var,
+                it.label,
+                it.score,
+                fail,
+                title
+            )));
+        }
+        let holding_summary = if report.holding.is_empty() {
+            "  holding (0): none".to_string()
+        } else {
+            let names: Vec<String> = report
+                .holding
+                .iter()
+                .take(3)
+                .map(|it| format!("{} ({:.2})", it.label, it.score))
+                .collect();
+            format!("  holding ({}): {}", report.held, names.join(", "))
+        };
+        lines.push(p.dim(&holding_summary));
+        lines.push(p.dim(&format!(
+            "  _ = {}  (chief counterexample)",
+            report.winner_label
+        )));
+    } else {
+        lines.push(p.dim("  witnesses:"));
+        for (i, it) in report.holding.iter().take(4).enumerate() {
+            let title = it
+                .value
+                .witnesses()
+                .first()
+                .map(|w| format!("  \"{}\"", truncate(&w.title, 40)))
+                .unwrap_or_default();
+            let alias = it
+                .alias_doc
+                .as_ref()
+                .map(|d| format!("  [@\"{}\"]", d))
+                .unwrap_or_default();
+            lines.push(p.dim(&format!(
+                "    #{}  {} = {}   {:.2}{}{}",
+                i + 1,
+                report.var,
+                it.label,
+                it.score,
+                alias,
+                title
+            )));
+        }
+        lines.push(p.dim(&format!(
+            "  _ = {}  (chief witness)",
+            report.winner_label
+        )));
+    }
+    lines
+}
+
 #[derive(Clone)]
 pub struct Node {
     pub id: usize,
@@ -464,6 +563,17 @@ impl Session {
             }
             RunResult::Solved(report) => {
                 let lines = render_solve_lines(report, self.engine.data(), law, color);
+                self.push_node(
+                    trimmed,
+                    lines.clone(),
+                    Some(report.winner.clone()),
+                    witnesses,
+                    true,
+                );
+                Ok(lines)
+            }
+            RunResult::Every(report) => {
+                let lines = render_every_lines(report, law, color);
                 self.push_node(
                     trimmed,
                     lines.clone(),
@@ -700,6 +810,7 @@ impl Session {
                 "       a += @\"Title\" | a += \"personal note\" | a += X * 2.5 | bridge A, B | solve ...".into(),
                 "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
                 "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
+                "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> = <rubric> · :quit".into(),

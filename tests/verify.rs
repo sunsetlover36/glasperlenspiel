@@ -3230,3 +3230,258 @@ fn patch01_multiline_system_save_load_play_and_accumulation() {
     // Deterministic batch replay handles the multi-line block too.
     run_play(saved.path(), Engine::open(&dir).unwrap(), false).unwrap();
 }
+
+#[test]
+fn patch02_every_universal_hold_and_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("every_hold");
+    let mut items = Vec::new();
+    let t1 = mixture(&[(0, 1.0), (5, 0.5)]);
+    let t2 = mixture(&[(0, 1.0), (5, 0.4), (1, 0.05)]);
+    let t3 = mixture(&[(0, 1.0), (5, 0.6), (2, 0.05)]);
+    let p = unit(5);
+    let add_pair = |items: &mut Vec<NewBead>, dk: &str, title: &str, v: &[f32]| {
+        add_doc(items, dk, title, Some(2000), vec![v.to_vec()]);
+        let neg: Vec<f32> = v.iter().map(|x| -x).collect();
+        add_doc(
+            items,
+            &format!("neg_{}", dk),
+            &format!("Neg {}", title),
+            Some(2001),
+            vec![neg],
+        );
+    };
+    add_pair(&mut items, "team_one", "Team One", &t1);
+    add_pair(&mut items, "team_two", "Team Two", &t2);
+    add_pair(&mut items, "team_three", "Team Three", &t3);
+    add_pair(&mut items, "p_prop", "P", &p);
+    for i in [3usize, 4, 6, 7] {
+        add_pair(
+            &mut items,
+            &format!("bg_{}", i),
+            &format!("BG {}", i),
+            &unit(i),
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let team").unwrap();
+    engine.execute("team += @\"Team One\"").unwrap();
+    engine.execute("team += @\"Team Two\"").unwrap();
+    engine.execute("team += @\"Team Three\"").unwrap();
+
+    let report = match engine
+        .execute("every x: team { x & @\"P\" != () }")
+        .unwrap()
+    {
+        RunResult::Every(r) => r,
+        other => panic!("expected every report, got {:?}", other),
+    };
+    assert_eq!(report.held, 3, "expected 3 holding members: {:?}", report);
+    assert_eq!(report.total, 3);
+    assert!(report.counterexamples.is_empty());
+    assert!(!report.winner_is_counterexample);
+    assert_eq!(report.winner_label, report.holding[0].label);
+    assert_eq!(report.witnesses.len(), 3);
+    assert!(report.witnesses.iter().all(|w| w.doc_key.starts_with("team_")));
+    let last = engine.last_value().expect("every binds _");
+    assert!(matches!(last, Value::Crystal(_)));
+    assert_eq!(engine.last_witnesses().len(), 3);
+}
+
+#[test]
+fn patch02_every_socratic_refutation_and_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("every_refute");
+    let mut items = Vec::new();
+    let r = mixture(&[(0, 0.75), (1, 0.66)]);
+    let b = unit(0);
+    let bridge = mixture(&[(0, 0.03), (1, 0.90), (5, 0.43)]);
+    let peripheral = mixture(&[(0, 0.16 * 0.75), (1, 0.16 * 0.66), (2, 0.987)]);
+    let deity = unit(5);
+    let add_pair = |items: &mut Vec<NewBead>, dk: &str, title: &str, v: &[f32]| {
+        add_doc(items, dk, title, Some(2000), vec![v.to_vec()]);
+        let neg: Vec<f32> = v.iter().map(|x| -x).collect();
+        add_doc(
+            items,
+            &format!("neg_{}", dk),
+            &format!("Neg {}", title),
+            Some(2001),
+            vec![neg],
+        );
+    };
+    add_pair(&mut items, "religion", "Religion", &r);
+    add_pair(&mut items, "buddhism", "Buddhism", &b);
+    add_pair(&mut items, "bridge", "Bridge", &bridge);
+    add_pair(&mut items, "peripheral", "Peripheral", &peripheral);
+    add_pair(&mut items, "deity", "Deity", &deity);
+    for i in [3usize, 4, 6, 7] {
+        add_pair(
+            &mut items,
+            &format!("bg_{}", i),
+            &format!("BG {}", i),
+            &unit(i),
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+
+    // Verify the planted horizon scores and orthogonality directly.
+    let mut engine = Engine::open(&dir).unwrap();
+    let b_doc = eval_crystal(&mut engine, "@\"Buddhism\"");
+    let deity_doc = eval_crystal(&mut engine, "@\"Deity\"");
+    let b_deity = eval_crystal(&mut engine, "@\"Buddhism\" & @\"Deity\"");
+    assert!(b_deity.is_empty(), "buddhism must be orthogonal to Deity in fixture");
+
+    let mut session = Session::new(engine);
+    let lines = session
+        .handle_line(
+            "every x: @\"Religion\" { x & @\"Deity\" != () }",
+            false,
+        )
+        .unwrap();
+    let text = lines.join("\n");
+    assert!(text.contains("✗ refuted"), "expected refuted card: {}", text);
+    assert!(text.contains("buddhism"), "expected buddhism counterexample: {}", text);
+    let report = match session.engine.execute("every x: @\"Religion\" { x & @\"Deity\" != () }").unwrap() {
+        RunResult::Every(r) => r,
+        other => panic!("expected every, got {:?}", other),
+    };
+    assert!(report.held < report.total);
+    let labels: Vec<&str> = report.counterexamples.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels.first().copied(), Some("buddhism"));
+    assert!(!labels.contains(&"peripheral"));
+    assert!(!report.holding.iter().any(|i| i.label == "peripheral"));
+    assert!(report.winner_is_counterexample);
+    assert_eq!(report.winner_label, "buddhism");
+    assert_eq!(report.witnesses[0].doc_key, "buddhism");
+    let open_lines = session.handle_line(":open 1", false).unwrap();
+    let open_text = open_lines.join("\n");
+    assert!(
+        open_text.contains("Buddhism") || open_text.contains("buddhism"),
+        ":open 1 should open buddhism lead bead: {}",
+        open_text
+    );
+    assert!(!b_doc.is_empty() && !deity_doc.is_empty());
+}
+
+#[test]
+fn patch02_every_leibniz_containment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("every_leibniz");
+    let mut items = Vec::new();
+    let theme = unit(0);
+    let outlier = mixture(&[(0, 0.3), (1, 0.9539)]);
+    let add_pair = |items: &mut Vec<NewBead>, dk: &str, title: &str, v: &[f32]| {
+        add_doc(items, dk, title, Some(2000), vec![v.to_vec()]);
+        let neg: Vec<f32> = v.iter().map(|x| -x).collect();
+        add_doc(
+            items,
+            &format!("neg_{}", dk),
+            &format!("Neg {}", title),
+            Some(2001),
+            vec![neg],
+        );
+    };
+    add_pair(&mut items, "super_theme", "SuperTheme", &theme);
+    add_pair(&mut items, "sub_one", "Sub One", &theme);
+    add_pair(&mut items, "sub_two", "Sub Two", &theme);
+    add_pair(&mut items, "sub_outlier", "Sub Outlier", &outlier);
+    for i in [1usize, 2, 3, 4, 5, 6, 7] {
+        add_pair(
+            &mut items,
+            &format!("bg_{}", i),
+            &format!("BG {}", i),
+            &unit(i),
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let SubGroupClean").unwrap();
+    engine.execute("SubGroupClean += @\"Sub One\"").unwrap();
+    engine.execute("SubGroupClean += @\"Sub Two\"").unwrap();
+    let clean = match engine
+        .execute("every x: SubGroupClean { x - @\"SuperTheme\" = () }")
+        .unwrap()
+    {
+        RunResult::Every(r) => r,
+        other => panic!("expected every, got {:?}", other),
+    };
+    assert!(
+        clean.counterexamples.is_empty() && clean.held == clean.total,
+        "clean subgroup should hold: held {}/{} {:?}",
+        clean.held,
+        clean.total,
+        clean.counterexamples.iter().map(|i| &i.label).collect::<Vec<_>>()
+    );
+
+    engine.execute("let SubGroup").unwrap();
+    engine.execute("SubGroup += @\"Sub One\"").unwrap();
+    engine.execute("SubGroup += @\"Sub Two\"").unwrap();
+    engine.execute("SubGroup += @\"Sub Outlier\"").unwrap();
+
+    let refuted = match engine
+        .execute("every x: SubGroup { x - @\"SuperTheme\" = () }")
+        .unwrap()
+    {
+        RunResult::Every(r) => r,
+        other => panic!("expected every, got {:?}", other),
+    };
+    assert!(refuted.held < refuted.total);
+    assert_eq!(refuted.counterexamples.len(), 1);
+    assert_eq!(refuted.counterexamples[0].label, "sub_outlier");
+    assert_eq!(refuted.winner_label, "sub_outlier");
+    assert!(refuted.winner_is_counterexample);
+    assert!(refuted.counterexamples[0]
+        .failed
+        .as_deref()
+        .unwrap_or("")
+        .contains("= ()"));
+}
+
+#[test]
+fn patch02_every_parse_validation_and_save_load_roundtrip() {
+    let err1 = glas::parser::parse_statement("every x { x != () }")
+        .unwrap_err()
+        .to_string();
+    assert!(err1.contains("every requires a horizon domain"), "{}", err1);
+    let err2 = glas::parser::parse_statement("every { x != () }")
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("every requires a horizon domain"), "{}", err2);
+    assert!(glas::parser::parse_statement("every x: @\"Alpha One\" { x != () }").is_ok());
+    assert!(matches!(
+        glas::parser::parse_statement("every x: @\"Alpha One\" { x != () }").unwrap(),
+        glas::ast::Stmt::Every(_)
+    ));
+    assert!(glas::parser::parse_statement("every x: @\"Alpha One\" { x != () } trailing").is_err());
+
+    let (_tmp, dir) = build_general();
+    let block = "every x: @\"Alpha One\" {\n    x != ()\n}";
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let out = session.handle_line(block, false).unwrap();
+    let text = out.join("\n");
+    assert!(text.contains("every x: @\"Alpha One\""), "{}", text);
+    assert!(text.contains("holds") || text.contains("refuted"), "{}", text);
+
+    let saved = tempfile::NamedTempFile::new().unwrap();
+    session
+        .handle_line(&format!(":save {}", saved.path().display()), false)
+        .unwrap();
+    let saved_text = std::fs::read_to_string(saved.path()).unwrap();
+    assert!(saved_text.contains("every x: @\"Alpha One\" {\n"));
+    assert!(saved_text.trim_end().ends_with('}'));
+    let parsed = glas::repl::collect_script_statements(&saved_text);
+    assert!(parsed.iter().any(|(_, s)| s.trim_start().starts_with("every") && s.contains('\n')));
+
+    let mut loaded = Session::new(Engine::open(&dir).unwrap());
+    let load_out = loaded
+        .handle_line(&format!(":load {}", saved.path().display()), false)
+        .unwrap();
+    let load_text = load_out.join("\n");
+    assert!(load_text.contains("every x: @\"Alpha One\""), "{}", load_text);
+    assert!(
+        loaded.nodes.iter().any(|n| n.is_move && n.line.contains('\n')),
+        "loaded multi-line every move should remain in live tree"
+    );
+    run_play(saved.path(), Engine::open(&dir).unwrap(), false).unwrap();
+}

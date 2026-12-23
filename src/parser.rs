@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, Expr, SolveConstraint, SolveKind, SolveSystem, Stmt};
+use crate::ast::{BinOp, EverySystem, Expr, SolveConstraint, SolveKind, SolveSystem, Stmt};
 use crate::{GlasError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -561,7 +561,7 @@ impl Parser {
         }
     }
 
-    fn parse_system(&mut self, var: String, horizon: Option<Expr>) -> Result<SolveSystem> {
+    fn parse_system(&mut self, var: String, horizon: Option<Expr>, verb: &str) -> Result<SolveSystem> {
         self.expect(&Token::LBrace, "'{'")?;
         let mut constraints: Vec<SolveConstraint> = Vec::new();
         loop {
@@ -592,7 +592,8 @@ impl Parser {
                 }
                 other => {
                     return Err(GlasError::msg(format!(
-                        "expected '=' or '!=' in solve constraint, found {:?}",
+                        "expected '=' or '!=' in {} constraint, found {:?}",
+                        verb,
                         other
                     )));
                 }
@@ -606,16 +607,18 @@ impl Parser {
                 }
                 other => {
                     return Err(GlasError::msg(format!(
-                        "expected constraint separator or '}}' in solve system, found {:?}",
+                        "expected constraint separator or '}}' in {} system, found {:?}",
+                        verb,
                         other
                     )));
                 }
             }
         }
         if constraints.is_empty() {
-            return Err(GlasError::msg(
-                "solve system requires at least one constraint inside '{ ... }'",
-            ));
+            return Err(GlasError::msg(format!(
+                "{} system requires at least one constraint inside '{{ ... }}'",
+                verb
+            )));
         }
         if !constraints.iter().any(|c| {
             c.exprs()
@@ -623,8 +626,8 @@ impl Parser {
                 .any(|e| crate::ast::contains_ident(e, &var))
         }) {
             return Err(GlasError::msg(format!(
-                "solve variable '{}' is not used in any system constraint",
-                var
+                "{} variable '{}' is not used in any system constraint",
+                verb, var
             )));
         }
         Ok(SolveSystem {
@@ -644,10 +647,46 @@ impl Parser {
         Ok(Stmt::Solve(SolveKind::System(system)))
     }
 
+    fn every_horizon_error() -> GlasError {
+        GlasError::msg("every requires a horizon domain (e.g. every x: Religion { ... })")
+    }
+
+    fn parse_every(&mut self) -> Result<Stmt> {
+        let var = match self.peek().clone() {
+            Token::Ident(v) => v,
+            _ => return Err(Self::every_horizon_error()),
+        };
+        if self.peek_at(1) != &Token::Colon {
+            return Err(Self::every_horizon_error());
+        }
+        self.next();
+        self.next();
+        let horizon = match self.parse_expr_bp(0) {
+            Ok(h) => h,
+            Err(_) => return Err(Self::every_horizon_error()),
+        };
+        if self.peek() != &Token::LBrace {
+            return Err(Self::every_horizon_error());
+        }
+        let sys = self.parse_system(var, Some(horizon), "every")?;
+        if self.peek() != &Token::Eof {
+            return Err(GlasError::msg(format!(
+                "unexpected trailing token {:?} in every",
+                self.peek()
+            )));
+        }
+        let horizon = sys.horizon.ok_or_else(Self::every_horizon_error)?;
+        Ok(Stmt::Every(EverySystem {
+            var: sys.var,
+            horizon,
+            constraints: sys.constraints,
+        }))
+    }
+
     fn parse_solve(&mut self) -> Result<Stmt> {
         // `solve { ... }` — implicit unknown `x`, no horizon.
         if self.peek() == &Token::LBrace {
-            let system = self.parse_system("x".to_string(), None)?;
+            let system = self.parse_system("x".to_string(), None, "solve")?;
             return self.finish_system(system);
         }
         // `solve <var> { ... }` or `solve <var>: <horizon> { ... }`.
@@ -656,7 +695,7 @@ impl Parser {
         if let Token::Ident(var) = self.peek().clone() {
             if self.peek_at(1) == &Token::LBrace {
                 self.next();
-                let system = self.parse_system(var, None)?;
+                let system = self.parse_system(var, None, "solve")?;
                 return self.finish_system(system);
             }
             if self.peek_at(1) == &Token::Colon {
@@ -666,7 +705,7 @@ impl Parser {
                 let parsed = self.parse_expr_bp(0);
                 if let Ok(horizon) = parsed {
                     if self.peek() == &Token::LBrace {
-                        let system = self.parse_system(var, Some(horizon))?;
+                        let system = self.parse_system(var, Some(horizon), "solve")?;
                         return self.finish_system(system);
                     }
                 }
@@ -822,6 +861,10 @@ impl Parser {
             Token::Ident(kw) if kw == "solve" => {
                 self.next();
                 self.parse_solve()
+            }
+            Token::Ident(kw) if kw == "every" => {
+                self.next();
+                self.parse_every()
             }
             Token::Ident(name)
                 if matches!(self.peek_at(1), Token::PlusEq | Token::MinusEq) =>

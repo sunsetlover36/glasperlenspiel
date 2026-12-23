@@ -218,6 +218,41 @@ pub enum SolveKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct EverySystem {
+    pub var: String,
+    pub horizon: Expr,
+    pub constraints: Vec<SolveConstraint>,
+}
+
+impl EverySystem {
+    pub fn all_exprs(&self) -> Vec<&Expr> {
+        let mut out = Vec::with_capacity(1 + self.constraints.len() * 2);
+        out.push(&self.horizon);
+        for c in &self.constraints {
+            out.extend(c.exprs());
+        }
+        out
+    }
+
+    pub fn uses_var(&self, var: &str) -> bool {
+        self.constraints.iter().any(|c| {
+            c.exprs()
+                .into_iter()
+                .any(|e| contains_ident(e, var))
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        let body = if self.constraints.len() == 1 {
+            self.constraints[0].to_string()
+        } else {
+            format!("{} constraints", self.constraints.len())
+        };
+        format!("{}: {} {{ {} }}", self.var, self.horizon, body)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Let {
         name: String,
@@ -243,6 +278,7 @@ pub enum Stmt {
         b: Expr,
     },
     Solve(SolveKind),
+    Every(EverySystem),
     Expr(Expr),
 }
 

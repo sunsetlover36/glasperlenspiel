@@ -6054,3 +6054,14 @@ fn inspect_items_are_numbered_and_show_openable_urls() {
     assert!(detail.contains("jev_score: 0.123"), "{}", detail);
     assert!(detail.contains("excerpt: Gamma text"), "{}", detail);
 }
+
+#[test]
+fn crawl_title_decodes_percent_encoded_url_segments() {
+    let html = "<html><body><p>Amdahl's law is a formula used to find the maximum improvement possible.</p></body></html>";
+    let article = crawl::extract_html_article(
+        html,
+        "https://en.wikipedia.org/wiki/Amdahl%27s_law",
+    );
+    assert_eq!(article.title, "Amdahl's law");
+    assert_eq!(ingest::slug(&article.title), "amdahl_s_law");
+}

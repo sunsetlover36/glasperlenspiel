@@ -1571,7 +1571,8 @@ fn title_from_url_str(url: &str) -> String {
             .map(|s| s.filter(|x| !x.is_empty()).collect())
             .unwrap_or_default();
         if let Some(last) = segs.last() {
-            let cleaned = last
+            let decoded = percent_decode(last);
+            let cleaned = decoded
                 .trim_end_matches(".html")
                 .trim_end_matches(".htm")
                 .replace(['-', '_'], " ");

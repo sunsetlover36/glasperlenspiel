@@ -1483,6 +1483,17 @@ impl Engine {
         v
     }
 
+    /// Names offered by Tab completion: explicitly defined user symbols
+    /// (including functions) and Jev lenses. Corpus titles are intentionally
+    /// excluded so completion never suggests un-named documents.
+    pub fn completion_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.symbols.keys().cloned().collect();
+        v.extend(self.lenses.keys().cloned());
+        v.sort();
+        v.dedup();
+        v
+    }
+
     pub fn symbol(&self, name: &str) -> Option<&SymbolDef> {
         self.symbols.get(name)
     }

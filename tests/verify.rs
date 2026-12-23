@@ -5432,3 +5432,64 @@ fn steer_trace_labels_include_host_for_short_anchors() {
         "A long readable essay title here [example.org]"
     );
 }
+
+#[test]
+fn tab_completion_only_offers_explicit_symbols() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let plan9_bell_labs = alpha_1").unwrap();
+    engine.execute("let plan9_extra(x) = x").unwrap();
+    let names = engine.completion_names();
+    assert!(names.contains(&"plan9_bell_labs".to_string()));
+    assert!(names.contains(&"plan9_extra".to_string()));
+    assert!(
+        !names.iter().any(|n| n == "alpha_1"),
+        "corpus titles must not be offered: {:?}",
+        names
+    );
+
+    let line = "plan9";
+    let (start, matches) = glas::repl::complete_symbol_prefix(line, line.len(), &names);
+    assert_eq!(start, 0);
+    assert_eq!(
+        matches,
+        vec!["plan9_bell_labs".to_string(), "plan9_extra".to_string()]
+    );
+
+    // Middle of an expression: replace only the partial identifier.
+    let line = "let z = plan9_bell_labs + plan9";
+    let (start, matches) = glas::repl::complete_symbol_prefix(line, line.len(), &names);
+    assert_eq!(&line[start..], "plan9");
+    assert_eq!(matches.len(), 2);
+
+    // Witness references are code and may be followed by a completed symbol.
+    let line = "#1 plan9";
+    let (_, matches) = glas::repl::complete_symbol_prefix(line, line.len(), &names);
+    assert_eq!(matches.len(), 2);
+
+    // No completion inside strings, doc refs, comments, or meta-commands.
+    for line in [
+        "\"plan9",
+        "@\"plan9",
+        "# plan9",
+        "me + plan9 // plan9",
+        ":lens plan9 = \"x\"",
+        "~plan9",
+        "@plan9",
+    ] {
+        let (_, matches) = glas::repl::complete_symbol_prefix(line, line.len(), &names);
+        assert!(
+            matches.is_empty(),
+            "expected no completion for {:?}, got {:?}",
+            line,
+            matches
+        );
+    }
+
+    // Symbols defined after the initial snapshot appear once refreshed.
+    engine.execute("let plan9_late = alpha_1").unwrap();
+    let refreshed = engine.completion_names();
+    let (_, matches) = glas::repl::complete_symbol_prefix("plan9_", 6, &refreshed);
+    assert!(matches.contains(&"plan9_late".to_string()));
+    assert!(matches.contains(&"plan9_bell_labs".to_string()));
+}

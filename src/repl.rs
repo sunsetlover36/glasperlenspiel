@@ -3,10 +3,16 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
-use rustyline::DefaultEditor;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{CompletionType, Config, Context, Editor};
 
 use crate::algebra::{
     Crystal, LawMode, Outcome, ScoredBead, Value, COHERENCE_MIN, TAU_FLOOR,
@@ -184,6 +190,123 @@ pub fn format_kept_inspect_lines(rows: &[serde_json::Value]) -> Vec<String> {
         })
         .collect()
 }
+
+/// True when the cursor sits in code (not inside a string/char literal and
+/// not inside a `#` or `//` comment).
+fn cursor_in_code(before: &str) -> bool {
+    let chars: Vec<char> = before.chars().collect();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '/' => return false,
+            '#' => {
+                if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                    i += 2;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    quote.is_none()
+}
+
+/// Compute identifier completion candidates at byte offset `pos`.
+/// Only explicit names are matched; strings, comments, `@`/`~`/`$`/`#`
+/// reference prefixes and `:` meta-commands never complete.
+/// Returns `(replace_start_byte, sorted_matches)`.
+pub fn complete_symbol_prefix(line: &str, pos: usize, names: &[String]) -> (usize, Vec<String>) {
+    let pos = pos.min(line.len());
+    if !line.is_char_boundary(pos) {
+        return (pos, Vec::new());
+    }
+    let before = &line[..pos];
+    if before.trim_start().starts_with(':') || !cursor_in_code(before) {
+        return (pos, Vec::new());
+    }
+    let mut start = pos;
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let prefix = &line[start..pos];
+    if prefix.is_empty() {
+        return (pos, Vec::new());
+    }
+    if let Some(prev) = before[..start].chars().next_back() {
+        if matches!(prev, '@' | '~' | '$' | '#') {
+            return (pos, Vec::new());
+        }
+    }
+    let mut matches: Vec<String> = names
+        .iter()
+        .filter(|n| n.starts_with(prefix))
+        .cloned()
+        .collect();
+    matches.sort();
+    matches.dedup();
+    (start, matches)
+}
+
+struct GlasHelper {
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+impl Completer for GlasHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let names = match self.names.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return Ok((pos, Vec::new())),
+        };
+        let (start, matches) = complete_symbol_prefix(line, pos, &names);
+        let pairs = matches
+            .into_iter()
+            .map(|name| Pair {
+                display: name.clone(),
+                replacement: name,
+            })
+            .collect();
+        Ok((start, pairs))
+    }
+}
+
+impl rustyline::Helper for GlasHelper {}
+impl Hinter for GlasHelper {
+    type Hint = String;
+}
+impl Highlighter for GlasHelper {}
+impl Validator for GlasHelper {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedAddCommand {
@@ -1951,8 +2074,13 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
     engine.set_interrupt_flag(crate::interrupt::global_flag());
     let mut session = Session::new(engine);
     let color = io::stdout().is_terminal() && env::var("NO_COLOR").is_err();
-    let mut rl = DefaultEditor::new()
-        .map_err(|e| GlasError::msg(format!("failed to start line editor: {}", e)))?;
+    let completion_names = Arc::new(Mutex::new(session.engine.completion_names()));
+    let mut rl: Editor<GlasHelper, DefaultHistory> =
+        Editor::with_config(Config::builder().completion_type(CompletionType::List).build())
+            .map_err(|e| GlasError::msg(format!("failed to start line editor: {}", e)))?;
+    rl.set_helper(Some(GlasHelper {
+        names: completion_names.clone(),
+    }));
     println!(
         "glas — Glasperlenspiel {} cartridge: {} bead(s) · :help for moves",
         session.engine.law.name(),
@@ -1960,6 +2088,9 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
     );
     let mut pending = String::new();
     loop {
+        if let Ok(mut slot) = completion_names.lock() {
+            *slot = session.engine.completion_names();
+        }
         let prompt = if pending.is_empty() {
             session.prompt()
         } else {

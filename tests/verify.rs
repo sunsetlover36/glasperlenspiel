@@ -5748,6 +5748,9 @@ fn why_collects_witness_full_text_and_is_read_only() {
     assert!(system.contains("non-commutative refraction"));
     assert!(system.contains("do not simplify algebraically"));
     assert!(system.contains("established background knowledge"));
+    assert!(system.contains("@\"Title\""));
+    assert!(system.contains("@ 1960..1980"));
+    assert!(system.contains("not `∅` unless"));
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Expression: _"));
     assert!(user.contains("Expanded: _  [= @\"Alpha One\"]"), "expanded context missing: {}", user);
@@ -5864,5 +5867,105 @@ fn why_expands_move_refs_and_symbol_context() {
         user2.contains("symbol `me`") && user2.contains("pole(s)") && user2.contains("stored snapshot"),
         "symbol context missing: {}",
         user2
+    );
+}
+
+#[test]
+fn rotor_shifted_cosine_prevents_orthogonal_saturation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("rotor_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_doc(&mut items, "rot_a", "Rot A", Some(2000), vec![unit(0)]);
+    add_doc(&mut items, "rot_b", "Rot B", Some(2001), vec![unit(1)]);
+    add_doc(&mut items, "rot_c", "Rot C", Some(2002), vec![unit(2)]);
+    let mut distractor = vec![0.0f32; dim()];
+    distractor[1] = 0.15;
+    distractor[2] = 0.15;
+    distractor[3] = 0.95;
+    let distractor = normalize(&distractor);
+    add_doc(
+        &mut items,
+        "rot_noise_1",
+        "Rot Noise 1",
+        Some(2003),
+        vec![distractor.clone()],
+    );
+    add_doc(
+        &mut items,
+        "rot_noise_2",
+        "Rot Noise 2",
+        Some(2004),
+        vec![distractor],
+    );
+    for k in 0..16 {
+        let v = mixture(&[(4 + (k % 4), 1.0)]);
+        add_doc(
+            &mut items,
+            &format!("rot_bg_{k}"),
+            &format!("Rot BG {k}"),
+            Some(1800),
+            vec![v],
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    let res = eval_crystal(&mut engine, "rot_c >> (rot_a : rot_b)");
+    assert!(
+        res.max_score < 0.95,
+        "orthogonal distractor saturating 3CosMul: max_score={}",
+        res.max_score
+    );
+    assert!(
+        res.witnesses.iter().all(|w| w.score < 0.95),
+        "saturated witness: {:?}",
+        res.witnesses.iter().map(|w| (w.doc_key.clone(), w.score)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn time_filter_reanchors_core_for_distinct_eras() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("time_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let old_vec = {
+        let mut v = vec![0.0f32; dim()];
+        v[0] = 1.0;
+        v[1] = 0.8;
+        normalize(&v)
+    };
+    let new_vec = {
+        let mut v = vec![0.0f32; dim()];
+        v[0] = 1.0;
+        v[2] = 0.8;
+        normalize(&v)
+    };
+    add_doc(&mut items, "old_one", "Old One", Some(1960), vec![old_vec.clone()]);
+    add_doc(&mut items, "old_two", "Old Two", Some(1961), vec![old_vec]);
+    add_doc(&mut items, "new_one", "New One", Some(2010), vec![new_vec.clone()]);
+    add_doc(&mut items, "new_two", "New Two", Some(2011), vec![new_vec]);
+    for k in 0..16 {
+        let v = mixture(&[(3 + (k % 5), 1.0)]);
+        add_doc(
+            &mut items,
+            &format!("time_bg_{k}"),
+            &format!("Time BG {k}"),
+            Some(1800),
+            vec![v],
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    let expr = r#"((@"Old One" + @"Old Two" + @"New One" + @"New Two") @ 1960..1978) - ((@"Old One" + @"Old Two" + @"New One" + @"New Two") @ 2005..2025)"#;
+    let res = eval_crystal(&mut engine, expr);
+    assert!(
+        !res.is_empty() && res.max_score > 0.0,
+        "time-slice subtraction collapsed: outcome={:?} max={}",
+        res.outcome,
+        res.max_score
+    );
+    assert!(
+        res.witnesses.iter().any(|w| w.doc_key.starts_with("old_")),
+        "old-era witness missing: {:?}",
+        res.witnesses.iter().map(|w| w.doc_key.clone()).collect::<Vec<_>>()
     );
 }

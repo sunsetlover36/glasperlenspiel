@@ -338,6 +338,58 @@ pub fn crystal_pos_centroid(core: &CrystalCore) -> Option<Vec<f32>> {
     }
 }
 
+/// Weighted positive centroid in centered space, used by Glas-mode rotor transport.
+fn centered_pos_centroid(data: &CartridgeData, core: &CrystalCore) -> Option<Vec<f32>> {
+    let dim = data.dim;
+    if dim == 0 || core.pos.is_empty() {
+        return None;
+    }
+    let mut sum = vec![0.0f32; dim];
+    let mut total_w = 0.0f32;
+    for p in &core.pos {
+        let w = if p.weight.is_finite() && p.weight > 0.0 {
+            p.weight
+        } else {
+            0.0
+        };
+        if w <= 0.0 {
+            continue;
+        }
+        let v = center_and_normalize(&p.vec, &data.corpus_mean);
+        if norm(&v) <= 1e-9 {
+            continue;
+        }
+        for d in 0..dim.min(v.len()) {
+            sum[d] += v[d] * w;
+        }
+        total_w += w;
+    }
+    if total_w <= 0.0 || norm(&sum) <= 1e-9 {
+        None
+    } else {
+        Some(normalize(&sum))
+    }
+}
+
+fn centered_pole_basis(core: &CrystalCore, mean: &[f32], max: usize) -> Vec<Vec<f32>> {
+    let mut vecs = Vec::new();
+    for p in &core.pos {
+        let w = if p.weight.is_finite() && p.weight > 0.0 {
+            p.weight
+        } else {
+            0.0
+        };
+        if w <= 0.0 {
+            continue;
+        }
+        let v = center_and_normalize(&p.vec, mean);
+        if norm(&v) > 1e-6 {
+            vecs.push(v);
+        }
+    }
+    orthonormal_basis_from_vectors(&vecs, max)
+}
+
 /// Parent documents explicitly named by a crystal's positive/negative vectors.
 /// Witnesses are *related* documents, not inputs, so they are not excluded
 /// from downstream horizons.
@@ -2019,7 +2071,7 @@ pub fn shuffle_rotor(
         }
     }
     let mut core = CrystalCore::default();
-    core.excluded_docs = BTreeSet::new();
+    core.excluded_docs = exclude.clone();
     core.year = c.core.year;
 
     if mode == LawMode::Naive {
@@ -2047,19 +2099,19 @@ pub fn shuffle_rotor(
         return materialize_core(data, &core, mode);
     }
 
-    let a_hat = match crystal_pos_centroid(&rotor.from.core) {
+    let a_hat = match centered_pos_centroid(data, &rotor.from.core) {
         Some(v) => v,
         None => return empty_crystal(data, mode),
     };
-    let b_hat = match crystal_pos_centroid(&rotor.to.core) {
+    let b_hat = match centered_pos_centroid(data, &rotor.to.core) {
         Some(v) => v,
         None => return empty_crystal(data, mode),
     };
-    let c_hat = match crystal_pos_centroid(&c.core) {
+    let c_hat = match centered_pos_centroid(data, &c.core) {
         Some(v) => v,
         None => return empty_crystal(data, mode),
     };
-    let basis_a = orthonormal_basis(&rotor.from.core.pos, 6);
+    let basis_a = centered_pole_basis(&rotor.from.core, &data.corpus_mean, 6);
     let c_perp = match project_orthogonal(&c_hat, &basis_a) {
         Some(v) => v,
         None => return empty_crystal(data, mode),
@@ -2085,17 +2137,20 @@ pub fn shuffle_rotor(
         if exclude.contains(&bead.doc_key) {
             continue;
         }
+        if !allowed_by_core(bead, &c.core) {
+            continue;
+        }
         if is_unreferenced_note_any(
             bead,
             &[&rotor.from.core, &rotor.to.core, &c.core],
         ) {
             continue;
         }
-        let u = data.vector(i);
-        let cos_a = dot(u, &a_hat).max(0.0);
-        let cos_b = dot(u, &b_hat).max(0.0);
-        let cos_c = dot(u, &c_hat).max(0.0);
-        let cos_t = dot(u, &target).max(0.0);
+        let u = data.centered_vector(i);
+        let cos_a = ((1.0 + dot(u, &a_hat).clamp(-1.0, 1.0)) * 0.5).max(0.0);
+        let cos_b = ((1.0 + dot(u, &b_hat).clamp(-1.0, 1.0)) * 0.5).max(0.0);
+        let cos_c = ((1.0 + dot(u, &c_hat).clamp(-1.0, 1.0)) * 0.5).max(0.0);
+        let cos_t = ((1.0 + dot(u, &target).clamp(-1.0, 1.0)) * 0.5).max(0.0);
         scores[i] = ((cos_b * cos_c / (cos_a + 1e-3)) * cos_t).min(1.0);
     }
     top_core_pos_from_scores(data, &scores, &mut core, 6);
@@ -2312,7 +2367,25 @@ pub fn time_filter(
         }
         None => Some((lo, hi)),
     };
-    materialize(data, &core, mode, c.override_scores.as_deref(), c.is_probe)
+    let mut mat = materialize(data, &core, mode, c.override_scores.as_deref(), c.is_probe);
+    if !mat.witnesses.is_empty() {
+        let mut new_pos = Vec::new();
+        for w in mat.witnesses.iter().take(6) {
+            if w.bead_id < data.len() {
+                new_pos.push(WeightedVec {
+                    vec: data.vector(w.bead_id).to_vec(),
+                    weight: 1.0,
+                    doc_key: Some(w.doc_key.clone()),
+                });
+            }
+        }
+        if !new_pos.is_empty() {
+            mat.core.pos = new_pos;
+            mat.core.year = core.year;
+            mat.core.neg = core.neg.clone();
+        }
+    }
+    mat
 }
 
 pub fn probe(data: &CartridgeData, a: &Crystal, mode: LawMode) -> Crystal {

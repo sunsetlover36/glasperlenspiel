@@ -1,4 +1,7 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use glas::algebra::{
     self, dot, materialize_core, normalize, Crystal, CrystalCore, LawMode, Outcome, Value,
@@ -9,6 +12,7 @@ use glas::engine::{Engine, RunResult};
 use glas::ingest;
 use glas::jev;
 use glas::parser::parse_expr_str;
+use glas::prepare::{self, ChatCompleter, JevScorer, PrepareOptions};
 use glas::repl::{run_play, Session};
 
 fn dim() -> usize {
@@ -4030,4 +4034,341 @@ fn patch05_lens_requires_quoted_rubric_literal() {
         err.to_string(),
         "usage: :lens <name> [@ <seed expr>] = \"<rubric>\""
     );
+}
+
+struct PrepareFakeLlm {
+    responses: Mutex<VecDeque<String>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+impl PrepareFakeLlm {
+    fn new(responses: Vec<String>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into_iter().collect()),
+            prompts: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ChatCompleter for PrepareFakeLlm {
+    fn complete(&self, _system: &str, user: &str) -> glas::Result<String> {
+        self.prompts.lock().unwrap().push(user.to_string());
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| glas::GlasError::msg("fake LLM ran out of responses"))
+    }
+}
+
+struct PrepareFakeJev {
+    model: String,
+    scores: HashMap<String, f32>,
+    calls: AtomicUsize,
+    seen: Mutex<Vec<(String, String, String)>>,
+}
+
+impl PrepareFakeJev {
+    fn new(scores: HashMap<String, f32>) -> Self {
+        Self {
+            model: "jev-latest".to_string(),
+            scores,
+            calls: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl JevScorer for PrepareFakeJev {
+    fn score(&self, title: &str, text: &str, rubric: &str) -> glas::Result<f32> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .unwrap()
+            .push((title.to_string(), text.to_string(), rubric.to_string()));
+        self.scores
+            .get(title)
+            .copied()
+            .ok_or_else(|| glas::GlasError::msg(format!("fake Jev has no score for '{}'", title)))
+    }
+
+    fn model(&self) -> String {
+        self.model.clone()
+    }
+}
+
+fn with_empty_embedding_keys<T>(f: impl FnOnce() -> T) -> T {
+    let old_or = std::env::var("OPENROUTER_API_KEY").ok();
+    let old_oa = std::env::var("OPENAI_API_KEY").ok();
+    std::env::remove_var("OPENROUTER_API_KEY");
+    std::env::remove_var("OPENAI_API_KEY");
+    let out = f();
+    match old_or {
+        Some(v) => std::env::set_var("OPENROUTER_API_KEY", v),
+        None => std::env::remove_var("OPENROUTER_API_KEY"),
+    }
+    match old_oa {
+        Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+        None => std::env::remove_var("OPENAI_API_KEY"),
+    }
+    out
+}
+
+fn prepare_opts(out: PathBuf) -> PrepareOptions {
+    PrepareOptions {
+        out,
+        rejected_out: None,
+        cartridge: None,
+        skip_existing: true,
+        jev_gate: false,
+        rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
+        min_score: 0.35,
+    }
+}
+
+fn prepare_block(label: &str, repeats: usize) -> String {
+    format!(
+        "{} starts here. {}",
+        label,
+        "alpha beta gamma delta ".repeat(repeats)
+    )
+    .trim_end()
+    .to_string()
+}
+
+#[test]
+fn prepare_preserves_verbatim_text_and_rejects_junk_blocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("raw.txt");
+    let block1 = prepare_block("First kept passage", 12);
+    let block2 = "BUY NOW FREE SHIPPING NAVIGATION JUNK".to_string();
+    let block3 = prepare_block("Second kept passage", 12);
+    std::fs::write(
+        &input,
+        format!("{}\n\n\n{}\n\n\n{}", block1, block2, block3),
+    )
+    .unwrap();
+    let response = r#"{"documents":[{"start_block":1,"end_block":3,"title":"Verbatim Essay","year":2020,"section":"Intro","junk_blocks":[2],"mentions":[]}]}"#.to_string();
+    let llm = PrepareFakeLlm::new(vec![response]);
+    let out = tmp.path().join("clean.jsonl");
+    let opts = prepare_opts(out.clone());
+    let summary = prepare::prepare_path_with_clients(&input, &opts, &llm, None).unwrap();
+    assert_eq!(summary.kept_docs, 1);
+    assert_eq!(summary.kept_chunks, 1);
+
+    let clean = std::fs::read_to_string(&out).unwrap();
+    let row: serde_json::Value = serde_json::from_str(clean.lines().next().unwrap()).unwrap();
+    assert_eq!(row["doc_key"], "verbatim_essay");
+    assert_eq!(row["title"], "Verbatim Essay");
+    assert_eq!(row["section"], "Intro");
+    assert_eq!(row["year"], 2020);
+    let full = row["full_text"].as_str().unwrap();
+    assert_eq!(full, format!("{}\n\n{}", block1, block3), "kept prose must be verbatim");
+    assert!(!full.contains(&block2), "junk block must be removed");
+
+    let rejected_path = PathBuf::from(format!("{}.rejected.jsonl", out.display()));
+    let rejected = std::fs::read_to_string(&rejected_path).unwrap();
+    let rej_row: serde_json::Value =
+        serde_json::from_str(rejected.lines().next().unwrap()).unwrap();
+    assert_eq!(rej_row["reason"], "junk_boilerplate");
+    assert_eq!(rej_row["full_text"], block2);
+
+    let prompts = llm.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("[1]"));
+    assert!(prompts[0].contains("[2]"));
+    assert!(prompts[0].contains("[3]"));
+}
+
+#[test]
+fn prepare_resolves_mentions_into_batch_and_existing_cartridge_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cart_dir = tmp.path().join("cart");
+    let mut existing_items = Vec::new();
+    add_doc(
+        &mut existing_items,
+        "existing_target",
+        "Existing Target",
+        Some(1990),
+        vec![vec![1.0; ingest::LOCAL_DIM]],
+    );
+    Cartridge::create(&cart_dir, &existing_items, &[]).unwrap();
+
+    let input = tmp.path().join("raw.txt");
+    let block_a = prepare_block("Doc A body", 16);
+    let block_b = prepare_block("Doc B body", 16);
+    std::fs::write(&input, format!("{}\n\n\n{}", block_a, block_b)).unwrap();
+    let response = r#"{"documents":[{"start_block":1,"end_block":1,"title":"Doc A","year":null,"section":"","junk_blocks":[],"mentions":["Doc B","Existing Target"]},{"start_block":2,"end_block":2,"title":"Doc B","year":null,"section":"","junk_blocks":[],"mentions":["Existing Target"]}]}"#.to_string();
+    let llm = PrepareFakeLlm::new(vec![response]);
+    let out = tmp.path().join("clean.jsonl");
+    let mut opts = prepare_opts(out.clone());
+    opts.cartridge = Some(cart_dir.clone());
+    let summary = prepare::prepare_path_with_clients(&input, &opts, &llm, None).unwrap();
+    assert_eq!(summary.kept_docs, 2);
+    assert_eq!(summary.links_resolved, 3);
+
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let row_a = rows.iter().find(|r| r["doc_key"] == "doc_a").unwrap();
+    let links_a: Vec<&str> = row_a["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(links_a.contains(&"doc_b"), "{:?}", links_a);
+    assert!(links_a.contains(&"existing_target"), "{:?}", links_a);
+    let row_b = rows.iter().find(|r| r["doc_key"] == "doc_b").unwrap();
+    let links_b: Vec<&str> = row_b["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(links_b, vec!["existing_target"]);
+
+    let inserted = with_empty_embedding_keys(|| ingest::ingest_path(&out, &cart_dir, None)).unwrap();
+    assert_eq!(inserted, rows.len());
+    let reopened = Cartridge::open(&cart_dir).unwrap();
+    let data = &reopened.data;
+    let lead_a = data.centroids["doc_a"].bead_ids[0];
+    let lead_b = data.centroids["doc_b"].bead_ids[0];
+    let lead_existing = data.centroids["existing_target"].bead_ids[0];
+    let out_a = data.out_links(lead_a);
+    let out_b = data.out_links(lead_b);
+    assert!(out_a.iter().any(|l| l.to_id == lead_b));
+    assert!(out_a.iter().any(|l| l.to_id == lead_existing));
+    assert!(out_b.iter().any(|l| l.to_id == lead_existing));
+}
+
+#[test]
+fn prepare_jev_gate_scores_once_per_document_caches_and_rejects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("raw.txt");
+    let good = format!(
+        "Gated Doc body. {}",
+        "gamma delta epsilon zeta ".repeat(85)
+    );
+    let bad = prepare_block("Rejected Doc body", 12);
+    std::fs::write(&input, format!("{}\n\n\n{}", good, bad)).unwrap();
+    let response = r#"{"documents":[{"start_block":1,"end_block":1,"title":"Gated Doc","year":null,"section":"","junk_blocks":[],"mentions":[]},{"start_block":2,"end_block":2,"title":"Rejected Doc","year":null,"section":"","junk_blocks":[],"mentions":[]}]}"#.to_string();
+    let mut scores = HashMap::new();
+    scores.insert("Gated Doc".to_string(), 0.9f32);
+    scores.insert("Rejected Doc".to_string(), 0.1f32);
+
+    let llm = PrepareFakeLlm::new(vec![response.clone()]);
+    let jev = PrepareFakeJev::new(scores.clone());
+    let out = tmp.path().join("clean.jsonl");
+    let mut opts = prepare_opts(out.clone());
+    opts.jev_gate = true;
+    opts.rubric = "quality essay".to_string();
+    opts.min_score = 0.35;
+    let summary =
+        prepare::prepare_path_with_clients(&input, &opts, &llm, Some(&jev)).unwrap();
+    assert_eq!(summary.kept_docs, 1);
+    assert!(summary.kept_chunks >= 2, "350-word doc should chunk into multiple beads");
+    assert_eq!(summary.jev_fetched, 2);
+    assert_eq!(summary.jev_cache_hits, 0);
+    assert_eq!(jev.calls.load(Ordering::SeqCst), 2, "one Jev call per document, not per chunk");
+
+    let seen = jev.seen.lock().unwrap();
+    let good_call = seen.iter().find(|(t, _, _)| t == "Gated Doc").unwrap();
+    assert!(good_call.1.starts_with("Gated Doc\n\n"));
+    assert!(good_call.1.contains("Gated Doc body."));
+    assert!(good_call.1.split_whitespace().count() <= 285);
+
+    let clean = std::fs::read_to_string(&out).unwrap();
+    let clean_rows: Vec<serde_json::Value> =
+        clean.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(clean_rows.iter().all(|r| r["title"] == "Gated Doc"));
+    assert!(clean_rows.len() >= 2);
+
+    let rej_path = PathBuf::from(format!("{}.rejected.jsonl", out.display()));
+    let rejected = std::fs::read_to_string(&rej_path).unwrap();
+    let rej_rows: Vec<serde_json::Value> =
+        rejected.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let r = rej_rows
+        .iter()
+        .find(|r| r["title"] == "Rejected Doc")
+        .expect("Jev-rejected doc must be present");
+    assert_eq!(r["reason"], "jev_below_threshold");
+    assert!((r["jev_score"].as_f64().unwrap() - 0.1).abs() < 1e-5);
+
+    // Second run in the same directory must reuse prepare_cache.sqlite.
+    let llm2 = PrepareFakeLlm::new(vec![response]);
+    let jev2 = PrepareFakeJev::new(scores);
+    let out2 = tmp.path().join("clean2.jsonl");
+    let mut opts2 = opts.clone();
+    opts2.out = out2;
+    let summary2 =
+        prepare::prepare_path_with_clients(&input, &opts2, &llm2, Some(&jev2)).unwrap();
+    assert_eq!(jev2.calls.load(Ordering::SeqCst), 0, "cached Jev scores must not re-bill");
+    assert_eq!(summary2.jev_cache_hits, 2);
+    assert_eq!(summary2.jev_fetched, 0);
+    assert_eq!(summary2.kept_docs, 1);
+}
+
+#[test]
+fn ingest_skips_existing_doc_keys_and_keeps_new_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cart_dir = tmp.path().join("cart");
+    let mut existing = Vec::new();
+    add_doc(
+        &mut existing,
+        "doc_a",
+        "Doc A",
+        Some(2000),
+        vec![vec![1.0; ingest::LOCAL_DIM]],
+    );
+    Cartridge::create(&cart_dir, &existing, &[]).unwrap();
+
+    let clean = tmp.path().join("clean.jsonl");
+    let rows = vec![
+        serde_json::json!({
+            "doc_key": "doc_a", "title": "Doc A", "section": "Lead", "year": 2000,
+            "source_url": "file://a", "snippet": "old a", "full_text": "old existing doc a text",
+            "links": []
+        }),
+        serde_json::json!({
+            "doc_key": "doc_b", "title": "Doc B", "section": "Lead", "year": 2001,
+            "source_url": "file://b", "snippet": "b1", "full_text": "new doc b first chunk text",
+            "links": ["Doc A"]
+        }),
+        serde_json::json!({
+            "doc_key": "doc_b", "title": "Doc B", "section": "Second", "year": 2001,
+            "source_url": "file://b", "snippet": "b2", "full_text": "new doc b second chunk text",
+            "links": ["Doc A"]
+        }),
+    ];
+    std::fs::write(
+        &clean,
+        rows.iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let inserted = with_empty_embedding_keys(|| ingest::ingest_path(&clean, &cart_dir, None)).unwrap();
+    assert_eq!(inserted, 2, "only doc_b's two chunks should be ingested");
+    let reopened = Cartridge::open(&cart_dir).unwrap();
+    assert_eq!(reopened.data.doc_bead_ids("doc_a").len(), 1);
+    assert_eq!(reopened.data.doc_bead_ids("doc_b").len(), 2);
+    let lead_b = reopened.data.centroids["doc_b"].bead_ids[0];
+    let lead_a = reopened.data.centroids["doc_a"].bead_ids[0];
+    assert!(reopened
+        .data
+        .out_links(lead_b)
+        .iter()
+        .any(|l| l.to_id == lead_a));
+
+    let inserted_again =
+        with_empty_embedding_keys(|| ingest::ingest_path(&clean, &cart_dir, None)).unwrap();
+    assert_eq!(inserted_again, 0, "all existing doc_keys must be skipped");
+    let reopened2 = Cartridge::open(&cart_dir).unwrap();
+    assert_eq!(reopened2.data.len(), reopened.data.len());
 }

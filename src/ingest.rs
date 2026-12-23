@@ -148,7 +148,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn extract_year(text: &str) -> Option<i32> {
+pub(crate) fn extract_year(text: &str) -> Option<i32> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
@@ -1195,7 +1195,8 @@ fn parse_jsonl_file(path: &Path, raw: &mut Vec<RawBead>, doc_links: &mut Vec<(St
         if let Some(links) = val.get("links").and_then(|v| v.as_array()) {
             let targets: Vec<String> = links
                 .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
                 .collect();
             if !targets.is_empty() {
                 doc_links.push((doc_key.clone(), targets));
@@ -1320,7 +1321,33 @@ fn parse_json_array_file(path: &Path, raw: &mut Vec<RawBead>, _doc_links: &mut V
     Ok(())
 }
 
+fn normalize_ref(s: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
 pub fn ingest_path(path: &Path, cartridge_dir: &Path, limit: Option<usize>) -> Result<usize> {
+    ingest_path_with_options(path, cartridge_dir, limit, false)
+}
+
+pub fn ingest_path_with_options(
+    path: &Path,
+    cartridge_dir: &Path,
+    limit: Option<usize>,
+    allow_duplicates: bool,
+) -> Result<usize> {
     let mut files = Vec::new();
     collect_files(path, &mut files)?;
     if files.is_empty() {
@@ -1343,17 +1370,49 @@ pub fn ingest_path(path: &Path, cartridge_dir: &Path, limit: Option<usize>) -> R
             _ => parse_text_doc(f, &mut raw, &mut doc_links)?,
         }
     }
-    if let Some(lim) = limit {
-        if raw.len() > lim {
-            raw.truncate(lim);
-        }
-    }
-
     let existing = if cartridge_dir.join("meta.sqlite").exists() {
         Some(Cartridge::open(cartridge_dir)?)
     } else {
         None
     };
+    if let Some(c) = &existing {
+        if !allow_duplicates {
+            let existing_keys: std::collections::HashSet<String> = c
+                .data
+                .centroid_order
+                .iter()
+                .map(|dk| dk.to_lowercase())
+                .collect();
+            let mut kept = Vec::with_capacity(raw.len());
+            let mut skipped_beads = 0usize;
+            let mut skipped_docs = std::collections::BTreeSet::new();
+            for r in raw.into_iter() {
+                if existing_keys.contains(&r.doc_key.to_lowercase()) {
+                    skipped_beads += 1;
+                    skipped_docs.insert(r.doc_key.clone());
+                } else {
+                    kept.push(r);
+                }
+            }
+            raw = kept;
+            if skipped_beads > 0 {
+                eprintln!(
+                    "[ingest] skipped {} chunk(s) from {} existing doc_key(s)",
+                    skipped_beads,
+                    skipped_docs.len()
+                );
+            }
+        }
+    }
+    if raw.is_empty() {
+        eprintln!("[ingest] nothing new to ingest");
+        return Ok(0);
+    }
+    if let Some(lim) = limit {
+        if raw.len() > lim {
+            raw.truncate(lim);
+        }
+    }
     let existing_dim = existing.as_ref().map(|c| c.data.dim).unwrap_or(0);
     fs::create_dir_all(cartridge_dir)?;
 
@@ -1412,41 +1471,60 @@ pub fn ingest_path(path: &Path, cartridge_dir: &Path, limit: Option<usize>) -> R
     let base_id = existing.as_ref().map(|c| c.data.len()).unwrap_or(0);
     // Map known doc_keys to their lead bead id.
     let mut lead_id: HashMap<String, usize> = HashMap::new();
+    let mut ref_to_doc: HashMap<String, String> = HashMap::new();
     if let Some(c) = &existing {
         for dk in &c.data.centroid_order {
             if let Some(ids) = c.data.centroids.get(dk) {
                 if let Some(first) = ids.bead_ids.first() {
                     lead_id.insert(dk.clone(), *first);
+                    ref_to_doc
+                        .entry(normalize_ref(dk))
+                        .or_insert_with(|| dk.clone());
+                    if let Some(b) = c.data.beads.get(*first) {
+                        ref_to_doc
+                            .entry(normalize_ref(&b.title))
+                            .or_insert_with(|| dk.clone());
+                    }
                 }
             }
         }
     }
     for (idx, r) in raw.iter().enumerate() {
         lead_id.entry(r.doc_key.clone()).or_insert(base_id + idx);
+        ref_to_doc
+            .entry(normalize_ref(&r.doc_key))
+            .or_insert_with(|| r.doc_key.clone());
+        ref_to_doc
+            .entry(normalize_ref(&r.title))
+            .or_insert_with(|| r.doc_key.clone());
     }
 
     let mut links = Vec::new();
+    let mut seen_links: std::collections::BTreeSet<(usize, usize)> =
+        std::collections::BTreeSet::new();
     for (src_doc, targets) in &doc_links {
         let from_id = match lead_id.get(src_doc) {
             Some(id) => *id,
             None => continue,
         };
         for target in targets {
-            let target_key = slug(target);
-            let to_id = lead_id
-                .get(target)
-                .or_else(|| lead_id.get(&target_key))
+            let norm = normalize_ref(target);
+            let to_id = ref_to_doc
+                .get(&norm)
+                .and_then(|dk| lead_id.get(dk).copied())
+                .or_else(|| lead_id.get(target).copied())
                 .or_else(|| {
-                    existing
-                        .as_ref()
-                        .and_then(|c| c.data.resolve_title(target))
-                        .and_then(|dk| lead_id.get(&dk))
+                    existing.as_ref().and_then(|c| {
+                        c.data
+                            .resolve_title(target)
+                            .and_then(|dk| lead_id.get(&dk).copied())
+                    })
                 });
             if let Some(to) = to_id {
-                if *to != from_id {
+                if to != from_id && seen_links.insert((from_id, to)) {
                     links.push(NewLink {
                         from_id,
-                        to_id: *to,
+                        to_id: to,
                         kind: "wikilink".to_string(),
                     });
                 }

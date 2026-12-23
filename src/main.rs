@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use glas::algebra::Value;
 use glas::engine::Engine;
 use glas::ingest;
+use glas::prepare;
 use glas::repl;
 
 #[derive(Parser, Debug)]
@@ -43,6 +44,29 @@ enum Commands {
         #[arg(long, default_value_t = glas::ingest::DEFAULT_SAMPLING_SEED)]
         sampling_seed: u64,
     },
+    /// Stage 1: structurally annotate raw text with an LLM, optionally Jev-gate, and emit clean .jsonl
+    Prepare {
+        /// Raw .txt/.md file, directory of files, or .jsonl
+        path: PathBuf,
+        /// Clean .jsonl output ready for `glas ingest`
+        #[arg(long)]
+        out: PathBuf,
+        /// Rejected records JSONL (defaults to <out>.rejected.jsonl)
+        #[arg(long)]
+        rejected_out: Option<PathBuf>,
+        /// Skip documents whose doc_key already exists in the target cartridge
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        skip_existing: bool,
+        /// Run Typesafe Jev quality gate once per document
+        #[arg(long, default_value_t = false)]
+        jev_gate: bool,
+        /// Jev gate rubric
+        #[arg(long, default_value = glas::prepare::DEFAULT_JEV_RUBRIC)]
+        rubric: String,
+        /// Minimum Jev score to keep a document
+        #[arg(long, default_value_t = 0.35)]
+        min_score: f32,
+    },
     /// Import local .md/.txt directories or .jsonl files into a cartridge
     Ingest {
         /// File or directory to ingest
@@ -50,6 +74,9 @@ enum Commands {
         /// Optional maximum number of new beads
         #[arg(long)]
         limit: Option<usize>,
+        /// Ingest chunks even when their doc_key already exists in the cartridge
+        #[arg(long, default_value_t = false)]
+        allow_duplicates: bool,
     },
     /// Deterministically replay a .glas file
     Play {
@@ -95,8 +122,46 @@ fn main() {
                 out.display()
             );
         }),
-        Some(Commands::Ingest { path, limit }) => {
-            ingest::ingest_path(&path, &cli.cartridge, limit).map(|n| {
+        Some(Commands::Prepare {
+            path,
+            out,
+            rejected_out,
+            skip_existing,
+            jev_gate,
+            rubric,
+            min_score,
+        }) => {
+            let opts = prepare::PrepareOptions {
+                out,
+                rejected_out,
+                cartridge: Some(cli.cartridge.clone()),
+                skip_existing,
+                jev_gate,
+                rubric,
+                min_score,
+            };
+            prepare::prepare_path(&path, &opts).map(|summary| {
+                eprintln!(
+                    "[prepare] done: {} doc(s), {} chunk(s), {} rejected, {} link(s)",
+                    summary.kept_docs,
+                    summary.kept_chunks,
+                    summary.rejected,
+                    summary.links_resolved
+                );
+            })
+        }
+        Some(Commands::Ingest {
+            path,
+            limit,
+            allow_duplicates,
+        }) => {
+            ingest::ingest_path_with_options(
+                &path,
+                &cli.cartridge,
+                limit,
+                allow_duplicates,
+            )
+            .map(|n| {
                 eprintln!(
                     "ingested {} bead(s) into {}",
                     n,

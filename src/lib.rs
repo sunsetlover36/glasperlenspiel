@@ -6,6 +6,7 @@ pub mod ingest;
 pub mod interrupt;
 pub mod jev;
 pub mod parser;
+pub mod prepare;
 pub mod repl;
 
 use std::fmt;

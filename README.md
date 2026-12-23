@@ -35,12 +35,26 @@ GLAS_WIKI_BACKOFF_MAX_MS=120000
 GLAS_WIKI_TIMEOUT_SECS=30
 ```
 
-Or build an offline cartridge from local Markdown / text / JSONL:
+Or build a cartridge from local Markdown / text / JSONL in two stages:
 
 ```sh
-glas ingest ./notes --cartridge ./cartridges/notes
-# JSONL rows may carry precomputed "vector"/"embedding" arrays; without an
-# embedding key local ingest falls back to deterministic hashed embeddings.
+# Stage 1 — structural LLM annotation only (never rewrites prose) + optional Jev gate
+OPENROUTER_API_KEY=... JEV_API_KEY=... glas prepare ./raw-notes \
+  --out ./prepared/clean.jsonl \
+  --cartridge ./cartridges/canon \
+  --jev-gate \
+  --rubric "Substantive essay or primary cultural artifact, not boilerplate" \
+  --min-score 0.35
+# Model defaults to deepseek/deepseek-v4.1-flash-1214; override with GLAS_PREPARE_MODEL.
+# Rejected junk/boilerplate/existing/Jev-gated items go to <out>.rejected.jsonl
+# (override with --rejected-out). Mentions resolve to batch + cartridge links.
+# Jev scores are cached in prepare_cache.sqlite next to --out.
+
+# Stage 2 — deterministic embedding + import (no generative LLM calls)
+OPENROUTER_API_KEY=... glas ingest ./prepared/clean.jsonl --cartridge ./cartridges/canon
+# Existing doc_keys are skipped unless --allow-duplicates is passed.
+# JSONL links/mentions resolve inside the batch and against existing meta.sqlite.
+# Without embedding credentials local ingest uses deterministic hashed fallback.
 ```
 
 Compile a calibrated Typesafe Jev lens (`jev-latest`) once; its probabilities are cached in `meta.sqlite` and then work offline as a first-class crystal:

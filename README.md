@@ -316,6 +316,9 @@ which links to follow. Jev page-gating remains active when a Jev key exists in e
 Staging outputs and shared caches live under `<cartridge>/staging/` (`staged.jsonl`,
 `rejected.jsonl`, `crawl_cache.sqlite`, `prepare_cache.sqlite`). Without `-y`, `:add`/`:crawl`
 prints a preview and asks `Ingest N chunk(s) from M doc(s) into <cartridge>? [Y/n/inspect]`.
+Type `inspect` to see numbered `K1..` kept documents and `R1..` rejected items with source URLs;
+while inspecting, `open K1` / `open R2` launches the URL in the system browser and `show K1` / `show R2`
+prints the full staged metadata and excerpt without opening a browser. `y`/`n` completes or cancels.
 On acceptance the new beads are ingested and the active cartridge is hot-reloaded in place:
 the move tree, symbols, `_`, and law mode stay intact, and loaded lens score vectors extend with
 `NaN` for the new beads so `scored/total` coverage remains honest. `:load` replays remain a

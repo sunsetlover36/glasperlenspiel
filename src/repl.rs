@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -301,6 +302,190 @@ pub fn format_kept_inspect_lines(rows: &[serde_json::Value]) -> Vec<String> {
             format!("  keep  {}  ({}) · {} chunk(s)", title, doc_key, chunks)
         })
         .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectItem {
+    pub id: String,
+    pub kept: bool,
+    pub title: String,
+    pub doc_key: String,
+    pub source_url: String,
+    pub chunks: usize,
+    pub reason: Option<String>,
+    pub jev_score: Option<f64>,
+    pub excerpt: String,
+}
+
+pub fn build_inspect_items(
+    kept_rows: &[serde_json::Value],
+    rejected_rows: &[serde_json::Value],
+) -> Vec<InspectItem> {
+    let mut items: Vec<InspectItem> = Vec::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    for row in kept_rows {
+        let doc_key = row
+            .get("doc_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let title = row
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let key = (doc_key.clone(), title.clone());
+        if let Some(&i) = index.get(&key) {
+            items[i].chunks += 1;
+            continue;
+        }
+        let source_url = row
+            .get("source_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let excerpt = row
+            .get("snippet")
+            .and_then(|v| v.as_str())
+            .or_else(|| row.get("full_text").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        index.insert(key, items.len());
+        items.push(InspectItem {
+            id: String::new(),
+            kept: true,
+            title,
+            doc_key,
+            source_url,
+            chunks: 1,
+            reason: None,
+            jev_score: None,
+            excerpt,
+        });
+    }
+    let mut k = 0usize;
+    for item in items.iter_mut() {
+        k += 1;
+        item.id = format!("K{}", k);
+    }
+    for (idx, row) in rejected_rows.iter().enumerate() {
+        let title = row
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let doc_key = row
+            .get("doc_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let source_url = row
+            .get("source_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let reason = row
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let jev_score = row.get("jev_score").and_then(|v| v.as_f64());
+        let excerpt = row
+            .get("full_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        items.push(InspectItem {
+            id: format!("R{}", idx + 1),
+            kept: false,
+            title,
+            doc_key,
+            source_url,
+            chunks: 0,
+            reason,
+            jev_score,
+            excerpt,
+        });
+    }
+    items
+}
+
+pub fn format_inspect_lines(items: &[InspectItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| {
+            let url = if item.source_url.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", item.source_url)
+            };
+            if item.kept {
+                format!(
+                    "  {}  keep  {}  ({}) · {} chunk(s){}",
+                    item.id, item.title, item.doc_key, item.chunks, url
+                )
+            } else {
+                let reason = item.reason.as_deref().unwrap_or("?");
+                let score = item
+                    .jev_score
+                    .map(|s| format!(" jev={:.3}", s))
+                    .unwrap_or_default();
+                format!(
+                    "  {}  reject  {}  ({}{}){}",
+                    item.id, item.title, reason, score, url
+                )
+            }
+        })
+        .collect()
+}
+
+pub fn inspect_item_detail_lines(item: &InspectItem) -> Vec<String> {
+    let mut out = vec![format!(
+        "  [{}] {}  {}",
+        item.id,
+        if item.kept { "keep" } else { "reject" },
+        item.title
+    )];
+    if !item.doc_key.is_empty() {
+        out.push(format!("    doc_key: {}", item.doc_key));
+    }
+    out.push(format!(
+        "    source_url: {}",
+        if item.source_url.is_empty() {
+            "(none)"
+        } else {
+            &item.source_url
+        }
+    ));
+    if item.kept {
+        out.push(format!("    chunks: {}", item.chunks));
+    } else {
+        if let Some(reason) = &item.reason {
+            out.push(format!("    reason: {}", reason));
+        }
+        if let Some(score) = item.jev_score {
+            out.push(format!("    jev_score: {:.3}", score));
+        }
+    }
+    if !item.excerpt.trim().is_empty() {
+        let excerpt = one_line(&item.excerpt);
+        out.push(format!("    excerpt: {}", truncate(&excerpt, 600)));
+    }
+    out
+}
+
+fn open_url_in_browser(url: &str) -> Result<()> {
+    if url.trim().is_empty() {
+        return Err(GlasError::msg("item has no source URL"));
+    }
+    #[cfg(target_os = "macos")]
+    let child = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let child = Command::new("cmd").args(["/C", "start", ""]).arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let child = Command::new("xdg-open").arg(url).spawn();
+    child.map(|_| ()).map_err(|e| {
+        GlasError::msg(format!("failed to open browser for {}: {}", url, e))
+    })
 }
 
 /// True when the cursor sits in code (not inside a string/char literal and
@@ -1768,23 +1953,16 @@ impl Session {
             return Ok(lines);
         }
 
+        let keep_rows = crawl::parse_rejected_rows(&out_path).unwrap_or_default();
+        let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
+        let inspect_items = build_inspect_items(&keep_rows, &rejected_rows);
         let inspect_lines = || -> Vec<String> {
             let mut out = vec![p.bold(&format!(
                 "inspect: staged {} doc(s) / {} chunk(s)",
                 kept_docs, kept_chunks
             ))];
-            let keep_rows = crawl::parse_rejected_rows(&out_path).unwrap_or_default();
-            out.extend(format_kept_inspect_lines(&keep_rows));
-            for row in crawl::parse_rejected_rows(&rejected_path).unwrap_or_default() {
-                let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("?");
-                let reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
-                let score = row
-                    .get("jev_score")
-                    .and_then(|v| v.as_f64())
-                    .map(|s| format!(" jev={:.3}", s))
-                    .unwrap_or_default();
-                out.push(format!("  reject {}  ({}{})", title, reason, score));
-            }
+            out.extend(format_inspect_lines(&inspect_items));
+            out.push(p.dim("  (commands: open K1|R2 · show K1|R2 · y · n)"));
             out
         };
 
@@ -1824,7 +2002,9 @@ impl Session {
             let _ = io::stdout().flush();
             let mut answer = String::new();
             io::stdin().read_line(&mut answer)?;
-            match answer.trim().to_ascii_lowercase().as_str() {
+            let trimmed_answer = answer.trim();
+            let lower_answer = trimmed_answer.to_ascii_lowercase();
+            match lower_answer.as_str() {
                 "" | "y" | "yes" => return do_ingest(),
                 "n" | "no" => return Ok(vec![p.dim("cancelled")]),
                 "i" | "inspect" => {
@@ -1835,7 +2015,42 @@ impl Session {
                     handle.flush()?;
                 }
                 _ => {
-                    println!("please answer y, n, or inspect");
+                    let mut parts = trimmed_answer.splitn(2, char::is_whitespace);
+                    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+                    let target_id = parts.next().unwrap_or("").trim();
+                    if matches!(cmd.as_str(), "open" | "o" | "show" | "s") {
+                        if target_id.is_empty() {
+                            println!("usage: open K1|R2 or show K1|R2");
+                            continue;
+                        }
+                        let Some(item) = inspect_items
+                            .iter()
+                            .find(|it| it.id.eq_ignore_ascii_case(target_id))
+                        else {
+                            println!(
+                                "unknown inspect item '{}' (use K1..K{} or R1..R{})",
+                                target_id,
+                                inspect_items.iter().filter(|it| it.kept).count(),
+                                inspect_items.iter().filter(|it| !it.kept).count()
+                            );
+                            continue;
+                        };
+                        if matches!(cmd.as_str(), "open" | "o") {
+                            println!("opening {}  {}", item.id, item.source_url);
+                            let _ = io::stdout().flush();
+                            if let Err(e) = open_url_in_browser(&item.source_url) {
+                                println!("{}", e);
+                            }
+                        } else {
+                            let mut handle = io::stdout().lock();
+                            for l in inspect_item_detail_lines(item) {
+                                writeln!(handle, "{}", l)?;
+                            }
+                            handle.flush()?;
+                        }
+                    } else {
+                        println!("please answer y, n, inspect, open K1|R2, or show K1|R2");
+                    }
                 }
             }
         }

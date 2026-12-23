@@ -5993,3 +5993,64 @@ fn repl_add_accepts_rubric_and_min_score() {
     assert!(glas::repl::parse_add_command(r#"https://example.com --rubric """#).is_err());
     assert!(glas::repl::parse_add_command(r#"https://example.com --rubric "" "#).is_err());
 }
+
+#[test]
+fn inspect_items_are_numbered_and_show_openable_urls() {
+    use serde_json::json;
+    let kept = vec![
+        json!({
+            "doc_key": "alpha",
+            "title": "Alpha Essay",
+            "source_url": "https://example.com/alpha",
+            "snippet": "Alpha lead",
+            "full_text": "Alpha lead text"
+        }),
+        json!({
+            "doc_key": "alpha",
+            "title": "Alpha Essay",
+            "source_url": "https://example.com/alpha",
+            "snippet": "Alpha second chunk",
+            "full_text": "Alpha second chunk"
+        }),
+        json!({
+            "doc_key": "beta",
+            "title": "Beta Essay",
+            "source_url": "https://example.com/beta",
+            "snippet": "Beta lead",
+            "full_text": "Beta lead text"
+        }),
+    ];
+    let rejected = vec![json!({
+        "doc_key": "gamma",
+        "title": "Gamma Junk",
+        "reason": "jev_below_threshold",
+        "jev_score": 0.123,
+        "source_url": "https://example.com/gamma",
+        "full_text": "Gamma text"
+    })];
+    let items = glas::repl::build_inspect_items(&kept, &rejected);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].id, "K1");
+    assert_eq!(items[0].doc_key, "alpha");
+    assert_eq!(items[0].chunks, 2);
+    assert_eq!(items[1].id, "K2");
+    assert_eq!(items[1].doc_key, "beta");
+    assert_eq!(items[2].id, "R1");
+    assert!(!items[2].kept);
+    assert_eq!(items[2].reason.as_deref(), Some("jev_below_threshold"));
+
+    let lines = glas::repl::format_inspect_lines(&items).join("\n");
+    assert!(lines.contains("K1  keep  Alpha Essay"), "{}", lines);
+    assert!(lines.contains("https://example.com/alpha"), "{}", lines);
+    assert!(lines.contains("K2  keep  Beta Essay"), "{}", lines);
+    assert!(lines.contains("R1  reject  Gamma Junk"), "{}", lines);
+    assert!(lines.contains("jev=0.123"), "{}", lines);
+    assert!(lines.contains("https://example.com/gamma"), "{}", lines);
+
+    let detail = glas::repl::inspect_item_detail_lines(&items[2]).join("\n");
+    assert!(detail.contains("[R1] reject  Gamma Junk"), "{}", detail);
+    assert!(detail.contains("source_url: https://example.com/gamma"), "{}", detail);
+    assert!(detail.contains("reason: jev_below_threshold"), "{}", detail);
+    assert!(detail.contains("jev_score: 0.123"), "{}", detail);
+    assert!(detail.contains("excerpt: Gamma text"), "{}", detail);
+}

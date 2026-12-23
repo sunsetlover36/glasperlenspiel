@@ -1190,6 +1190,19 @@ fn materialize_with_floor(
     is_probe: bool,
     floor: f32,
 ) -> Crystal {
+    materialize_with_floor_inner(data, core, mode, override_scores, is_probe, floor, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_with_floor_inner(
+    data: &CartridgeData,
+    core: &CrystalCore,
+    mode: LawMode,
+    override_scores: Option<&[f32]>,
+    is_probe: bool,
+    floor: f32,
+    allow_single: bool,
+) -> Crystal {
     let naive_centroid = if mode == LawMode::Naive && override_scores.is_none() {
         crystal_centroid(core)
     } else {
@@ -1360,7 +1373,10 @@ fn materialize_with_floor(
         }
     } else if n_distinct == 0 || max_score < floor {
         Outcome::Empty { max_score }
-    } else if max_score >= TAU_NAMED && n_distinct >= 2 && coherence >= COHERENCE_MIN {
+    } else if max_score >= TAU_NAMED
+        && (n_distinct >= 2 || allow_single)
+        && (coherence >= COHERENCE_MIN || allow_single)
+    {
         Outcome::Named {
             title: witnesses
                 .first()
@@ -1369,7 +1385,7 @@ fn materialize_with_floor(
             fit: max_score,
             coherence,
         }
-    } else if n_distinct >= 2 && coherence >= COHERENCE_MIN {
+    } else if (n_distinct >= 2 || allow_single) && (coherence >= COHERENCE_MIN || allow_single) {
         Outcome::Unnamed {
             fit: max_score,
             coherence,
@@ -2172,19 +2188,25 @@ pub fn shuffle_links(
     }
     target_ids.sort_unstable();
     target_ids.dedup();
+    // Never return the source document(s) itself: `p9 >> links` must not
+    // surface `Plan 9` through a self-link or a link from constituent docs.
+    let mut excluded_docs = a.core.excluded_docs.clone();
+    for dk in crystal_doc_keys(a) {
+        excluded_docs.insert(dk);
+    }
     let mut scores = vec![0.0f32; n];
     for &i in &target_ids {
-        if i < n {
+        if i < n && !excluded_docs.contains(&data.beads[i].doc_key) {
             scores[i] = score_crystal_mode(a, data, i, mode);
         }
     }
     let mut core = CrystalCore::default();
-    core.excluded_docs = a.core.excluded_docs.clone();
+    core.excluded_docs = excluded_docs;
     core.year = a.core.year;
     top_core_pos_from_scores(data, &scores, &mut core, 6);
     // Graph links are an explicitly restricted target set; use the gentler
     // centered resonance floor so weak-but-real links remain inspectable.
-    materialize_with_floor(data, &core, mode, Some(&scores), false, TAU_MIN)
+    materialize_with_floor_inner(data, &core, mode, Some(&scores), false, TAU_MIN, true)
 }
 
 pub fn shuffle_unknown(data: &CartridgeData, a: &Crystal, mode: LawMode) -> Crystal {

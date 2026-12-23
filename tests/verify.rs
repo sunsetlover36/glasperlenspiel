@@ -5269,6 +5269,13 @@ fn shuffle_links_finds_lead_bead_links_when_nonlead_chunk_is_witness() {
         "origin_doc_2",
         "Origin Doc Two",
         Some(2002),
+        vec![linked.clone()],
+    );
+    add_doc(
+        &mut items,
+        "backlink_doc",
+        "Backlink Doc",
+        Some(2003),
         vec![linked],
     );
     let target_lead = items
@@ -5286,6 +5293,10 @@ fn shuffle_links_finds_lead_bead_links_when_nonlead_chunk_is_witness() {
     let origin2_lead = items
         .iter()
         .position(|b| b.doc_key == "origin_doc_2")
+        .unwrap();
+    let backlink_lead = items
+        .iter()
+        .position(|b| b.doc_key == "backlink_doc")
         .unwrap();
     let links = vec![
         NewLink {
@@ -5305,6 +5316,16 @@ fn shuffle_links_finds_lead_bead_links_when_nonlead_chunk_is_witness() {
         },
         NewLink {
             from_id: origin2_lead,
+            to_id: 0,
+            kind: "wikilink".to_string(),
+        },
+        NewLink {
+            from_id: backlink_lead,
+            to_id: 0,
+            kind: "wikilink".to_string(),
+        },
+        NewLink {
+            from_id: 0,
             to_id: 0,
             kind: "wikilink".to_string(),
         },
@@ -5335,10 +5356,26 @@ fn shuffle_links_finds_lead_bead_links_when_nonlead_chunk_is_witness() {
             .map(|w| w.doc_key.clone())
             .collect::<Vec<_>>()
     );
+    assert!(
+        out.witnesses.iter().all(|w| w.doc_key != "hub_doc" && w.doc_key != "origin_doc"),
+        ">> links must exclude source doc_keys; got {:?}",
+        out.witnesses
+            .iter()
+            .map(|w| w.doc_key.clone())
+            .collect::<Vec<_>>()
+    );
     let back = eval_crystal(&mut engine, "(hub_doc + origin_doc) >> ~links");
     assert!(
-        back.witnesses.iter().any(|w| w.doc_key == "origin_doc"),
+        back.witnesses.iter().any(|w| w.doc_key == "backlink_doc"),
         "incoming links must be found via doc expansion; got {:?}",
+        back.witnesses
+            .iter()
+            .map(|w| w.doc_key.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        back.witnesses.iter().all(|w| w.doc_key != "hub_doc" && w.doc_key != "origin_doc"),
+        ">> ~links must exclude source doc_keys; got {:?}",
         back.witnesses
             .iter()
             .map(|w| w.doc_key.clone())
@@ -5708,6 +5745,8 @@ fn why_collects_witness_full_text_and_is_read_only() {
     let system = fake.last_system.lock().unwrap().clone();
     assert!(system.contains("Never greet"));
     assert!(system.contains("3-5"));
+    assert!(system.contains("non-commutative refraction"));
+    assert!(system.contains("do not simplify algebraically"));
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Expression: _"));
     assert!(user.contains("Question: why this passage?"));
@@ -5740,4 +5779,49 @@ fn why_collects_witness_full_text_and_is_read_only() {
         .join("\n");
     assert!(empty.contains("nothing to explain"));
     assert_eq!(fake2.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn bare_and_quoted_titles_never_match_passage_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("canon_body_only");
+    let mut body_only: Vec<NewBead> = Vec::new();
+    add_doc(
+        &mut body_only,
+        "vegetarianism",
+        "What Is Vegetarianism?",
+        Some(1886),
+        vec![unit(0)],
+    );
+    // The old fuzzy resolver fell through to snippet/full_text and silently
+    // bound the missing bare/quoted title "Socrates" to this document.
+    body_only[0].snippet = "Socrates is discussed in this vegetarianism overview.".to_string();
+    body_only[0].full_text =
+        "What Is Vegetarianism? passage mentioning Socrates, Plato, and tofu.".to_string();
+    Cartridge::create(&dir, &body_only, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    assert!(engine.data().resolve_title("Socrates").is_none());
+    assert!(engine.data().resolve_doc_title("Socrates").is_none());
+    let bare_err = engine.execute("Socrates").unwrap_err().to_string();
+    assert!(
+        bare_err.contains("unknown symbol or title 'Socrates'"),
+        "bare missing title must error honestly; got: {}",
+        bare_err
+    );
+    let doc_err = engine.execute("@\"Socrates\"").unwrap_err().to_string();
+    assert!(
+        doc_err.contains("no bead/document matches title 'Socrates'"),
+        "quoted missing doc must error honestly; got: {}",
+        doc_err
+    );
+    // Exact and title-prefix quoted references still resolve cleanly.
+    assert_eq!(
+        engine.data().resolve_doc_title("What Is Vegetarianism?").as_deref(),
+        Some("vegetarianism")
+    );
+    assert_eq!(
+        engine.data().resolve_doc_title("What Is Veget").as_deref(),
+        Some("vegetarianism")
+    );
 }

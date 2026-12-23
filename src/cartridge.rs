@@ -126,41 +126,74 @@ impl CartridgeData {
             .unwrap_or(&[])
     }
 
+    /// Normalize a lookup query for title/doc_key comparison without touching
+    /// passage text. Collapse whitespace and lowercase; punctuation stays
+    /// significant so missing titles cannot silently match unrelated works.
+    fn normalize_lookup(query: &str) -> String {
+        query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+
+    /// Exact title or doc_key lookup only. Used for bare identifiers so an
+    /// unknown name such as `Socrates` never silently binds to the first
+    /// passage that happens to mention it in snippet/full_text.
     pub fn resolve_title(&self, query: &str) -> Option<String> {
-        let norm = query.trim().to_lowercase();
+        let norm = Self::normalize_lookup(query);
         if norm.is_empty() {
             return None;
         }
         for b in &self.beads {
-            if b.doc_key.to_lowercase() == norm || b.title.to_lowercase() == norm {
-                return Some(b.doc_key.clone());
-            }
-        }
-        let mut best: Option<(usize, String)> = None;
-        for b in &self.beads {
-            let t = b.title.to_lowercase();
-            let d = b.doc_key.to_lowercase();
-            let matches = t.contains(&norm)
-                || d.contains(&norm)
-                || (t.len() >= 3 && norm.contains(&t));
-            if matches {
-                let score = t.len().abs_diff(norm.len()) + d.len().abs_diff(norm.len());
-                if best.as_ref().map_or(true, |(s, _)| score < *s) {
-                    best = Some((score, b.doc_key.clone()));
-                }
-            }
-        }
-        if let Some((_, d)) = best {
-            return Some(d);
-        }
-        for b in &self.beads {
-            if b.snippet.to_lowercase().contains(&norm)
-                || b.full_text.to_lowercase().contains(&norm)
+            if Self::normalize_lookup(&b.doc_key) == norm
+                || Self::normalize_lookup(&b.title) == norm
             {
                 return Some(b.doc_key.clone());
             }
         }
         None
+    }
+
+    /// Explicit document lookup for `@"..."` (and cultivation helpers):
+    /// exact title/doc_key first, then deterministic title/doc_key prefix
+    /// match (handles a missing closing parenthesis). Never searches snippets
+    /// or full_text.
+    pub fn resolve_doc_title(&self, query: &str) -> Option<String> {
+        if let Some(dk) = self.resolve_title(query) {
+            return Some(dk);
+        }
+        let norm = Self::normalize_lookup(query);
+        if norm.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, String, String)> = None;
+        for b in &self.beads {
+            let title = Self::normalize_lookup(&b.title);
+            let dk_norm = Self::normalize_lookup(&b.doc_key);
+            let title_match = title.starts_with(&norm);
+            let dk_match = dk_norm.starts_with(&norm);
+            if !(title_match || dk_match) {
+                continue;
+            }
+            let diff = if title_match {
+                title.len().saturating_sub(norm.len())
+            } else {
+                dk_norm.len().saturating_sub(norm.len())
+            };
+            let title_cand = b.title.clone();
+            let dk_cand = b.doc_key.clone();
+            let better = match &best {
+                None => true,
+                Some((bd, bt, bdk)) => {
+                    diff < *bd || (diff == *bd && (&title_cand, &dk_cand) < (bt, bdk))
+                }
+            };
+            if better {
+                best = Some((diff, title_cand, dk_cand));
+            }
+        }
+        best.map(|(_, _, dk)| dk)
     }
 
     /// Append a note bead to an in-memory overlay without writing SQLite or
@@ -1107,6 +1140,10 @@ impl Cartridge {
 
     pub fn resolve_title(&self, query: &str) -> Option<String> {
         self.data.resolve_title(query)
+    }
+
+    pub fn resolve_doc_title(&self, query: &str) -> Option<String> {
+        self.data.resolve_doc_title(query)
     }
 }
 

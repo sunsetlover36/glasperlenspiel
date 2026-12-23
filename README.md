@@ -164,8 +164,8 @@ Meta-commands (they do not consume moves):
 ## Moves
 
 ```text
-Solaris                  # bare identifier: symbols, lenses, then corpus titles
-@"Solaris (1972 film)"   # explicit corpus document reference
+Solaris                  # bare identifier: symbols, lenses, then exact title/doc_key only
+@"Solaris (1972 film)"   # explicit corpus document reference (exact/prefix title/doc_key)
 "Solaris"                # arbitrary natural-language text literal
 
 "Personal craft"         # plain quotes are always arbitrary text
@@ -177,8 +177,8 @@ A + B          # constellation sum
 A - B          # orthogonal rejection
 A & B          # harmonic resonance
 A >> B         # non-commutative refraction through B's horizon
-A >> links     # outgoing wikilinks/citations
-A >> ~links    # incoming backlinks
+A >> links     # outgoing wikilinks/citations (source doc excluded)
+A >> ~links    # incoming backlinks (source doc excluded)
 A : B          # rotor (directed structural transition)
 C >> (A : B)   # rotor transport; A : B :: C : ? desugars to this
 A @ 1960..1975 # time slice (also @"Douglas Engelbart" @ 1960..1975)
@@ -234,6 +234,10 @@ a category, cap 300, outlier-resistant cutoff), checks each member in parallel, 
 ranks counterexamples by `sqrt(h_score) * (0.35 + 0.65 * violation_severity)`. On
 `✗ refuted`, `_` and `:open 1` point at the chief Socratic counterexample; on `✓ holds`,
 they point at the chief supporting witness.
+
+Bare identifiers never search passage `snippet`/`full_text`; an unknown name such as
+`Socrates` errors honestly instead of silently resolving to a passage that mentions it.
+Prefer `@"Title"` for explicit documents and `"text"` for arbitrary text.
 
 Move references `%N` and `%N#K` resolve against the active branch's move history
 (matching the `01>`, `02>`, ... prompt numbers), not global history: after `:goto` or

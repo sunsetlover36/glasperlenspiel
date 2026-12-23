@@ -2970,13 +2970,13 @@ impl Engine {
             }
         }
         for s in doc_refs {
-            if let Some(dk) = self.data().resolve_title(&s) {
+            if let Some(dk) = self.data().resolve_doc_title(&s) {
                 docs.insert(dk);
             }
         }
         if self.legacy_strings {
             for s in texts {
-                if let Some(dk) = self.data().resolve_title(&s) {
+                if let Some(dk) = self.data().resolve_doc_title(&s) {
                     docs.insert(dk);
                 }
             }
@@ -3009,7 +3009,7 @@ impl Engine {
             ast::collect_idents(e, &mut idents);
         }
         for s in doc_refs {
-            if let Some(dk) = self.data().resolve_title(&s) {
+            if let Some(dk) = self.data().resolve_doc_title(&s) {
                 if dk.starts_with("note:") {
                     notes.insert(dk);
                 }
@@ -3314,7 +3314,7 @@ impl Engine {
         }
         let mut const_docs = HashMap::new();
         for title in doc_titles {
-            if let Some(dk) = self.data().resolve_title(&title) {
+            if let Some(dk) = self.data().resolve_doc_title(&title) {
                 if !const_docs.contains_key(&dk) {
                     let crystal = algebra::doc_crystal(self.data(), &dk, self.law);
                     const_docs.insert(dk, crystal);
@@ -4356,7 +4356,7 @@ impl Engine {
                 SolveKind::OpSearch { .. } | SolveKind::System(_) => {}
             }
             for title in doc_titles {
-                if let Some(dk) = self.data().resolve_title(&title) {
+                if let Some(dk) = self.data().resolve_doc_title(&title) {
                     if !const_docs.contains_key(&dk) {
                         let crystal =
                             algebra::doc_crystal(self.data(), &dk, self.law);
@@ -4554,7 +4554,7 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
     match expr {
         Expr::Ident(name) => eval_ident(ctx, name),
         Expr::Doc(s) => {
-            if let Some(dk) = ctx.data.resolve_title(s) {
+            if let Some(dk) = ctx.data.resolve_doc_title(s) {
                 if let Some(c) = ctx.const_docs.and_then(|m| m.get(&dk)) {
                     return Ok(Value::Crystal(c.clone()));
                 }
@@ -4568,7 +4568,7 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
         }
         Expr::Str(s) => {
             if ctx.legacy_strings {
-                if let Some(dk) = ctx.data.resolve_title(s) {
+                if let Some(dk) = ctx.data.resolve_doc_title(s) {
                     return Ok(Value::Crystal(algebra::doc_crystal(ctx.data, &dk, ctx.law)));
                 }
                 return Err(GlasError::msg(format!(

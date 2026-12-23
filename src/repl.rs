@@ -14,6 +14,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor};
 
+use crate::ast::Expr;
 use crate::algebra::{
     Crystal, LawMode, Outcome, ScoredBead, Value, COHERENCE_MIN, TAU_FLOOR,
 };
@@ -1091,17 +1092,51 @@ struct WhyPassage {
 #[derive(Debug, Clone)]
 struct PreparedWhy {
     expr_source: String,
+    expanded_expr: Option<String>,
+    context_notes: Vec<String>,
     question: Option<String>,
     passages: Vec<WhyPassage>,
 }
 
-const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Ground every claim strictly in the supplied passages and expression structure; do not invent outside facts or citations. Respect glas algebra semantics: `>>` is non-commutative refraction (spirit A through matter B), not multiplication; `-` removes/subtracts a direction, not arithmetic cancellation, so expressions do not simplify algebraically to one operand (e.g. (A >> B) - B is not A); `+` merges directional cones; `&` is harmonic resonance; `()`/`∅` is silence; `@` slices time; `?` probes uncertainty. If an operand does not appear in the supplied witnesses, say so plainly instead of inventing a link. When no question is supplied, output only 3-5 concise bullet points (each starting with '- ') explaining the concrete conceptual connection or contrast. When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
+const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Write clear, natural prose like a sharp encyclopedia editor, not a telegraphic chain of keywords. Explain two things: (1) the single concrete theme or structural bridge linking the retrieved passages; (2) how that theme connects to the operands and operations in the expression. Respect glas algebra semantics: `>>` means \"A viewed through B\" (non-commutative refraction), not multiplication; `-` means removing B's direction, not arithmetic cancellation, so expressions do not simplify algebraically to one operand (e.g. (A >> B) - B is not A); `+` means combining directional cones; `&` means shared intersection/harmonic resonance; `()`/`∅` is silence; `@` slices time; `?` probes uncertainty. You may use basic established background knowledge about named operands (for example who Socrates or TempleOS is) strictly to explain why the retrieved passages surfaced; keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Do not complain that an operand name or `_` does not literally appear in a passage snippet unless the question specifically asks about literal presence. When no question is supplied, output only 3-4 concise bullet points (each starting with '- '). When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
 
 fn truncate_words(text: &str, max_words: usize) -> String {
     text.split_whitespace()
         .take(max_words)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn why_collect_meta(
+    expr: &Expr,
+    idents: &mut Vec<String>,
+    move_refs: &mut Vec<(usize, Option<usize>)>,
+    has_underscore: &mut bool,
+) {
+    match expr {
+        Expr::Underscore => *has_underscore = true,
+        Expr::Ident(name) => idents.push(name.clone()),
+        Expr::Call { name, args } => {
+            idents.push(name.clone());
+            for a in args {
+                why_collect_meta(a, idents, move_refs, has_underscore);
+            }
+        }
+        Expr::MoveRef(n) => move_refs.push((*n, None)),
+        Expr::MoveWitnessRef(n, k) => move_refs.push((*n, Some(*k))),
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            why_collect_meta(e, idents, move_refs, has_underscore);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            why_collect_meta(lhs, idents, move_refs, has_underscore);
+            why_collect_meta(rhs, idents, move_refs, has_underscore);
+        }
+        _ => {}
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub struct Session {
@@ -1776,15 +1811,179 @@ impl Session {
         }
     }
 
+    fn why_latest_move_line(&self) -> Option<String> {
+        self.path_to_current()
+            .into_iter()
+            .rev()
+            .find(|id| self.nodes[*id].is_move)
+            .map(|id| one_line(&self.nodes[id].line))
+    }
+
+    fn why_move_context(&self) -> BTreeMap<usize, (String, Vec<ScoredBead>)> {
+        let mut map = BTreeMap::new();
+        let mut move_no = 0usize;
+        for id in self.path_to_current() {
+            let node = &self.nodes[id];
+            if node.is_move {
+                move_no += 1;
+                map.insert(
+                    move_no,
+                    (one_line(&node.line), node.witnesses.clone()),
+                );
+            }
+        }
+        map
+    }
+
+    fn why_symbol_line(&self, name: &str) -> Option<String> {
+        let sym = self.engine.symbol(name)?;
+        let mut parts: Vec<String> = Vec::new();
+        let kind = match &sym.kind {
+            SymbolKind::PolesOnly => "poles-only",
+            SymbolKind::Snapshot(_) => "snapshot",
+            SymbolKind::Function { live: true, .. } => "live function",
+            SymbolKind::Function { .. } => "function",
+        };
+        if let Some(src) = &sym.source {
+            let compact = one_line(src);
+            if compact.starts_with("snap:") {
+                parts.push("stored snapshot".to_string());
+            } else if compact.chars().count() <= 240 {
+                parts.push(format!("source: {}", compact));
+            } else {
+                parts.push(format!("definition ({} chars)", compact.chars().count()));
+            }
+        }
+        let poles = self.engine.poles_for(name);
+        if !poles.is_empty() {
+            let data = self.engine.data();
+            let mut samples = Vec::new();
+            for p in poles.iter().take(4) {
+                if p.bead_id < data.len() {
+                    let title = &data.bead(p.bead_id).title;
+                    samples.push(format!(
+                        "{} \"{}\" (w={:.2})",
+                        if p.polarity >= 0 { "+" } else { "-" },
+                        title,
+                        p.weight
+                    ));
+                }
+            }
+            parts.push(format!("{} pole(s): {}", poles.len(), samples.join(", ")));
+        } else if let SymbolKind::Snapshot(core) = &sym.kind {
+            let data = self.engine.data();
+            let all: Vec<(i8, f32, Option<&str>)> = core
+                .pos
+                .iter()
+                .map(|p| (1, p.weight, p.doc_key.as_deref()))
+                .chain(core.neg.iter().map(|p| (-1, p.weight, p.doc_key.as_deref())))
+                .collect();
+            if !all.is_empty() {
+                let samples: Vec<String> = all
+                    .iter()
+                    .take(4)
+                    .map(|(sign, weight, dk)| {
+                        let title = dk
+                            .and_then(|d| data.centroids.get(d))
+                            .and_then(|c| c.bead_ids.first())
+                            .map(|&id| data.bead(id).title.as_str())
+                            .or(*dk)
+                            .unwrap_or("(anonymous)");
+                        format!(
+                            "{} \"{}\" (w={:.2})",
+                            if *sign >= 0 { "+" } else { "-" },
+                            title,
+                            weight
+                        )
+                    })
+                    .collect();
+                parts.push(format!("{} pole(s): {}", all.len(), samples.join(", ")));
+            }
+        }
+        if parts.is_empty() {
+            parts.push(kind.to_string());
+        } else {
+            parts.insert(0, kind.to_string());
+        }
+        Some(format!("symbol `{}` ({}) — {}", name, kind, parts.join("; ")))
+    }
+
+    fn why_expression_context(
+        &self,
+        expr_source: &str,
+        expr: &Expr,
+    ) -> (Option<String>, Vec<String>) {
+        let mut idents = Vec::new();
+        let mut move_refs = Vec::new();
+        let mut has_underscore = false;
+        why_collect_meta(expr, &mut idents, &mut move_refs, &mut has_underscore);
+        let latest_line = self.why_latest_move_line();
+        let expanded_expr = if expr_source.trim() == "_" {
+            latest_line
+                .as_ref()
+                .map(|line| format!("{}  [= {}]", expr_source, line))
+        } else if has_underscore {
+            latest_line
+                .as_ref()
+                .map(|line| format!("{}  [_ = {}]", expr_source, line))
+        } else {
+            None
+        };
+        let mut context_notes = Vec::new();
+        if expr_source.trim() != "_" && has_underscore {
+            if let Some(line) = &latest_line {
+                context_notes.push(format!("_ = {}", line));
+            }
+        }
+        if !move_refs.is_empty() {
+            let move_map = self.why_move_context();
+            move_refs.sort();
+            move_refs.dedup();
+            for (n, k) in move_refs {
+                match move_map.get(&n) {
+                    None => context_notes.push(format!("%{} = not on the active branch", n)),
+                    Some((line, wits)) => match k {
+                        None => context_notes.push(format!("%{} = {}", n, line)),
+                        Some(k) => {
+                            let witness = wits.get(k.saturating_sub(1));
+                            match witness {
+                                Some(w) => context_notes.push(format!(
+                                    "%{}#{} = witness #{} of move {} ({}) — \"{}\"",
+                                    n, k, k, n, line, w.title
+                                )),
+                                None => context_notes.push(format!(
+                                    "%{}#{} = witness #{} not available on move {} ({})",
+                                    n, k, k, n, line
+                                )),
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        idents.sort();
+        idents.dedup();
+        for name in idents {
+            if let Some(line) = self.why_symbol_line(&name) {
+                context_notes.push(line);
+            }
+        }
+        (expanded_expr, context_notes)
+    }
+
     fn prepare_why(&mut self, arg: &str) -> Result<PreparedWhy> {
         let parsed = parse_why_command(arg)?;
         let expr = parser::parse_expr_str(&parsed.expr_source)
             .map_err(|e| GlasError::msg(format!("invalid :why expression: {}", e)))?;
+        let (expanded_expr, context_notes) =
+            self.why_expression_context(&parsed.expr_source, &expr);
         let value = self.engine.eval_ast(&expr)?;
         let witnesses = value.witnesses();
         if witnesses.is_empty() {
             return Ok(PreparedWhy {
                 expr_source: parsed.expr_source,
+                expanded_expr,
+                context_notes,
                 question: parsed.question,
                 passages: Vec::new(),
             });
@@ -1804,6 +2003,8 @@ impl Session {
         }
         Ok(PreparedWhy {
             expr_source: parsed.expr_source,
+            expanded_expr,
+            context_notes,
             question: parsed.question,
             passages,
         })
@@ -1819,13 +2020,19 @@ impl Session {
             return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
         }
         let mut user = format!("Expression: {}\n", prepared.expr_source);
+        if let Some(expanded) = &prepared.expanded_expr {
+            user.push_str(&format!("Expanded: {}\n", expanded));
+        }
+        for note in &prepared.context_notes {
+            user.push_str(&format!("Context: {}\n", note));
+        }
         match &prepared.question {
             Some(q) => {
                 user.push_str(&format!("Question: {}\n", q));
-                user.push_str("Answer the question directly and concisely, grounded strictly in the passages below.\n");
+                user.push_str("Answer the question directly in clear, natural prose or 1-4 short bullets. Use the passages and expression context; basic established background about named operands is fine to explain why these passages surfaced, but never fabricate quotes or citations.\n");
             }
             None => {
-                user.push_str("Explain the concrete conceptual connection or contrast among these witnesses in 3-5 dry bullet points.\n");
+                user.push_str("Explain plainly and clearly in 3-4 concise bullet points: the single concrete theme or structural bridge linking these passages, and how it connects to the expression's operands and operations. Avoid telegraphic keyword chains.\n");
             }
         }
         user.push_str("\nPassages:\n");

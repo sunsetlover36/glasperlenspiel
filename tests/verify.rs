@@ -5744,11 +5744,13 @@ fn why_collects_witness_full_text_and_is_read_only() {
 
     let system = fake.last_system.lock().unwrap().clone();
     assert!(system.contains("Never greet"));
-    assert!(system.contains("3-5"));
+    assert!(system.contains("3-4"));
     assert!(system.contains("non-commutative refraction"));
     assert!(system.contains("do not simplify algebraically"));
+    assert!(system.contains("established background knowledge"));
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Expression: _"));
+    assert!(user.contains("Expanded: _  [= @\"Alpha One\"]"), "expanded context missing: {}", user);
     assert!(user.contains("Question: why this passage?"));
     assert!(user.contains("Alpha One passage 1 with enough words"));
     assert!(user.contains("Doc key: alpha_1"));
@@ -5823,5 +5825,44 @@ fn bare_and_quoted_titles_never_match_passage_body() {
     assert_eq!(
         engine.data().resolve_doc_title("What Is Veget").as_deref(),
         Some("vegetarianism")
+    );
+}
+
+#[test]
+fn why_expands_move_refs_and_symbol_context() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("@\"Alpha One\"", false).unwrap();
+    let fake = WhyFakeChat::new("- concise bullet.");
+    let out = session
+        .handle_why_with_chat("%1#2", false, &fake)
+        .unwrap()
+        .join("\n");
+    assert!(!out.is_empty());
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(
+        user.contains("Context: %1#2 = witness #2 of move 1"),
+        "move/witness mapping missing: {}",
+        user
+    );
+    assert!(
+        user.contains("@\"Alpha One\""),
+        "move source line missing: {}",
+        user
+    );
+
+    session
+        .handle_line("let me = @\"Alpha One\" + @\"Beta One\"", false)
+        .unwrap();
+    session.handle_line("me", false).unwrap();
+    let fake2 = WhyFakeChat::new("- concise bullet.");
+    session
+        .handle_why_with_chat("me", false, &fake2)
+        .unwrap();
+    let user2 = fake2.last_user.lock().unwrap().clone();
+    assert!(
+        user2.contains("symbol `me`") && user2.contains("pole(s)") && user2.contains("stored snapshot"),
+        "symbol context missing: {}",
+        user2
     );
 }

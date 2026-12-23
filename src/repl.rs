@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -98,8 +98,119 @@ fn token_source(token: &Token) -> Option<String> {
         Token::Underscore => "_".into(),
         Token::WitnessRef(n) => format!("#{}", n),
         Token::BeadRef(n) => format!("${}", n),
+        Token::MoveRef(n) => format!("%{}", n),
+        Token::MoveWitnessRef(n, k) => format!("%{}#{}", n, k),
         Token::EmptySet => "∅".into(),
         Token::Eof => return None,
+    })
+}
+
+fn tokens_to_source(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&Token> = None;
+    for token in tokens {
+        let Some(part) = token_source(token) else {
+            continue;
+        };
+        if let Some(p) = prev {
+            let no_space_before = matches!(
+                token,
+                Token::RParen
+                    | Token::RBrace
+                    | Token::Comma
+                    | Token::DotDot
+                    | Token::Colon
+                    | Token::ColonColon
+                    | Token::Semi
+            );
+            let no_space_after_prev = matches!(
+                p,
+                Token::LParen
+                    | Token::LBrace
+                    | Token::At
+                    | Token::Question
+                    | Token::QuestionOp
+            );
+            if !no_space_before && !no_space_after_prev {
+                out.push(' ');
+            }
+        }
+        out.push_str(&part);
+        prev = Some(token);
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedWhyCommand {
+    pub expr_source: String,
+    pub question: Option<String>,
+}
+
+fn token_can_end_expr(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Ident(_)
+            | Token::Str(_)
+            | Token::Number(_)
+            | Token::RParen
+            | Token::RBrace
+            | Token::Underscore
+            | Token::WitnessRef(_)
+            | Token::BeadRef(_)
+            | Token::MoveRef(_)
+            | Token::MoveWitnessRef(_, _)
+            | Token::EmptySet
+            | Token::Question
+    )
+}
+
+/// Parse `:why [expr] ["question"]`.
+///
+/// A trailing quoted string is treated as the question only when an expression
+/// precedes it. Without an expression, `:why` explains the current `_`.
+pub fn parse_why_command(arg: &str) -> Result<ParsedWhyCommand> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedWhyCommand {
+            expr_source: "_".to_string(),
+            question: None,
+        });
+    }
+    let tokens = parser::lex(trimmed)?;
+    let end = if matches!(tokens.last(), Some(Token::Eof)) {
+        tokens.len().saturating_sub(1)
+    } else {
+        tokens.len()
+    };
+    if end == 0 {
+        return Ok(ParsedWhyCommand {
+            expr_source: "_".to_string(),
+            question: None,
+        });
+    }
+    let mut expr_end = end;
+    let mut question = None;
+    if end >= 2 {
+        if let Token::Str(q) = &tokens[end - 1] {
+            if token_can_end_expr(&tokens[end - 2]) {
+                if q.trim().is_empty() {
+                    return Err(GlasError::msg(":why question cannot be empty"));
+                }
+                question = Some(q.clone());
+                expr_end = end - 1;
+            }
+        }
+    }
+    let expr_source = tokens_to_source(&tokens[..expr_end]);
+    if expr_source.trim().is_empty() {
+        return Err(GlasError::msg("usage: :why [<expr>] [\"question\"]"));
+    }
+    parser::parse_expr_str(&expr_source)
+        .map_err(|e| GlasError::msg(format!("invalid :why expression: {}", e)))?;
+    Ok(ParsedWhyCommand {
+        expr_source,
+        question,
     })
 }
 
@@ -967,6 +1078,32 @@ pub struct Node {
     pub is_move: bool,
 }
 
+#[derive(Debug, Clone)]
+struct WhyPassage {
+    title: String,
+    year: Option<i32>,
+    section: String,
+    doc_key: String,
+    score: f32,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedWhy {
+    expr_source: String,
+    question: Option<String>,
+    passages: Vec<WhyPassage>,
+}
+
+const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Ground every claim strictly in the supplied passages and expression structure; do not invent outside facts or citations. When no question is supplied, output only 3-5 concise bullet points (each starting with '- ') explaining the concrete conceptual connection or contrast. When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
+
+fn truncate_words(text: &str, max_words: usize) -> String {
+    text.split_whitespace()
+        .take(max_words)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub struct Session {
     pub engine: Engine,
     pub nodes: Vec<Node>,
@@ -1020,6 +1157,33 @@ impl Session {
         path
     }
 
+    fn move_number_for_node(&self, id: usize) -> usize {
+        let mut n = 0usize;
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if self.nodes[c].is_move {
+                n += 1;
+            }
+            cur = self.nodes[c].parent;
+        }
+        n
+    }
+
+    fn sync_move_history(&mut self) {
+        let mut history: HashMap<usize, (Value, Vec<ScoredBead>)> = HashMap::new();
+        let mut move_no = 0usize;
+        for id in self.path_to_current() {
+            let node = &self.nodes[id];
+            if node.is_move {
+                move_no += 1;
+                if let Some(value) = &node.value {
+                    history.insert(move_no, (value.clone(), node.witnesses.clone()));
+                }
+            }
+        }
+        self.engine.set_move_history(history);
+    }
+
     pub fn prompt(&self) -> String {
         let path = self.path_to_current();
         let moves = path
@@ -1064,6 +1228,7 @@ impl Session {
             is_move,
         });
         self.current = id;
+        self.sync_move_history();
         id
     }
 
@@ -1171,6 +1336,7 @@ impl Session {
             }
             ":add" => self.handle_add(":add", arg, color),
             ":crawl" => self.handle_add(":crawl", arg, color),
+            ":why" => self.handle_why(arg, color),
             ":law" => {
                 if arg.is_empty() {
                     return Ok(vec![format!("law mode: {}", self.engine.law.name())]);
@@ -1245,6 +1411,7 @@ impl Session {
                 let node = self.nodes[id].clone();
                 self.engine.set_law(node.law);
                 self.engine.restore_last(node.value.clone(), node.witnesses.clone());
+                self.sync_move_history();
                 let mut out = vec![format!("goto #{}  {}", id, node.line)];
                 out.extend(node.output.clone());
                 Ok(out)
@@ -1258,6 +1425,7 @@ impl Session {
                         let node = self.nodes[parent].clone();
                         self.engine.set_law(node.law);
                         self.engine.restore_last(node.value.clone(), node.witnesses.clone());
+                        self.sync_move_history();
                         Ok(vec![format!("← back to #{}  {}", parent, node.line)])
                     }
                 }
@@ -1361,12 +1529,13 @@ impl Session {
                 "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
                 "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
                 "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
+                "       %N result of move N on active branch · %N#K witness K of move N".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                 "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--no-jev] [-y] [by <expr>]".into(),
                 "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
-                "     :clear (clear the terminal screen; alias :cls)".into(),
+                "     :clear (clear the terminal screen; alias :cls) · :why [<expr>] [\"question\"]".into(),
             ]),
             ":clear" | ":cls" => Ok(vec![CLEAR_SCREEN.to_string()]),
             ":quit" | ":q" | ":exit" => {
@@ -1605,6 +1774,129 @@ impl Session {
                 }
             }
         }
+    }
+
+    fn prepare_why(&mut self, arg: &str) -> Result<PreparedWhy> {
+        let parsed = parse_why_command(arg)?;
+        let expr = parser::parse_expr_str(&parsed.expr_source)
+            .map_err(|e| GlasError::msg(format!("invalid :why expression: {}", e)))?;
+        let value = self.engine.eval_ast(&expr)?;
+        let witnesses = value.witnesses();
+        if witnesses.is_empty() {
+            return Ok(PreparedWhy {
+                expr_source: parsed.expr_source,
+                question: parsed.question,
+                passages: Vec::new(),
+            });
+        }
+        let data = self.engine.data();
+        let mut passages = Vec::new();
+        for w in witnesses.iter().take(4) {
+            let bead = data.bead(w.bead_id);
+            passages.push(WhyPassage {
+                title: bead.title.clone(),
+                year: bead.year,
+                section: bead.section.clone(),
+                doc_key: bead.doc_key.clone(),
+                score: w.score,
+                text: truncate_words(&bead.full_text, 300),
+            });
+        }
+        Ok(PreparedWhy {
+            expr_source: parsed.expr_source,
+            question: parsed.question,
+            passages,
+        })
+    }
+
+    fn explain_why_with_chat(
+        &self,
+        prepared: &PreparedWhy,
+        color: bool,
+        chat: &dyn ChatCompleter,
+    ) -> Result<Vec<String>> {
+        if prepared.passages.is_empty() {
+            return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
+        }
+        let mut user = format!("Expression: {}\n", prepared.expr_source);
+        match &prepared.question {
+            Some(q) => {
+                user.push_str(&format!("Question: {}\n", q));
+                user.push_str("Answer the question directly and concisely, grounded strictly in the passages below.\n");
+            }
+            None => {
+                user.push_str("Explain the concrete conceptual connection or contrast among these witnesses in 3-5 dry bullet points.\n");
+            }
+        }
+        user.push_str("\nPassages:\n");
+        for (i, passage) in prepared.passages.iter().enumerate() {
+            user.push_str(&format!(
+                "\n[Passage {}]\nTitle: {}\nYear: {}\nSection: {}\nDoc key: {}\nScore: {:.3}\nText: {}\n",
+                i + 1,
+                passage.title,
+                passage
+                    .year
+                    .map(|y| y.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                if passage.section.is_empty() { "—" } else { &passage.section },
+                passage.doc_key,
+                passage.score,
+                passage.text
+            ));
+        }
+
+        let show_progress = io::stderr().is_terminal();
+        if show_progress {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2Kthinking...");
+            let _ = err.flush();
+        }
+        let result = chat.complete(WHY_SYSTEM_PROMPT, &user);
+        if show_progress {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+        let answer = result?;
+        let p = Paint { color };
+        let mut out = vec![p.bold(&format!(
+            "why · {}  [{} passage(s) · {}]",
+            prepared.expr_source,
+            prepared.passages.len(),
+            chat.model()
+        ))];
+        for line in answer.lines() {
+            let t = line.trim_end();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    fn handle_why(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
+        let prepared = self.prepare_why(arg)?;
+        if prepared.passages.is_empty() {
+            return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
+        }
+        let client = prepare::OpenRouterChatClient::from_env_with(
+            prepare::why_model_from_env(),
+            0.2,
+        )?;
+        self.explain_why_with_chat(&prepared, color, &client)
+    }
+
+    pub fn handle_why_with_chat(
+        &mut self,
+        arg: &str,
+        color: bool,
+        chat: &dyn ChatCompleter,
+    ) -> Result<Vec<String>> {
+        let prepared = self.prepare_why(arg)?;
+        if prepared.passages.is_empty() {
+            return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
+        }
+        self.explain_why_with_chat(&prepared, color, chat)
     }
 
     fn handle_load(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
@@ -2057,11 +2349,17 @@ impl Session {
                     }
                 }
             }
+            let mnum = if node.is_move {
+                format!("{:02}>", self.move_number_for_node(node.id))
+            } else {
+                "   ".to_string()
+            };
             out.push(format!(
-                "{}{} #{:<3} {}{} {}",
+                "{}{} #{:<3} {} {}{} {}",
                 mark,
                 kind,
                 node.id,
+                mnum,
                 indent,
                 variant,
                 truncate(&node.line, 68)

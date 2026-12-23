@@ -67,6 +67,9 @@ pub struct PrepareSummary {
 
 pub trait ChatCompleter {
     fn complete(&self, system: &str, user: &str) -> Result<String>;
+    fn model(&self) -> &str {
+        "chat"
+    }
 }
 
 pub trait JevScorer {
@@ -88,13 +91,18 @@ pub struct OpenRouterChatClient {
     client: Client,
     api_key: String,
     pub model: String,
+    pub temperature: f32,
 }
 
 impl OpenRouterChatClient {
     pub fn from_env() -> Result<Self> {
+        Self::from_env_with(prepare_model_from_env(), 0.0)
+    }
+
+    pub fn from_env_with(model: String, temperature: f32) -> Result<Self> {
         let api_key = crate::config::openrouter_api_key().ok_or_else(|| {
             GlasError::msg(
-                "OPENROUTER_API_KEY is required for `glas prepare` structural LLM annotation",
+                "OPENROUTER_API_KEY is required for OpenRouter chat completions (prepare/:why)",
             )
         })?;
         let client = Client::builder()
@@ -103,16 +111,29 @@ impl OpenRouterChatClient {
         Ok(Self {
             client,
             api_key,
-            model: prepare_model_from_env(),
+            model,
+            temperature,
         })
     }
 }
 
+pub fn why_model_from_env() -> String {
+    std::env::var("GLAS_WHY_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(prepare_model_from_env)
+}
+
 impl ChatCompleter for OpenRouterChatClient {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
     fn complete(&self, system: &str, user: &str) -> Result<String> {
         let request = json!({
             "model": self.model,
-            "temperature": 0,
+            "temperature": self.temperature,
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": user }

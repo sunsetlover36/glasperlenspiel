@@ -168,6 +168,7 @@ struct EvalCtx<'a> {
     legacy_strings: bool,
     last: Option<&'a Value>,
     last_witnesses: &'a [ScoredBead],
+    move_history: &'a HashMap<usize, (Value, Vec<ScoredBead>)>,
     const_docs: Option<&'a HashMap<String, Crystal>>,
     locals: HashMap<String, Value>,
     call_depth: usize,
@@ -189,6 +190,7 @@ pub(crate) struct EngineStateSnapshot {
     literals: HashMap<String, LiteralEmbedding>,
     last: Option<Value>,
     last_witnesses: Vec<ScoredBead>,
+    move_history: HashMap<usize, (Value, Vec<ScoredBead>)>,
     peek_available: bool,
     overlay_active: bool,
     overlay_data: Option<CartridgeData>,
@@ -205,6 +207,7 @@ pub struct Engine {
     legacy_strings: bool,
     last: Option<Value>,
     last_witnesses: Vec<ScoredBead>,
+    move_history: HashMap<usize, (Value, Vec<ScoredBead>)>,
     peek_available: bool,
     interrupt: Arc<AtomicBool>,
     overlay_active: bool,
@@ -1363,6 +1366,7 @@ impl Engine {
             legacy_strings: false,
             last: None,
             last_witnesses: Vec::new(),
+            move_history: HashMap::new(),
             peek_available: false,
             interrupt: Arc::new(AtomicBool::new(false)),
             overlay_active: false,
@@ -1389,6 +1393,7 @@ impl Engine {
             literals: self.literals.clone(),
             last: self.last.clone(),
             last_witnesses: self.last_witnesses.clone(),
+            move_history: self.move_history.clone(),
             peek_available: self.peek_available,
             overlay_active: self.overlay_active,
             overlay_data: self.overlay_data.clone(),
@@ -1402,6 +1407,7 @@ impl Engine {
         self.literals = snapshot.literals;
         self.last = snapshot.last;
         self.last_witnesses = snapshot.last_witnesses;
+        self.move_history = snapshot.move_history;
         self.peek_available = snapshot.peek_available;
         self.overlay_active = snapshot.overlay_active;
         self.overlay_data = snapshot.overlay_data;
@@ -1477,6 +1483,18 @@ impl Engine {
         self.last_witnesses = witnesses;
     }
 
+    pub fn set_move_history(&mut self, history: HashMap<usize, (Value, Vec<ScoredBead>)>) {
+        self.move_history = history;
+    }
+
+    pub fn record_move(&mut self, move_no: usize, value: Value, witnesses: Vec<ScoredBead>) {
+        self.move_history.insert(move_no, (value, witnesses));
+    }
+
+    pub fn move_snapshot(&self, move_no: usize) -> Option<&(Value, Vec<ScoredBead>)> {
+        self.move_history.get(&move_no)
+    }
+
     pub fn symbol_names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.symbols.keys().cloned().collect();
         v.sort();
@@ -1516,6 +1534,7 @@ impl Engine {
             legacy_strings: self.legacy_strings,
             last: self.last.as_ref(),
             last_witnesses: &self.last_witnesses,
+            move_history: &self.move_history,
             const_docs: None,
             locals: HashMap::new(),
             call_depth: 0,
@@ -1731,6 +1750,12 @@ impl Engine {
                 body,
                 is_live,
             } => {
+                if ast::contains_move_ref(&body) {
+                    return Err(GlasError::msg(format!(
+                        "function body for {} cannot reference move history (%N / %N#K); use a top-level `let x = %N` snapshot instead",
+                        name
+                    )));
+                }
                 let source = format!(
                     "{}{} = {}",
                     if self.legacy_strings { "fn:" } else { "fn2:" },
@@ -2380,6 +2405,33 @@ impl Engine {
                         sb.bead_id,
                         sign,
                         format!("#{}", n),
+                        sb.title,
+                        explicit_factor,
+                    ));
+                }
+                Expr::MoveWitnessRef(n, k) => {
+                    let wits = self
+                        .move_history
+                        .get(n)
+                        .map(|(_, w)| w)
+                        .ok_or_else(|| GlasError::msg(format!(
+                            "move %{} is not on the active branch",
+                            n
+                        )))?;
+                    if *k == 0 || *k > wits.len() {
+                        return Err(GlasError::msg(format!(
+                            "witness %{}#{} is not available (move %{} has {})",
+                            n,
+                            k,
+                            n,
+                            wits.len()
+                        )));
+                    }
+                    let sb = wits[*k - 1].clone();
+                    targets.push((
+                        sb.bead_id,
+                        sign,
+                        format!("%{}#{}", n, k),
                         sb.title,
                         explicit_factor,
                     ));
@@ -3904,6 +3956,7 @@ impl Engine {
                 legacy_strings: self.legacy_strings,
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
+                move_history: &self.move_history,
                 const_docs: Some(&const_docs),
                 locals: HashMap::new(),
                 call_depth: 0,
@@ -4098,6 +4151,7 @@ impl Engine {
                 legacy_strings: self.legacy_strings,
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
+                move_history: &self.move_history,
                 const_docs: Some(&const_docs),
                 locals: HashMap::new(),
                 call_depth: 0,
@@ -4361,6 +4415,7 @@ impl Engine {
                 legacy_strings: self.legacy_strings,
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
+                move_history: &self.move_history,
                 const_docs: Some(&const_docs),
                 locals: HashMap::new(),
                 call_depth: 0,
@@ -4566,6 +4621,30 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
                 )));
             }
             Ok(Value::Crystal(algebra::bead_crystal(ctx.data, *id, ctx.law)))
+        }
+        Expr::MoveRef(n) => ctx
+            .move_history
+            .get(n)
+            .map(|(v, _)| v.clone())
+            .ok_or_else(|| GlasError::msg(format!(
+                "move %{} is not on the active branch",
+                n
+            ))),
+        Expr::MoveWitnessRef(n, k) => {
+            let (_, wits) = ctx.move_history.get(n).ok_or_else(|| {
+                GlasError::msg(format!("move %{} is not on the active branch", n))
+            })?;
+            if *k == 0 || *k > wits.len() {
+                return Err(GlasError::msg(format!(
+                    "witness %{}#{} is not available (move %{} has {})",
+                    n,
+                    k,
+                    n,
+                    wits.len()
+                )));
+            }
+            let id = wits[*k - 1].bead_id;
+            Ok(Value::Crystal(algebra::bead_crystal(ctx.data, id, ctx.law)))
         }
         Expr::EmptySet => Ok(Value::Crystal(algebra::empty_crystal(ctx.data, ctx.law))),
         Expr::QuestionMark => Err(GlasError::msg(

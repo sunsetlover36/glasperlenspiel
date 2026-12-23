@@ -33,6 +33,8 @@ pub enum Token {
     Underscore,
     WitnessRef(usize),
     BeadRef(usize),
+    MoveRef(usize),
+    MoveWitnessRef(usize, usize),
     EmptySet,
     Eof,
 }
@@ -93,6 +95,49 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                     .parse()
                     .map_err(|_| GlasError::msg(format!("bad bead ref ${}", s)))?;
                 out.push(Token::BeadRef(n));
+            }
+            '%' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if start == i {
+                    return Err(GlasError::msg(
+                        "expected move number after % (use %N or %N#K)",
+                    ));
+                }
+                let s: String = chars[start..i].iter().collect();
+                let n: usize = s
+                    .parse()
+                    .map_err(|_| GlasError::msg(format!("bad move ref %{}", s)))?;
+                if n == 0 {
+                    return Err(GlasError::msg("move references are 1-based (%1 is move 01)"));
+                }
+                if i < chars.len() && chars[i] == '#' {
+                    i += 1;
+                    let kstart = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if kstart == i {
+                        return Err(GlasError::msg(
+                            "expected witness index after # (use %N#K)",
+                        ));
+                    }
+                    let ks: String = chars[kstart..i].iter().collect();
+                    let k: usize = ks
+                        .parse()
+                        .map_err(|_| GlasError::msg(format!("bad witness ref %{}#{}", n, ks)))?;
+                    if k == 0 {
+                        return Err(GlasError::msg(
+                            "witness references are 1-based (%N#1 is witness #1)",
+                        ));
+                    }
+                    out.push(Token::MoveWitnessRef(n, k));
+                } else {
+                    out.push(Token::MoveRef(n));
+                }
             }
             '~' => {
                 i += 1;
@@ -413,6 +458,8 @@ impl Parser {
             Token::Underscore => Ok(Expr::Underscore),
             Token::WitnessRef(n) => Ok(Expr::WitnessRef(n)),
             Token::BeadRef(n) => Ok(Expr::BeadRef(n)),
+            Token::MoveRef(n) => Ok(Expr::MoveRef(n)),
+            Token::MoveWitnessRef(n, k) => Ok(Expr::MoveWitnessRef(n, k)),
             Token::EmptySet => Ok(Expr::EmptySet),
             Token::Question => {
                 if matches!(

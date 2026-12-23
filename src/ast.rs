@@ -70,6 +70,10 @@ pub enum Expr {
     Underscore,
     WitnessRef(usize),
     BeadRef(usize),
+    /// Result of move `%N` (1-based move number on the active branch).
+    MoveRef(usize),
+    /// Witness `%N#K` (1-based move and witness index on the active branch).
+    MoveWitnessRef(usize, usize),
     EmptySet,
     QuestionMark,
     Call {
@@ -110,6 +114,8 @@ impl fmt::Display for Expr {
             Expr::Underscore => write!(f, "_"),
             Expr::WitnessRef(n) => write!(f, "#{}", n),
             Expr::BeadRef(n) => write!(f, "${}", n),
+            Expr::MoveRef(n) => write!(f, "%{}", n),
+            Expr::MoveWitnessRef(n, k) => write!(f, "%{}#{}", n, k),
             Expr::EmptySet => write!(f, "∅"),
             Expr::QuestionMark => write!(f, "?"),
             Expr::Call { name, args } => {
@@ -367,6 +373,19 @@ pub fn collect_text_literals(expr: &Expr, out: &mut Vec<String>) {
             collect_text_literals(rhs, out);
         }
         _ => {}
+    }
+}
+
+/// True when an expression contains a move-history reference (`%N` / `%N#K`).
+pub fn contains_move_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::MoveRef(_) | Expr::MoveWitnessRef(_, _) => true,
+        Expr::Call { args, .. } => args.iter().any(contains_move_ref),
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            contains_move_ref(e)
+        }
+        Expr::Binary { lhs, rhs, .. } => contains_move_ref(lhs) || contains_move_ref(rhs),
+        _ => false,
     }
 }
 

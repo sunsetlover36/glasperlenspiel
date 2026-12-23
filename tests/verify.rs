@@ -5538,3 +5538,206 @@ fn repl_clear_command_emits_terminal_clear_sequence() {
     let help = session.handle_line(":help", false).unwrap().join("\n");
     assert!(help.contains(":clear"));
 }
+
+// ----------------------------------------------------------------------
+// Move history refs (%N, %N#K) and dry :why explainer
+// ----------------------------------------------------------------------
+
+struct WhyFakeChat {
+    answer: String,
+    model_name: String,
+    calls: AtomicUsize,
+    last_system: Mutex<String>,
+    last_user: Mutex<String>,
+}
+
+impl WhyFakeChat {
+    fn new(answer: &str) -> Self {
+        Self {
+            answer: answer.to_string(),
+            model_name: "mock-why-model".to_string(),
+            calls: AtomicUsize::new(0),
+            last_system: Mutex::new(String::new()),
+            last_user: Mutex::new(String::new()),
+        }
+    }
+}
+
+impl ChatCompleter for WhyFakeChat {
+    fn complete(&self, system: &str, user: &str) -> glas::Result<String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_system.lock().unwrap() = system.to_string();
+        *self.last_user.lock().unwrap() = user.to_string();
+        Ok(self.answer.clone())
+    }
+
+    fn model(&self) -> &str {
+        &self.model_name
+    }
+}
+
+#[test]
+fn move_history_refs_follow_active_branch_and_tree_numbers() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+
+    let m1 = session.handle_line("@\"Alpha One\"", false).unwrap().join("\n");
+    assert!(m1.contains("Alpha One"));
+
+    let m2 = session.handle_line("@\"Alpha Two\"", false).unwrap().join("\n");
+    assert!(m2.contains("Alpha Two"));
+
+    // `%N` puts a top-level snapshot in the active move history.
+    let snap = session.handle_line("let snap = %2", false).unwrap().join("\n");
+    assert!(snap.contains("let snap"));
+    let snap_card = session.handle_line("snap", false).unwrap().join("\n");
+    assert!(snap_card.contains("Alpha Two"));
+
+    // `%N#K` selects witness K from move N.
+    let witness_card = session.handle_line("%2#1", false).unwrap().join("\n");
+    assert!(witness_card.contains("Alpha Two"), "got: {}", witness_card);
+
+    // Branch from move 1, then replace move 2 with a new variation.
+    session.handle_line(":goto 1", false).unwrap();
+    session.handle_line("@\"Beta One\"", false).unwrap();
+    let branch_card = session.handle_line("%2", false).unwrap().join("\n");
+    assert!(branch_card.contains("Beta One"), "active branch must drive %2: {}", branch_card);
+
+    // Tree should expose move numbers so %N references are visible.
+    let tree = session.handle_line(":tree", false).unwrap().join("\n");
+    assert!(tree.contains("01>"), "tree missing move number: {}", tree);
+    assert!(tree.contains("02>"), "tree missing variation move number: {}", tree);
+
+    // Going back twice returns to move 1; move 2 leaves the active history.
+    session.handle_line(":back", false).unwrap();
+    session.handle_line(":back", false).unwrap();
+    let err = session.handle_line("%2", false).unwrap_err().to_string();
+    assert!(err.contains("move %2 is not on the active branch"), "got: {}", err);
+    let err_w = session.handle_line("%2#1", false).unwrap_err().to_string();
+    assert!(err_w.contains("move %2 is not on the active branch"), "got: {}", err_w);
+
+    // Lexer validation.
+    assert!(glas::parser::lex("%").is_err());
+    assert!(glas::parser::lex("%0").is_err());
+    assert!(glas::parser::lex("%2#").is_err());
+    assert!(glas::parser::lex("%2#0").is_err());
+    assert_eq!(
+        glas::parser::lex("%2#3").unwrap(),
+        vec![glas::parser::Token::MoveWitnessRef(2, 3), glas::parser::Token::Eof]
+    );
+}
+
+#[test]
+fn move_refs_rejected_inside_function_bodies() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("@\"Alpha One\"", false).unwrap();
+    let err = session
+        .handle_line("let f(x) = x - %1", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot reference move history"), "got: {}", err);
+}
+
+#[test]
+fn why_parser_splits_quoted_question_without_breaking_probe_syntax() {
+    use glas::repl::parse_why_command;
+
+    let bare = parse_why_command("").unwrap();
+    assert_eq!(bare.expr_source, "_");
+    assert_eq!(bare.question, None);
+
+    let q = parse_why_command("_ \"why these passages?\"").unwrap();
+    assert_eq!(q.expr_source, "_");
+    assert_eq!(q.question.as_deref(), Some("why these passages?"));
+
+    let complex = parse_why_command("#1 + #2 \"what links them?\"").unwrap();
+    assert_eq!(complex.expr_source, "#1 + #2");
+    assert_eq!(complex.question.as_deref(), Some("what links them?"));
+
+    let text_expr = parse_why_command("\"Voluntary isolation\" \"why templeos?\"").unwrap();
+    assert_eq!(text_expr.expr_source, "\"Voluntary isolation\"");
+    assert_eq!(text_expr.question.as_deref(), Some("why templeos?"));
+
+    let probe = parse_why_command("?A").unwrap();
+    assert_eq!(probe.expr_source, "?A");
+    assert_eq!(probe.question, None);
+
+    let distant = parse_why_command("A >> ?").unwrap();
+    assert_eq!(distant.expr_source, "A >> ?");
+    assert_eq!(distant.question, None);
+
+    let move_w = parse_why_command("%2#3 \"why this witness?\"").unwrap();
+    assert_eq!(move_w.expr_source, "%2#3");
+    assert_eq!(move_w.question.as_deref(), Some("why this witness?"));
+}
+
+#[test]
+fn why_collects_witness_full_text_and_is_read_only() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session
+        .handle_line("@\"Alpha One\"", false)
+        .unwrap();
+    let tree_before = session.nodes.len();
+    let move_counter_before = session.engine.move_count;
+    let last_ids_before: Vec<usize> = session
+        .engine
+        .last_witnesses()
+        .iter()
+        .map(|w| w.bead_id)
+        .collect();
+    let last_scores_before: Vec<f32> = session
+        .engine
+        .last_witnesses()
+        .iter()
+        .map(|w| w.score)
+        .collect();
+
+    let fake = WhyFakeChat::new("- First dry bullet.\\n- Second dry bullet.");
+    let out = session
+        .handle_why_with_chat("_ \"why this passage?\"", false, &fake)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("why · _"), "header missing: {}", out);
+    assert!(out.contains("4 passage(s)"), "passage count missing: {}", out);
+    assert!(out.contains("mock-why-model"), "model missing: {}", out);
+    assert!(out.contains("- First dry bullet."));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+    let system = fake.last_system.lock().unwrap().clone();
+    assert!(system.contains("Never greet"));
+    assert!(system.contains("3-5"));
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(user.contains("Expression: _"));
+    assert!(user.contains("Question: why this passage?"));
+    assert!(user.contains("Alpha One passage 1 with enough words"));
+    assert!(user.contains("Doc key: alpha_1"));
+
+    // Read-only: no new tree node, no movement of `_` witnesses, move count stable.
+    assert_eq!(session.nodes.len(), tree_before);
+    assert_eq!(session.engine.move_count, move_counter_before);
+    let last_ids_after: Vec<usize> = session
+        .engine
+        .last_witnesses()
+        .iter()
+        .map(|w| w.bead_id)
+        .collect();
+    let last_scores_after: Vec<f32> = session
+        .engine
+        .last_witnesses()
+        .iter()
+        .map(|w| w.score)
+        .collect();
+    assert_eq!(last_ids_after, last_ids_before);
+    assert_eq!(last_scores_after, last_scores_before);
+
+    // Empty result does not call the LLM.
+    let fake2 = WhyFakeChat::new("- should not appear");
+    let empty = session
+        .handle_why_with_chat("()", false, &fake2)
+        .unwrap()
+        .join("\n");
+    assert!(empty.contains("nothing to explain"));
+    assert_eq!(fake2.calls.load(Ordering::SeqCst), 0);
+}

@@ -158,6 +158,8 @@ Meta-commands (they do not consume moves):
 | `:add <url>` / `:crawl <url>` | Crawl a URL (no LLM), optional `by <expr>` link steering, preview `[Y/n/inspect]`, then hot-reload |
 | `:save <file.glas>`, `:load <file.glas>` | Save/load the current line |
 | `:solve full` | Scan the full candidate pool instead of the coarse top-400 |
+| `:why [<expr>] ["question"]` | Dry read-only explainer: send up to 4 witnesses (full passages) to OpenRouter for concise evidence-grounded bullets or a direct answer; `:why _ "question"` asks about the last result |
+| `:clear` / `:cls` | Clear the terminal screen and scrollback |
 
 ## Moves
 
@@ -168,7 +170,9 @@ Solaris                  # bare identifier: symbols, lenses, then corpus titles
 
 "Personal craft"         # plain quotes are always arbitrary text
 () | ∅                   # keyboard / Unicode empty crystal (silence)
-@"New Atlantis" | Bensalem | _ | $2
+@"New Atlantis" | Bensalem | _ | $2 | %2 | %2#3
+%N             # result of move N on the active branch (matches 01>, 02>, ...)
+%N#K           # witness K (1-based) of move N on the active branch
 A + B          # constellation sum
 A - B          # orthogonal rejection
 A & B          # harmonic resonance
@@ -196,7 +200,7 @@ a += @"Solaris" * 2.5      # explicit pole weight (also 0.5 * X); `* 1` resets
 a -= _                     # evaluate any expression and attach top witnesses
 X * 2.5 | 0.5 * X          # scale weight (cultivation) or operand influence (algebra)
 
-bridge A, B                # structural midpoint maximizing min(s(x,A), s(x,B))
+bridge A @ 1960..1990, B @ 1960..1990   # structural midpoint maximizing min(s(x,A), s(x,B))
 solve lhs(x) = rhs(x)      # parallel execution-based equation solve
 solve lhs(x) != ∅          # existence study (also != () / = ())
 solve A ?op B = C          # operator search over + - & >> :
@@ -231,6 +235,12 @@ ranks counterexamples by `sqrt(h_score) * (0.35 + 0.65 * violation_severity)`. O
 `✗ refuted`, `_` and `:open 1` point at the chief Socratic counterexample; on `✓ holds`,
 they point at the chief supporting witness.
 
+Move references `%N` and `%N#K` resolve against the active branch's move history
+(matching the `01>`, `02>`, ... prompt numbers), not global history: after `:goto` or
+`:back` the history is rebuilt for that branch, and `:tree` shows each move number.
+Move references are valid in top-level moves, `let x = %N` snapshots, and `:why`, but
+are rejected inside `let f(x) = ...` / `let live() = ...` function bodies.
+
 `A in B` / `A !in B` are first-class membership relations meaning the same thing at
 the prompt, in `solve`, and in `every`: unlike corpus-wide harmonic `A & B`, membership
 audits `A`'s own constituent evidence against `B` (`tau_in` = 0.18 Glas / 0.28 Naive),
@@ -239,6 +249,23 @@ exclusion, and Jev lens probability tiers. Top-level `A in B` prints a compact
 `✓ true` / `✗ false` verdict with support and threshold; `solve x { x in team; x !in P }`
 uses the same semantics. `:peek` is available only after a crystal move (not after
 `solve`, `every`, or membership checks).
+
+### `:why` dry explainer
+
+`:why` is read-only: it does not consume a move, does not change `_`, and does not
+modify the cartridge. Forms:
+
+```text
+:why                         # explain current `_`
+:why <expr>                  # evaluate expression dry and explain its witnesses
+:why <expr> "question"       # answer a question grounded strictly in those passages
+:why _ "question"            # ask about the current `_` result
+```
+
+A trailing quoted string is treated as the question only when an expression precedes
+it; `?A` and `A >> ?` remain ordinary algebra expressions. Up to 4 witnesses are sent
+with their title/year/section/score/doc_key and `full_text` truncated to ~300 words.
+`GLAS_WHY_MODEL` overrides the OpenRouter chat model (default: prepare model).
 
 ### Cultivation weights and idempotence
 

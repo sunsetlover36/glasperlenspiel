@@ -1,6 +1,7 @@
 pub mod algebra;
 pub mod ast;
 pub mod cartridge;
+pub mod crawl;
 pub mod engine;
 pub mod ingest;
 pub mod interrupt;

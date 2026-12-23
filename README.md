@@ -57,6 +57,28 @@ OPENROUTER_API_KEY=... glas ingest ./prepared/clean.jsonl --cartridge ./cartridg
 # Without embedding credentials local ingest uses deterministic hashed fallback.
 ```
 
+Or crawl web essays deterministically (no generative LLM; optional Jev page/link filter):
+
+```sh
+JEV_API_KEY=... glas crawl https://yesterweb.org/no-to-web3/ \
+  --out ./prepared/crawl.jsonl \
+  --cartridge ./cartridges/canon \
+  --depth 1 \
+  --max-pages 30 \
+  --jev-gate \
+  --focus "critique of web3 and decentralization"
+# Jev gate is enabled automatically when JEV_API_KEY / TYPESAFE_API_KEY is set;
+# disable with --no-jev-gate, or force --jev-gate (errors if the key is missing).
+# --same-domain stays on the seed host; default follows cross-domain essay links.
+# --skip-existing true (default) skips doc_keys/source_urls already in meta.sqlite.
+# Responses and Jev verdicts are cached in crawl_cache.sqlite next to --out.
+# Rejected pages (too-short/JS stubs, binaries, Jev misses) go to <out>.rejected.jsonl.
+
+# Then ingest the crawl output (or pass --ingest to run it automatically):
+OPENROUTER_API_KEY=... glas ingest ./prepared/crawl.jsonl --cartridge ./cartridges/canon
+# or: JEV_API_KEY=... OPENROUTER_API_KEY=... glas crawl <url> --out crawl.jsonl --ingest
+```
+
 Compile a calibrated Typesafe Jev lens (`jev-latest`) once; its probabilities are cached in `meta.sqlite` and then work offline as a first-class crystal:
 
 ```sh

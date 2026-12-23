@@ -8,6 +8,7 @@ use glas::algebra::{
     WeightedVec, TAU_FLOOR,
 };
 use glas::cartridge::{Cartridge, NewBead, NewLink};
+use glas::crawl;
 use glas::engine::{Engine, RunResult};
 use glas::ingest;
 use glas::jev;
@@ -4371,4 +4372,366 @@ fn ingest_skips_existing_doc_keys_and_keeps_new_links() {
     assert_eq!(inserted_again, 0, "all existing doc_keys must be skipped");
     let reopened2 = Cartridge::open(&cart_dir).unwrap();
     assert_eq!(reopened2.data.len(), reopened.data.len());
+}
+
+// ----------------------------------------------------------------------
+// Crawl patch tests (deterministic offline mocks)
+// ----------------------------------------------------------------------
+
+struct CrawlFakeFetcher {
+    pages: HashMap<String, crawl::FetchedPage>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl CrawlFakeFetcher {
+    fn new(pages: Vec<(&str, u16, &str, &str, String)>) -> Self {
+        let mut map = HashMap::new();
+        for (url, status, ct, final_url, body) in pages {
+            map.insert(
+                url.to_string(),
+                crawl::FetchedPage {
+                    status,
+                    content_type: ct.to_string(),
+                    final_url: final_url.to_string(),
+                    body,
+                },
+            );
+        }
+        Self {
+            pages: map,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl crawl::PageFetcher for CrawlFakeFetcher {
+    fn fetch(&self, url: &str) -> glas::Result<crawl::FetchedPage> {
+        self.calls.lock().unwrap().push(url.to_string());
+        self.pages
+            .get(url)
+            .cloned()
+            .ok_or_else(|| glas::GlasError::msg(format!("mock fetch miss for {}", url)))
+    }
+}
+
+fn crawl_long_para(prefix: &str, n_words: usize) -> String {
+    let mut s = format!("{} ", prefix);
+    for i in 0..n_words {
+        s.push_str(&format!("passage{} ", i));
+    }
+    s.trim().to_string()
+}
+
+fn crawl_html_doc(
+    title: &str,
+    paragraphs: &[String],
+    links: &[(&str, &str)],
+) -> String {
+    let mut body_ps = String::new();
+    for p in paragraphs {
+        body_ps.push_str(&format!("<p>{}</p>\n", p));
+    }
+    if !links.is_empty() {
+        body_ps.push_str("<p>Context for links: ");
+        for (href, text) in links {
+            body_ps.push_str(&format!("<a href=\"{}\">{}</a> ", href, text));
+        }
+        body_ps.push_str("</p>\n");
+    }
+    format!(
+        "<!doctype html><html><head><title>{}</title><meta property=\"og:title\" content=\"{}\"></head><body>\
+         <nav><a href=\"https://nav.example/nav\">NAV NOISE</a></nav>\
+         <article><h1>{}</h1>{}<div class=\"comments\"><p>COMMENT NOISE</p></div></article>\
+         <footer><a href=\"https://footer.example/foot\">FOOTER NOISE</a></footer>\
+         </body></html>",
+        title, title, title, body_ps
+    )
+}
+
+fn crawl_opts(out: PathBuf) -> crawl::CrawlOptions {
+    crawl::CrawlOptions {
+        out,
+        rejected_out: None,
+        cartridge: None,
+        depth: 1,
+        max_pages: 10,
+        same_domain: false,
+        skip_existing: false,
+        jev_gate: false,
+        rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
+        min_score: 0.35,
+        focus: None,
+    }
+}
+
+#[test]
+fn crawl_extracts_article_text_and_ignores_nav_footer_links() {
+    let long = crawl_long_para("Verbatim opening sentence about the open web.", 180);
+    let html = crawl_html_doc(
+        "Clean Article",
+        &[long],
+        &[("https://other.example/essay", "Other Essay")],
+    );
+    let extracted = crawl::extract_html_article(&html, "https://example.com/clean");
+    assert_eq!(extracted.title, "Clean Article");
+    assert!(extracted.full_text.contains("Verbatim opening sentence about the open web."));
+    assert!(extracted.full_text.contains("passage179"));
+    assert!(!extracted.full_text.contains("NAV NOISE"));
+    assert!(!extracted.full_text.contains("FOOTER NOISE"));
+    assert!(!extracted.full_text.contains("COMMENT NOISE"));
+    assert_eq!(extracted.anchors.len(), 1);
+    assert_eq!(extracted.anchors[0].target_url, "https://other.example/essay");
+    assert_eq!(extracted.anchors[0].anchor_text, "Other Essay");
+}
+
+#[test]
+fn crawl_depth_one_cross_domain_filters_and_rejects_stubs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("crawl.jsonl");
+    let opts = crawl_opts(out.clone());
+    let seed_para = crawl_long_para("Seed essay body.", 170);
+    let child_para = crawl_long_para("Child essay body.", 170);
+    let stub_html = crawl_html_doc("JS Stub", &["Short stub only.".to_string()], &[]);
+    let seed_html = crawl_html_doc(
+        "Seed Essay",
+        &[seed_para],
+        &[
+            ("https://palladiummag.com/child", "Child Essay"),
+            ("https://example.com/doc.pdf", "PDF Link"),
+            ("https://youtube.com/watch?v=1", "Video Link"),
+            ("https://player.fm/episode", "Podcast Link"),
+            ("https://stub.example/page", "Stub Link"),
+            ("mailto:a@example.com", "Mail Link"),
+        ],
+    );
+    let child_html = crawl_html_doc(
+        "Child Essay",
+        &[child_para],
+        &[("https://deep.example/grandchild", "Grandchild")],
+    );
+    let fetcher = CrawlFakeFetcher::new(vec![
+        (
+            "https://yesterweb.org/seed",
+            200,
+            "text/html; charset=utf-8",
+            "https://yesterweb.org/seed",
+            seed_html,
+        ),
+        (
+            "https://palladiummag.com/child",
+            200,
+            "text/html",
+            "https://palladiummag.com/child",
+            child_html,
+        ),
+        (
+            "https://stub.example/page",
+            200,
+            "text/html",
+            "https://stub.example/page",
+            stub_html,
+        ),
+    ]);
+    let summary = crawl::crawl_url_with_fetcher(
+        "https://yesterweb.org/seed",
+        &opts,
+        &fetcher,
+        None,
+    )
+    .unwrap();
+    assert_eq!(summary.kept_docs, 2, "seed + child should pass; stub rejected");
+    assert_eq!(summary.pages_fetched, 3, "filtered URLs must never be fetched");
+    let calls = fetcher.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|u| u == "https://palladiummag.com/child"));
+    assert!(calls.iter().any(|u| u == "https://stub.example/page"));
+    for blocked in [
+        "https://example.com/doc.pdf",
+        "https://youtube.com/watch?v=1",
+        "https://player.fm/episode",
+        "https://deep.example/grandchild",
+    ] {
+        assert!(!calls.iter().any(|u| u == blocked), "blocked/too-deep URL fetched: {}", blocked);
+    }
+    let clean = std::fs::read_to_string(&out).unwrap();
+    let rows: Vec<serde_json::Value> = clean.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    assert!(rows.iter().any(|r| r["title"] == "Seed Essay"));
+    assert!(rows.iter().any(|r| r["title"] == "Child Essay"));
+    let seed_row = rows.iter().find(|r| r["title"] == "Seed Essay").unwrap();
+    assert!(seed_row["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "child_essay"));
+    let rej_path = opts.rejected_path();
+    let rej_text = std::fs::read_to_string(&rej_path).unwrap();
+    let rej: Vec<serde_json::Value> = rej_text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let stub = rej.iter().find(|r| r["title"] == "JS Stub").expect("stub rejected");
+    assert_eq!(stub["reason"], "too_short_or_js_stub");
+}
+
+#[test]
+fn crawl_jev_gate_caches_and_focus_prioritizes_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("crawl.jsonl");
+    let mut opts = crawl_opts(out.clone());
+    opts.max_pages = 2; // seed + one child
+    opts.jev_gate = true;
+    opts.rubric = "substantive open-web essay".to_string();
+    opts.focus = Some("critique of web3".to_string());
+    opts.min_score = 0.35;
+
+    let seed_html = crawl_html_doc(
+        "Gate Seed",
+        &[crawl_long_para("Seed gat essay.", 170)],
+        &[
+            ("https://good.example/good", "Good Focus"),
+            ("https://bad.example/bad", "Bad Focus"),
+        ],
+    );
+    let good_html = crawl_html_doc(
+        "Good Page",
+        &[crawl_long_para("Good page.", 170)],
+        &[],
+    );
+    let bad_html = crawl_html_doc(
+        "Bad Page",
+        &[crawl_long_para("Bad page.", 170)],
+        &[],
+    );
+    let fetcher = CrawlFakeFetcher::new(vec![
+        (
+            "https://seed.example/post",
+            200,
+            "text/html",
+            "https://seed.example/post",
+            seed_html,
+        ),
+        (
+            "https://good.example/good",
+            200,
+            "text/html",
+            "https://good.example/good",
+            good_html,
+        ),
+        (
+            "https://bad.example/bad",
+            200,
+            "text/html",
+            "https://bad.example/bad",
+            bad_html,
+        ),
+    ]);
+    let mut scores = HashMap::new();
+    scores.insert("Gate Seed".to_string(), 0.90f32);
+    scores.insert("Good Focus".to_string(), 0.80f32);
+    scores.insert("Bad Focus".to_string(), 0.10f32);
+    scores.insert("Good Page".to_string(), 0.20f32); // page gate rejects it
+    let jev = PrepareFakeJev::new(scores.clone());
+    let summary = crawl::crawl_url_with_fetcher(
+        "https://seed.example/post",
+        &opts,
+        &fetcher,
+        Some(&jev),
+    )
+    .unwrap();
+    assert_eq!(summary.kept_docs, 1, "only seed passes page Jev gate");
+    let calls = fetcher.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|u| u == "https://good.example/good"));
+    assert!(!calls.iter().any(|u| u == "https://bad.example/bad"));
+    let rej_text = std::fs::read_to_string(opts.rejected_path()).unwrap();
+    let rej: Vec<serde_json::Value> = rej_text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let good_page = rej.iter().find(|r| r["title"] == "Good Page").expect("Good Page rejected");
+    assert_eq!(good_page["reason"], "jev_below_threshold");
+    assert!((good_page["jev_score"].as_f64().unwrap() - 0.20).abs() < 1e-4);
+    assert!(jev.calls.load(Ordering::SeqCst) >= 4);
+
+    // Re-run with the same output dir: HTTP + Jev caches must prevent re-billing.
+    let jev2 = PrepareFakeJev::new(scores);
+    let summary2 = crawl::crawl_url_with_fetcher(
+        "https://seed.example/post",
+        &opts,
+        &fetcher,
+        Some(&jev2),
+    )
+    .unwrap();
+    assert_eq!(jev2.calls.load(Ordering::SeqCst), 0, "cached Jev verdicts must not re-bill");
+    assert!(summary2.jev_cache_hits >= 4);
+    assert_eq!(summary2.jev_fetched, 0);
+}
+
+#[test]
+fn crawl_output_roundtrips_through_ingest_link_graph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("crawl.jsonl");
+    let opts = crawl_opts(out.clone());
+    let seed_html = crawl_html_doc(
+        "Seed Essay",
+        &[crawl_long_para("Seed essay text.", 170)],
+        &[("https://palladiummag.com/child", "Child Essay")],
+    );
+    let child_html = crawl_html_doc(
+        "Child Essay",
+        &[crawl_long_para("Child essay text.", 170)],
+        &[("https://yesterweb.org/seed", "Seed Essay")],
+    );
+    let fetcher = CrawlFakeFetcher::new(vec![
+        (
+            "https://yesterweb.org/seed",
+            200,
+            "text/html",
+            "https://yesterweb.org/seed",
+            seed_html,
+        ),
+        (
+            "https://palladiummag.com/child",
+            200,
+            "text/html",
+            "https://palladiummag.com/child",
+            child_html,
+        ),
+    ]);
+    let summary = crawl::crawl_url_with_fetcher(
+        "https://yesterweb.org/seed",
+        &opts,
+        &fetcher,
+        None,
+    )
+    .unwrap();
+    assert_eq!(summary.kept_docs, 2);
+    assert_eq!(summary.links_resolved, 2, "seed<->child links resolved");
+
+    let cart = tmp.path().join("cart");
+    // Add an unrelated distractor so corpus-centered resonance has a mean direction.
+    let distractor = tmp.path().join("distractor.jsonl");
+    let distractor_row = serde_json::json!({
+        "doc_key": "distractor",
+        "title": "Distractor",
+        "section": "Lead",
+        "year": 2000,
+        "source_url": "python://distractor",
+        "snippet": "distractor",
+        "full_text": "zebra quasar nebula volcano glacier mangrove tundra fjord orchid obsidian cobalt amber ember cipher lattice vortex crescent meadow harbor lantern compass tapestry",
+        "links": []
+    });
+    std::fs::write(&distractor, serde_json::to_string(&distractor_row).unwrap() + "\n").unwrap();
+    with_empty_embedding_keys(|| ingest::ingest_path(&distractor, &cart, None)).unwrap();
+    let n = with_empty_embedding_keys(|| ingest::ingest_path(&out, &cart, None)).unwrap();
+    assert!(n >= 2);
+    let reopened = Cartridge::open(&cart).unwrap();
+    let seed_lead = reopened.data.centroids["seed_essay"].bead_ids[0];
+    let child_lead = reopened.data.centroids["child_essay"].bead_ids[0];
+    assert!(reopened
+        .data
+        .out_links(seed_lead)
+        .iter()
+        .any(|l| l.to_id == child_lead));
+    assert!(reopened
+        .data
+        .out_links(child_lead)
+        .iter()
+        .any(|l| l.to_id == seed_lead));
+
+    let mut engine = Engine::open(&cart).unwrap();
+    let linked = eval_crystal(&mut engine, "seed_essay >> links");
+    assert!(linked.witnesses.iter().any(|w| w.doc_key == "child_essay"));
 }

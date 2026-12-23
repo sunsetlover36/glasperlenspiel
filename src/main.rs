@@ -3,8 +3,10 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use glas::algebra::Value;
+use glas::crawl;
 use glas::engine::Engine;
 use glas::ingest;
+use glas::jev::JevClient;
 use glas::prepare;
 use glas::repl;
 
@@ -13,7 +15,7 @@ use glas::repl;
     name = "glas",
     version,
     about = "Glasperlenspiel — offline algebraic engine & console REPL for playing with knowledge",
-    after_help = "Embeddings: OPENROUTER_API_KEY=... glas seed --out ./cartridges/canon\nLenses:     JEV_API_KEY=... glas lens <name> --rubric \"...\" [--top 300 --seed-expr \"...\"]"
+    after_help = "Embeddings: OPENROUTER_API_KEY=... glas seed --out ./cartridges/canon\nPrepare:    OPENROUTER_API_KEY=... JEV_API_KEY=... glas prepare essays.txt --out clean.jsonl --jev-gate\nCrawl:      JEV_API_KEY=... glas crawl https://example.com/essay --out crawl.jsonl\nLenses:     JEV_API_KEY=... glas lens <name> --rubric \"...\" [--top 300 --seed-expr \"...\"]"
 )]
 struct Cli {
     /// Cartridge directory (meta.sqlite + vectors.f16)
@@ -66,6 +68,47 @@ enum Commands {
         /// Minimum Jev score to keep a document
         #[arg(long, default_value_t = 0.35)]
         min_score: f32,
+    },
+    /// Crawl a web seed (no LLM) and emit clean .jsonl ready for `glas ingest`
+    Crawl {
+        /// Starting URL (e.g. https://yesterweb.org/no-to-web3/)
+        url: String,
+        /// Clean .jsonl output ready for `glas ingest`
+        #[arg(long)]
+        out: PathBuf,
+        /// Rejected records JSONL (defaults to <out>.rejected.jsonl)
+        #[arg(long)]
+        rejected_out: Option<PathBuf>,
+        /// Following depth (1 = seed page + 1 hop of its content links)
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+        /// Maximum total pages fetched including the seed
+        #[arg(long, default_value_t = 30)]
+        max_pages: usize,
+        /// Stay on the seed host instead of following cross-domain essay links
+        #[arg(long, default_value_t = false)]
+        same_domain: bool,
+        /// Skip pages whose doc_key or source_url already exists in the cartridge
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        skip_existing: bool,
+        /// Require Jev page filtering (enabled automatically when a Jev key is set)
+        #[arg(long, default_value_t = false)]
+        jev_gate: bool,
+        /// Disable Jev page filtering even when a Jev key is set
+        #[arg(long, default_value_t = false)]
+        no_jev_gate: bool,
+        /// Jev quality gate rubric
+        #[arg(long, default_value = glas::prepare::DEFAULT_JEV_RUBRIC)]
+        rubric: String,
+        /// Minimum Jev score to keep a page / focus link
+        #[arg(long, default_value_t = 0.35)]
+        min_score: f32,
+        /// Optional topic rubric; ranks/filters outgoing links when page budget is tight
+        #[arg(long)]
+        focus: Option<String>,
+        /// Automatically run `glas ingest` on the crawl output
+        #[arg(long, default_value_t = false)]
+        ingest: bool,
     },
     /// Import local .md/.txt directories or .jsonl files into a cartridge
     Ingest {
@@ -149,6 +192,74 @@ fn main() {
                     summary.links_resolved
                 );
             })
+        }
+        Some(Commands::Crawl {
+            url,
+            out,
+            rejected_out,
+            depth,
+            max_pages,
+            same_domain,
+            skip_existing,
+            jev_gate,
+            no_jev_gate,
+            rubric,
+            min_score,
+            focus,
+            ingest,
+        }) => {
+            let jev_client = if jev_gate || focus.is_some() || !no_jev_gate {
+                JevClient::from_env().ok()
+            } else {
+                None
+            };
+            if jev_gate && no_jev_gate {
+                Err(glas::GlasError::msg(
+                    "--jev-gate and --no-jev-gate cannot be used together",
+                ))
+            } else if jev_gate && jev_client.is_none() {
+                Err(glas::GlasError::msg(
+                    "JEV_API_KEY (or TYPESAFE_API_KEY) is required for --jev-gate",
+                ))
+            } else if focus.is_some() && jev_client.is_none() {
+                Err(glas::GlasError::msg(
+                    "JEV_API_KEY (or TYPESAFE_API_KEY) is required for --focus",
+                ))
+            } else {
+                let opts = crawl::CrawlOptions {
+                    out: out.clone(),
+                    rejected_out,
+                    cartridge: Some(cli.cartridge.clone()),
+                    depth,
+                    max_pages,
+                    same_domain,
+                    skip_existing,
+                    jev_gate: !no_jev_gate && jev_client.is_some(),
+                    rubric,
+                    min_score,
+                    focus,
+                };
+                let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
+                crawl::crawl_url(&url, &opts, scorer).and_then(|_| {
+                    if ingest {
+                        ingest::ingest_path_with_options(&out, &cli.cartridge, None, false)
+                            .map(|n| {
+                                eprintln!(
+                                    "ingested {} bead(s) into {}",
+                                    n,
+                                    cli.cartridge.display()
+                                );
+                            })
+                    } else {
+                        eprintln!(
+                            "[crawl] ready to ingest: glas ingest {} --cartridge {}",
+                            out.display(),
+                            cli.cartridge.display()
+                        );
+                        Ok(())
+                    }
+                })
+            }
         }
         Some(Commands::Ingest {
             path,

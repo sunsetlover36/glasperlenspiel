@@ -1,0 +1,1302 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use reqwest::blocking::Client;
+use rusqlite::{params, Connection, OpenFlags};
+use scraper::{ElementRef, Html, Selector};
+use serde_json::{json, Value};
+use url::Url;
+
+use crate::ingest;
+use crate::prepare::{self, JevScorer};
+use crate::{GlasError, Result};
+
+pub const CRAWL_SKIP_EXTENSIONS: &[&str] = &[
+    ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp3", ".mp4", ".wav", ".zip",
+    ".tar", ".gz",
+];
+
+pub const CRAWL_SKIP_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "vimeo.com",
+    "player.fm",
+    "open.spotify.com",
+    "podcasts.apple.com",
+    "x.com",
+    "twitter.com",
+    "facebook.com",
+    "instagram.com",
+    "tiktok.com",
+    "reddit.com",
+];
+
+const MIN_PAGE_WORDS: usize = 150;
+
+#[derive(Clone, Debug)]
+pub struct CrawlOptions {
+    pub out: PathBuf,
+    pub rejected_out: Option<PathBuf>,
+    pub cartridge: Option<PathBuf>,
+    pub depth: usize,
+    pub max_pages: usize,
+    pub same_domain: bool,
+    pub skip_existing: bool,
+    pub jev_gate: bool,
+    pub rubric: String,
+    pub min_score: f32,
+    pub focus: Option<String>,
+}
+
+impl CrawlOptions {
+    pub fn rejected_path(&self) -> PathBuf {
+        self.rejected_out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(format!("{}.rejected.jsonl", self.out.display())))
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        let dir = self
+            .out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        dir.join("crawl_cache.sqlite")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CrawlSummary {
+    pub pages_fetched: usize,
+    pub kept_docs: usize,
+    pub kept_chunks: usize,
+    pub rejected: usize,
+    pub links_resolved: usize,
+    pub jev_cache_hits: usize,
+    pub jev_fetched: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct FetchedPage {
+    pub status: u16,
+    pub content_type: String,
+    pub final_url: String,
+    pub body: String,
+}
+
+pub trait PageFetcher {
+    fn fetch(&self, url: &str) -> Result<FetchedPage>;
+}
+
+pub struct ReqwestFetcher {
+    client: Client,
+}
+
+impl ReqwestFetcher {
+    pub fn new() -> Result<Self> {
+        let client = Client::builder()
+            .user_agent("glas/0.1 (Glasperlenspiel deterministic web crawler)")
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        Ok(Self { client })
+    }
+}
+
+impl PageFetcher for ReqwestFetcher {
+    fn fetch(&self, url: &str) -> Result<FetchedPage> {
+        let resp = self.client.get(url).send()?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let final_url = resp.url().to_string();
+        let body = resp.text().unwrap_or_default();
+        Ok(FetchedPage {
+            status,
+            content_type,
+            final_url,
+            body,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnchorCandidate {
+    pub target_url: String,
+    pub anchor_text: String,
+    pub surrounding_context: String,
+}
+
+#[derive(Clone, Debug)]
+struct CrawledDoc {
+    doc_key: String,
+    title: String,
+    year: Option<i32>,
+    source_url: String,
+    full_text: String,
+    anchors: Vec<AnchorCandidate>,
+    resolved_links: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct RejectedItem {
+    doc_key: String,
+    title: String,
+    reason: String,
+    jev_score: Option<f32>,
+    full_text: String,
+    source_url: String,
+}
+
+struct CrawlCache {
+    conn: Connection,
+}
+
+impl CrawlCache {
+    fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS http_cache (
+                url TEXT PRIMARY KEY,
+                status INTEGER NOT NULL,
+                content_type TEXT NOT NULL,
+                final_url TEXT NOT NULL,
+                body TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS jev_cache (
+                model TEXT NOT NULL,
+                rubric TEXT NOT NULL,
+                key TEXT NOT NULL,
+                score REAL NOT NULL,
+                PRIMARY KEY(model, rubric, key)
+            );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    fn get_http(&self, url: &str) -> Result<Option<FetchedPage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT status, content_type, final_url, body FROM http_cache WHERE url = ?1",
+        )?;
+        let mut rows = stmt.query(params![url])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(FetchedPage {
+                status: row.get::<_, i64>(0)? as u16,
+                content_type: row.get(1)?,
+                final_url: row.get(2)?,
+                body: row.get(3)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn put_http(&self, url: &str, page: &FetchedPage) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO http_cache (url, status, content_type, final_url, body, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                url,
+                page.status as i64,
+                page.content_type,
+                page.final_url,
+                page.body,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_jev(&self, model: &str, rubric: &str, key: &str) -> Result<Option<f32>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT score FROM jev_cache WHERE model = ?1 AND rubric = ?2 AND key = ?3",
+        )?;
+        let mut rows = stmt.query(params![model, rubric, key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get::<_, f64>(0)? as f32))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn put_jev(&self, model: &str, rubric: &str, key: &str, score: f32) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO jev_cache (model, rubric, key, score) VALUES (?1, ?2, ?3, ?4)",
+            params![model, rubric, key, score as f64],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ExistingIndex {
+    doc_keys: HashSet<String>,
+    urls: HashMap<String, (String, String)>,
+    by_norm: HashMap<String, String>,
+}
+
+impl ExistingIndex {
+    fn load(cartridge: Option<&Path>) -> Result<Self> {
+        let mut idx = ExistingIndex::default();
+        let Some(dir) = cartridge else {
+            return Ok(idx);
+        };
+        let meta = dir.join("meta.sqlite");
+        if !meta.exists() {
+            return Ok(idx);
+        }
+        let conn = Connection::open_with_flags(&meta, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT doc_key, title, source_url FROM beads")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?;
+        for row in rows {
+            let (doc_key, title, source_url) = row?;
+            if doc_key.is_empty() {
+                continue;
+            }
+            idx.doc_keys.insert(doc_key.to_lowercase());
+            idx.by_norm
+                .entry(normalize_ref(&doc_key))
+                .or_insert_with(|| doc_key.clone());
+            if !title.is_empty() {
+                idx.by_norm
+                    .entry(normalize_ref(&title))
+                    .or_insert_with(|| doc_key.clone());
+            }
+            if let Some(canon) = canonicalize_url(&source_url) {
+                idx.urls
+                    .entry(canon)
+                    .or_insert_with(|| (doc_key.clone(), title.clone()));
+            }
+            idx.urls
+                .entry(source_url)
+                .or_insert_with(|| (doc_key.clone(), title));
+        }
+        Ok(idx)
+    }
+}
+
+pub fn crawl_url(url: &str, opts: &CrawlOptions, jev: Option<&dyn JevScorer>) -> Result<CrawlSummary> {
+    let fetcher = ReqwestFetcher::new()?;
+    crawl_url_with_fetcher(url, opts, &fetcher, jev)
+}
+
+pub fn crawl_url_with_fetcher(
+    seed_url: &str,
+    opts: &CrawlOptions,
+    fetcher: &dyn PageFetcher,
+    jev: Option<&dyn JevScorer>,
+) -> Result<CrawlSummary> {
+    if opts.max_pages == 0 {
+        return Err(GlasError::msg("--max-pages must be greater than zero"));
+    }
+    if opts.jev_gate && jev.is_none() {
+        return Err(GlasError::msg(
+            "JEV_API_KEY (or TYPESAFE_API_KEY) is required when --jev-gate is enabled",
+        ));
+    }
+    if opts.focus.is_some() && jev.is_none() {
+        return Err(GlasError::msg(
+            "JEV_API_KEY (or TYPESAFE_API_KEY) is required for --focus link prioritization",
+        ));
+    }
+
+    let seed = canonicalize_url(seed_url)
+        .ok_or_else(|| GlasError::msg(format!("invalid seed URL: {}", seed_url)))?;
+    let seed_url_parsed =
+        Url::parse(&seed).map_err(|e| GlasError::msg(format!("invalid seed URL: {}", e)))?;
+    let seed_host = seed_url_parsed.host_str().unwrap_or("").to_lowercase();
+
+    if let Some(parent) = opts.out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if let Some(parent) = opts.rejected_path().parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let cache = CrawlCache::open(&opts.cache_path())?;
+    let existing = ExistingIndex::load(opts.cartridge.as_deref())?;
+
+    let mut rejected: Vec<RejectedItem> = Vec::new();
+    let mut docs: Vec<CrawledDoc> = Vec::new();
+    let mut used_doc_keys: HashSet<String> = HashSet::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut pages_fetched = 0usize;
+    let mut jev_cache_hits = 0usize;
+    let mut jev_fetched = 0usize;
+    let mut jev_checked = 0usize;
+    let mut focus_checked = 0usize;
+
+    if opts.skip_existing {
+        if let Some((dk, title)) = existing.urls.get(&seed) {
+            rejected.push(RejectedItem {
+                doc_key: dk.clone(),
+                title: title.clone(),
+                reason: "existing_source_url".to_string(),
+                jev_score: None,
+                full_text: String::new(),
+                source_url: seed.clone(),
+            });
+        } else {
+            seen_urls.insert(seed.clone());
+            queue.push_back((seed.clone(), 0));
+        }
+    } else {
+        seen_urls.insert(seed.clone());
+        queue.push_back((seed.clone(), 0));
+    }
+
+    while let Some((url, depth)) = queue.pop_front() {
+        if pages_fetched >= opts.max_pages {
+            break;
+        }
+        if is_filtered_url(&url) {
+            rejected.push(RejectedItem {
+                doc_key: ingest::slug(&title_from_url_str(&url)),
+                title: title_from_url_str(&url),
+                reason: "filtered_url".to_string(),
+                jev_score: None,
+                full_text: String::new(),
+                source_url: url.clone(),
+            });
+            continue;
+        }
+
+        pages_fetched += 1;
+        let (page, cached) = match cache.get_http(&url)? {
+            Some(p) => (p, true),
+            None => {
+                let fetched = match fetcher.fetch(&url) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        rejected.push(RejectedItem {
+                            doc_key: ingest::slug(&title_from_url_str(&url)),
+                            title: title_from_url_str(&url),
+                            reason: "fetch_error".to_string(),
+                            jev_score: None,
+                            full_text: e.to_string(),
+                            source_url: url.clone(),
+                        });
+                        continue;
+                    }
+                };
+                cache.put_http(&url, &fetched)?;
+                (fetched, false)
+            }
+        };
+        eprintln!(
+            "[crawling {}/{}] {}{}",
+            pages_fetched,
+            opts.max_pages,
+            url,
+            if cached { " (cached)" } else { "" }
+        );
+
+        if !(200..300).contains(&page.status) {
+            rejected.push(RejectedItem {
+                doc_key: ingest::slug(&title_from_url_str(&url)),
+                title: title_from_url_str(&url),
+                reason: format!("http_status_{}", page.status),
+                jev_score: None,
+                full_text: String::new(),
+                source_url: canonicalize_url(&page.final_url).unwrap_or(page.final_url),
+            });
+            continue;
+        }
+
+        let mime = page
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if mime != "text/html" && mime != "text/plain" {
+            let source_url = canonicalize_url(&page.final_url).unwrap_or(page.final_url);
+            rejected.push(RejectedItem {
+                doc_key: ingest::slug(&title_from_url_str(&source_url)),
+                title: title_from_url_str(&source_url),
+                reason: "unsupported_content_type".to_string(),
+                jev_score: None,
+                full_text: page.content_type.clone(),
+                source_url,
+            });
+            continue;
+        }
+
+        let extracted = if mime == "text/plain" {
+            extract_plain_text(&page.body, &page.final_url)
+        } else {
+            extract_html_article(&page.body, &page.final_url)
+        };
+        let source_url = extracted
+            .canonical_url
+            .clone()
+            .and_then(|u| canonicalize_url(&u))
+            .unwrap_or_else(|| canonicalize_url(&page.final_url).unwrap_or(page.final_url.clone()));
+        let title = if extracted.title.trim().is_empty() {
+            title_from_url_str(&source_url)
+        } else {
+            extracted.title.trim().to_string()
+        };
+        let base_key = ingest::slug(&title);
+        let word_count = extracted.full_text.split_whitespace().count();
+        if word_count < MIN_PAGE_WORDS {
+            rejected.push(RejectedItem {
+                doc_key: base_key,
+                title,
+                reason: "too_short_or_js_stub".to_string(),
+                jev_score: None,
+                full_text: extracted.full_text,
+                source_url,
+            });
+            continue;
+        }
+
+        if opts.skip_existing
+            && (existing.doc_keys.contains(&base_key.to_lowercase())
+                || existing.urls.contains_key(&source_url))
+        {
+            let reason = if existing.doc_keys.contains(&base_key.to_lowercase()) {
+                "existing_doc_key"
+            } else {
+                "existing_source_url"
+            };
+            rejected.push(RejectedItem {
+                doc_key: base_key,
+                title,
+                reason: reason.to_string(),
+                jev_score: None,
+                full_text: extracted.full_text,
+                source_url,
+            });
+            continue;
+        }
+
+        let mut doc_key = base_key.clone();
+        let mut suffix = 2usize;
+        while used_doc_keys.contains(&doc_key.to_lowercase()) {
+            doc_key = format!("{}_{}", base_key, suffix);
+            suffix += 1;
+        }
+
+        let mut jev_score = None;
+        if opts.jev_gate {
+            let scorer = jev.expect("checked above");
+            let rubric = opts.rubric.trim();
+            if rubric.is_empty() {
+                return Err(GlasError::msg("Jev gate rubric cannot be empty"));
+            }
+            jev_checked += 1;
+            let model = scorer.model();
+            let key = source_url.clone();
+            let score = if let Some(cached_score) = cache.get_jev(&model, rubric, &key)? {
+                jev_cache_hits += 1;
+                cached_score
+            } else {
+                let lead = lead_text_for_jev(&title, &extracted.full_text);
+                let prob = scorer.score(&title, &lead, rubric)?;
+                cache.put_jev(&model, rubric, &key, prob)?;
+                jev_fetched += 1;
+                prob
+            };
+            eprintln!(
+                "[jev gate {}] {} -> {:.3}",
+                jev_checked, source_url, score
+            );
+            if score < opts.min_score {
+                rejected.push(RejectedItem {
+                    doc_key,
+                    title,
+                    reason: "jev_below_threshold".to_string(),
+                    jev_score: Some(score),
+                    full_text: extracted.full_text,
+                    source_url,
+                });
+                continue;
+            }
+            jev_score = Some(score);
+        }
+        let _ = jev_score;
+
+        used_doc_keys.insert(doc_key.to_lowercase());
+        let anchors = extracted.anchors;
+
+        // Enqueue links up to the remaining page budget (and rank by --focus if tight).
+        if depth < opts.depth {
+            let mut candidates: Vec<AnchorCandidate> = Vec::new();
+            let mut local_seen: HashSet<String> = HashSet::new();
+            for a in &anchors {
+                let target = match canonicalize_url(&a.target_url) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                if target == source_url {
+                    continue;
+                }
+                if is_filtered_url(&target) {
+                    continue;
+                }
+                if opts.same_domain {
+                    if let Ok(u) = Url::parse(&target) {
+                        if u.host_str().unwrap_or("").to_lowercase() != seed_host {
+                            continue;
+                        }
+                    }
+                }
+                if !local_seen.insert(target.clone()) {
+                    continue;
+                }
+                if seen_urls.contains(&target) {
+                    continue;
+                }
+                if opts.skip_existing {
+                    if let Some((dk, existing_title)) = existing.urls.get(&target) {
+                        if seen_urls.insert(target.clone()) {
+                            rejected.push(RejectedItem {
+                                doc_key: dk.clone(),
+                                title: existing_title.clone(),
+                                reason: "existing_source_url".to_string(),
+                                jev_score: None,
+                                full_text: String::new(),
+                                source_url: target.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                }
+                candidates.push(AnchorCandidate {
+                    target_url: target,
+                    anchor_text: a.anchor_text.clone(),
+                    surrounding_context: a.surrounding_context.clone(),
+                });
+            }
+
+            let free = opts
+                .max_pages
+                .saturating_sub(pages_fetched + queue.len());
+            if free > 0 && !candidates.is_empty() {
+                if let Some(focus) = opts.focus.as_deref() {
+                    if candidates.len() > free {
+                        let scorer = jev.expect("checked above");
+                        let model = scorer.model();
+                        let rubric = focus.trim();
+                        if rubric.is_empty() {
+                            return Err(GlasError::msg("--focus rubric cannot be empty"));
+                        }
+                        let mut scored: Vec<(f32, AnchorCandidate)> = Vec::with_capacity(candidates.len());
+                        for (idx, cand) in candidates.into_iter().enumerate() {
+                            focus_checked += 1;
+                            let key = format!("focus:{}", cand.target_url);
+                            let score = if let Some(s) = cache.get_jev(&model, rubric, &key)? {
+                                jev_cache_hits += 1;
+                                s
+                            } else {
+                                let text = if cand.surrounding_context.trim().is_empty() {
+                                    cand.anchor_text.clone()
+                                } else {
+                                    format!(
+                                        "{}\n\n{}",
+                                        cand.anchor_text, cand.surrounding_context
+                                    )
+                                };
+                                let prob = scorer.score(&cand.anchor_text, &text, rubric)?;
+                                cache.put_jev(&model, rubric, &key, prob)?;
+                                jev_fetched += 1;
+                                prob
+                            };
+                            eprintln!(
+                                "[jev focus {}/{}] {} -> {:.3}",
+                                idx + 1,
+                                focus_checked,
+                                cand.target_url,
+                                score
+                            );
+                            if score >= opts.min_score {
+                                scored.push((score, cand));
+                            }
+                        }
+                        scored.sort_by(|a, b| {
+                            b.0.partial_cmp(&a.0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| a.1.target_url.cmp(&b.1.target_url))
+                        });
+                        candidates = scored.into_iter().take(free).map(|(_, c)| c).collect();
+                    }
+                }
+                if candidates.len() > free {
+                    candidates.truncate(free);
+                }
+                for cand in candidates {
+                    if seen_urls.insert(cand.target_url.clone()) {
+                        queue.push_back((cand.target_url, depth + 1));
+                    }
+                }
+            }
+        }
+
+        docs.push(CrawledDoc {
+            doc_key,
+            title,
+            year: extracted.year,
+            source_url,
+            full_text: extracted.full_text,
+            anchors,
+            resolved_links: Vec::new(),
+        });
+    }
+
+    // Resolve inter-article links across the kept crawl batch and existing cartridge.
+    let mut batch_urls: HashMap<String, String> = HashMap::new();
+    let mut batch_by_norm: HashMap<String, String> = HashMap::new();
+    for d in &docs {
+        if let Some(u) = canonicalize_url(&d.source_url) {
+            batch_urls.entry(u).or_insert_with(|| d.doc_key.clone());
+        }
+        batch_by_norm
+            .entry(normalize_ref(&d.doc_key))
+            .or_insert_with(|| d.doc_key.clone());
+        batch_by_norm
+            .entry(normalize_ref(&d.title))
+            .or_insert_with(|| d.doc_key.clone());
+    }
+
+    let mut links_resolved = 0usize;
+    for d in docs.iter_mut() {
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        for a in &d.anchors {
+            let target = canonicalize_url(&a.target_url).unwrap_or_else(|| a.target_url.clone());
+            let found = batch_urls
+                .get(&target)
+                .cloned()
+                .or_else(|| existing.urls.get(&target).map(|(dk, _)| dk.clone()))
+                .or_else(|| {
+                    let norm = normalize_ref(&a.anchor_text);
+                    batch_by_norm
+                        .get(&norm)
+                        .cloned()
+                        .or_else(|| existing.by_norm.get(&norm).cloned())
+                });
+            if let Some(dk) = found {
+                if dk.to_lowercase() != d.doc_key.to_lowercase() {
+                    targets.insert(dk);
+                }
+            }
+        }
+        links_resolved += targets.len();
+        d.resolved_links = targets.into_iter().collect();
+    }
+
+    // Chunk and write clean/rejected JSONL atomically.
+    let mut clean_lines: Vec<String> = Vec::new();
+    let mut kept_chunks = 0usize;
+    for d in &docs {
+        let chunks = prepare::chunk_document(&d.full_text, "");
+        if chunks.is_empty() {
+            rejected.push(RejectedItem {
+                doc_key: d.doc_key.clone(),
+                title: d.title.clone(),
+                reason: "empty_chunks".to_string(),
+                jev_score: None,
+                full_text: d.full_text.clone(),
+                source_url: d.source_url.clone(),
+            });
+            continue;
+        }
+        for (section, chunk) in chunks {
+            kept_chunks += 1;
+            let row = json!({
+                "doc_key": d.doc_key,
+                "title": d.title,
+                "section": section,
+                "year": d.year,
+                "source_url": d.source_url,
+                "snippet": truncate_chars(&chunk, 180),
+                "full_text": chunk,
+                "mentions": [],
+                "links": d.resolved_links,
+            });
+            clean_lines.push(serde_json::to_string(&row)?);
+        }
+    }
+
+    let rejected_lines: Vec<String> = rejected
+        .iter()
+        .map(|r| {
+            serde_json::to_string(&json!({
+                "doc_key": r.doc_key,
+                "title": r.title,
+                "reason": r.reason,
+                "jev_score": r.jev_score,
+                "source_url": r.source_url,
+                "full_text": r.full_text,
+            }))
+            .map_err(GlasError::from)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    atomic_write_lines(&opts.out, &clean_lines)?;
+    atomic_write_lines(&opts.rejected_path(), &rejected_lines)?;
+
+    let summary = CrawlSummary {
+        pages_fetched,
+        kept_docs: docs.len(),
+        kept_chunks,
+        rejected: rejected.len(),
+        links_resolved,
+        jev_cache_hits,
+        jev_fetched,
+    };
+    eprintln!(
+        "[crawl] summary: fetched {} page(s) · kept {} docs / {} chunks · rejected {} · links {} · jev cache hits {} / fetched {}",
+        summary.pages_fetched,
+        summary.kept_docs,
+        summary.kept_chunks,
+        summary.rejected,
+        summary.links_resolved,
+        summary.jev_cache_hits,
+        summary.jev_fetched
+    );
+    Ok(summary)
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedArticle {
+    pub title: String,
+    pub year: Option<i32>,
+    pub canonical_url: Option<String>,
+    pub full_text: String,
+    pub anchors: Vec<AnchorCandidate>,
+}
+
+fn extract_plain_text(body: &str, final_url: &str) -> ExtractedArticle {
+    let paragraphs: Vec<String> = body
+        .split("\n\n")
+        .map(|p| normalize_inline_ws(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let full_text = if paragraphs.is_empty() {
+        normalize_inline_ws(body)
+    } else {
+        paragraphs.join("\n\n")
+    };
+    let title = title_from_url_str(final_url);
+    let year = ingest::extract_year(&full_text).or_else(|| year_from_url(final_url));
+    ExtractedArticle {
+        title,
+        year,
+        canonical_url: Some(final_url.to_string()),
+        full_text,
+        anchors: Vec::new(),
+    }
+}
+
+pub fn extract_html_article(html: &str, final_url: &str) -> ExtractedArticle {
+    let document = Html::parse_document(html);
+    let title = extract_title(&document, final_url);
+    let canonical_url = extract_canonical(&document, final_url);
+    let year = extract_year_from_html(&document, final_url);
+
+    let p_selector = Selector::parse("p, h1, h2, h3, h4, h5, h6, blockquote, pre, li").unwrap();
+    let article_sel = Selector::parse("article").unwrap();
+    let main_sel = Selector::parse("main").unwrap();
+    let body_sel = Selector::parse("body").unwrap();
+
+    let mut preferred_roots: Vec<ElementRef> = Vec::new();
+    preferred_roots.extend(document.select(&article_sel));
+    preferred_roots.extend(document.select(&main_sel));
+
+    let mut best_pref: Option<(usize, ElementRef, Vec<String>)> = None;
+    for root in &preferred_roots {
+        let blocks = extract_blocks(*root, &p_selector);
+        let words = blocks
+            .iter()
+            .map(|b| b.split_whitespace().count())
+            .sum::<usize>();
+        if best_pref
+            .as_ref()
+            .map(|(w, _, _)| words > *w)
+            .unwrap_or(true)
+        {
+            best_pref = Some((words, *root, blocks));
+        }
+    }
+
+    let (root_blocks, root_for_links) = if let Some((words, best_root, blocks)) = best_pref {
+        if words >= 50 {
+            (blocks, best_root)
+        } else if let Some(body) = document.select(&body_sel).next() {
+            (extract_blocks(body, &p_selector), body)
+        } else {
+            (blocks, preferred_roots[0])
+        }
+    } else if let Some(body) = document.select(&body_sel).next() {
+        (extract_blocks(body, &p_selector), body)
+    } else {
+        (Vec::new(), document.root_element())
+    };
+
+    let full_text = root_blocks.join("\n\n");
+    let anchors = extract_anchors(root_for_links, final_url);
+    ExtractedArticle {
+        title,
+        year,
+        canonical_url,
+        full_text,
+        anchors,
+    }
+}
+
+fn extract_title(document: &Html, final_url: &str) -> String {
+    let og_sel = Selector::parse("meta[property=\"og:title\"]").unwrap();
+    if let Some(el) = document.select(&og_sel).next() {
+        if let Some(content) = el.attr("content") {
+            let t = normalize_inline_ws(content);
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    let title_sel = Selector::parse("title").unwrap();
+    if let Some(el) = document.select(&title_sel).next() {
+        let t = normalize_inline_ws(&el.text().collect::<String>());
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let h1_sel = Selector::parse("h1").unwrap();
+    if let Some(el) = document.select(&h1_sel).next() {
+        let t = normalize_inline_ws(&el.text().collect::<String>());
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    title_from_url_str(final_url)
+}
+
+fn extract_canonical(document: &Html, final_url: &str) -> Option<String> {
+    let sel = Selector::parse("link[rel]").unwrap();
+    for el in document.select(&sel) {
+        let is_canonical = el
+            .attr("rel")
+            .map(|r| r.split_whitespace().any(|t| t.eq_ignore_ascii_case("canonical")))
+            .unwrap_or(false);
+        if !is_canonical {
+            continue;
+        }
+        if let Some(href) = el.attr("href") {
+            if let Some(u) = resolve_url(final_url, href) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+fn extract_year_from_html(document: &Html, final_url: &str) -> Option<i32> {
+    let meta_sel = Selector::parse("meta[property=\"article:published_time\"]").unwrap();
+    for el in document.select(&meta_sel) {
+        if let Some(c) = el.attr("content") {
+            if let Some(y) = year_from_text(c) {
+                return Some(y);
+            }
+        }
+    }
+    let time_sel = Selector::parse("time[datetime]").unwrap();
+    for el in document.select(&time_sel) {
+        if let Some(dt) = el.attr("datetime") {
+            if let Some(y) = year_from_text(dt) {
+                return Some(y);
+            }
+        }
+    }
+    year_from_url(final_url)
+}
+
+fn extract_blocks(root: ElementRef, block_sel: &Selector) -> Vec<String> {
+    let inner_sel =
+        Selector::parse("p, h1, h2, h3, h4, h5, h6, blockquote, pre, li").unwrap();
+    let mut out = Vec::new();
+    for el in root.select(block_sel) {
+        if has_noise_ancestor(&el) {
+            continue;
+        }
+        let tag = el.value().name().to_ascii_lowercase();
+        if matches!(tag.as_str(), "blockquote" | "pre" | "li") && el.select(&inner_sel).next().is_some() {
+            continue;
+        }
+        let text = normalize_inline_ws(&el.text().collect::<String>());
+        if text.is_empty() {
+            continue;
+        }
+        if out.last().map(|s| s == &text).unwrap_or(false) {
+            continue;
+        }
+        out.push(text);
+    }
+    out
+}
+
+fn extract_anchors(root: ElementRef, base_url: &str) -> Vec<AnchorCandidate> {
+    let anchor_sel = Selector::parse("a[href]").unwrap();
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let page_canon = canonicalize_url(base_url);
+    let ctx_sel = Selector::parse("p, li, blockquote, figcaption, td").unwrap();
+    for a in root.select(&anchor_sel) {
+        if has_noise_ancestor(&a) {
+            continue;
+        }
+        let href = match a.attr("href") {
+            Some(h) => h.trim(),
+            None => continue,
+        };
+        if href.is_empty()
+            || href.starts_with('#')
+            || href.to_ascii_lowercase().starts_with("mailto:")
+            || href.to_ascii_lowercase().starts_with("javascript:")
+            || href.to_ascii_lowercase().starts_with("tel:")
+        {
+            continue;
+        }
+        let target = match resolve_url(base_url, href) {
+            Some(t) => t,
+            None => continue,
+        };
+        if page_canon.as_deref() == Some(target.as_str()) {
+            continue;
+        }
+        let anchor_text = normalize_inline_ws(&a.text().collect::<String>());
+        let anchor_text = if anchor_text.is_empty() {
+            a.attr("title")
+                .map(normalize_inline_ws)
+                .unwrap_or_default()
+        } else {
+            anchor_text
+        };
+        if anchor_text.is_empty() {
+            continue;
+        }
+        let mut context = String::new();
+        let mut cur = a.parent().and_then(ElementRef::wrap);
+        while let Some(e) = cur {
+            if ctx_sel.matches(&e) {
+                context = truncate_chars(&normalize_inline_ws(&e.text().collect::<String>()), 300);
+                if !context.is_empty() {
+                    break;
+                }
+            }
+            cur = e.parent().and_then(ElementRef::wrap);
+        }
+        if context.is_empty() {
+            context = anchor_text.clone();
+        }
+        if seen.insert(target.clone()) {
+            out.push(AnchorCandidate {
+                target_url: target,
+                anchor_text,
+                surrounding_context: context,
+            });
+        }
+    }
+    out
+}
+
+fn is_noise_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "noscript"
+            | "nav"
+            | "header"
+            | "footer"
+            | "aside"
+            | "form"
+            | "svg"
+            | "template"
+    )
+}
+
+fn is_noise_attr_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    for raw in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let tok = raw.trim_matches('_');
+        if matches!(
+            tok,
+            "cookie"
+                | "cookies"
+                | "consent"
+                | "subscribe"
+                | "subscription"
+                | "newsletter"
+                | "comment"
+                | "comments"
+                | "disqus"
+                | "share"
+                | "sharing"
+                | "social"
+                | "related"
+                | "promo"
+                | "promotion"
+                | "advert"
+                | "advertisement"
+                | "sponsor"
+                | "sponsored"
+                | "sidebar"
+                | "breadcrumb"
+                | "breadcrumbs"
+                | "navbar"
+                | "navigation"
+                | "menu"
+                | "popup"
+                | "modal"
+                | "paywall"
+                | "banner"
+                | "signup"
+                | "cookiebanner"
+                | "cookieconsent"
+                | "commentlist"
+                | "commentslist"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_noise_element(el: &ElementRef) -> bool {
+    let tag = el.value().name().to_ascii_lowercase();
+    if is_noise_tag(&tag) {
+        return true;
+    }
+    if let Some(cls) = el.attr("class") {
+        if is_noise_attr_text(cls) {
+            return true;
+        }
+    }
+    if let Some(id) = el.attr("id") {
+        if is_noise_attr_text(id) {
+            return true;
+        }
+    }
+    if let Some(role) = el.attr("role") {
+        let r = role.to_ascii_lowercase();
+        if matches!(r.as_str(), "navigation" | "banner" | "contentinfo" | "complementary" | "search") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_noise_ancestor(el: &ElementRef) -> bool {
+    let mut cur = Some(*el);
+    while let Some(e) = cur {
+        if is_noise_element(&e) {
+            return true;
+        }
+        cur = e.parent().and_then(ElementRef::wrap);
+    }
+    false
+}
+
+fn normalize_inline_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_ref(s: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let collapsed = normalize_inline_ws(s);
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    }
+}
+
+fn lead_text_for_jev(title: &str, full_text: &str) -> String {
+    let words: Vec<&str> = full_text.split_whitespace().collect();
+    let take = words.len().min(280);
+    let excerpt = words[..take].join(" ");
+    format!("{}\n\n{}", title.trim(), excerpt)
+}
+
+fn year_from_text(s: &str) -> Option<i32> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if prev_ok && next_ok {
+                if let Ok(y) = s[i..i + 4].parse::<i32>() {
+                    if (1900..=2100).contains(&y) {
+                        return Some(y);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn year_from_url(url: &str) -> Option<i32> {
+    let u = Url::parse(url).ok()?;
+    let path = u.path();
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in segs.iter().rev() {
+        if let Some(y) = year_from_text(seg) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn title_from_url_str(url: &str) -> String {
+    if let Ok(u) = Url::parse(url) {
+        let segs: Vec<&str> = u
+            .path_segments()
+            .map(|s| s.filter(|x| !x.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(last) = segs.last() {
+            let cleaned = last
+                .trim_end_matches(".html")
+                .trim_end_matches(".htm")
+                .replace(['-', '_'], " ");
+            let cleaned = normalize_inline_ws(&cleaned);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        if let Some(h) = u.host_str() {
+            return h.to_string();
+        }
+    }
+    url.to_string()
+}
+
+pub fn canonicalize_url(raw: &str) -> Option<String> {
+    let mut u = Url::parse(raw.trim()).ok()?;
+    let scheme = u.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    u.set_fragment(None);
+    let path = u.path().to_string();
+    if path.len() > 1 {
+        let trimmed = path.trim_end_matches('/').to_string();
+        u.set_path(if trimmed.is_empty() { "/" } else { &trimmed });
+    }
+    Some(u.to_string())
+}
+
+fn resolve_url(base_url: &str, href: &str) -> Option<String> {
+    let base = Url::parse(base_url).ok()?;
+    let joined = base.join(href.trim()).ok()?;
+    canonicalize_url(joined.as_str())
+}
+
+pub fn is_filtered_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else {
+        return true;
+    };
+    let scheme = u.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return true;
+    }
+    let path = u.path().to_ascii_lowercase();
+    if CRAWL_SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext)) {
+        return true;
+    }
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let host_no_www = host.strip_prefix("www.").unwrap_or(&host);
+    for domain in CRAWL_SKIP_DOMAINS {
+        if host_no_www == *domain || host_no_www.ends_with(&format!(".{}", domain)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn atomic_write_lines(path: &Path, lines: &[String]) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| GlasError::msg(format!("invalid output path {}", path.display())))?;
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", file_name, std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        for line in lines {
+            f.write_all(line.as_bytes())?;
+            f.write_all(b"\n")?;
+        }
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn parse_rejected_rows(path: &Path) -> Result<Vec<Value>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path)?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(serde_json::from_str(t)?);
+    }
+    Ok(out)
+}

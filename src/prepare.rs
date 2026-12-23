@@ -1041,7 +1041,7 @@ impl PrepareJevCache {
 
 /// Deterministic document chunker for prepared prose. Keeps all source
 /// paragraphs verbatim and splits into 150..320-word chunks when possible.
-fn chunk_document(text: &str, doc_section: &str) -> Vec<(String, String)> {
+pub(crate) fn chunk_document(text: &str, doc_section: &str) -> Vec<(String, String)> {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut cur: Vec<&str> = Vec::new();
     for line in text.lines() {

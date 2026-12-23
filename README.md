@@ -11,6 +11,32 @@ cargo test
 
 The binary is `target/release/glas`.
 
+## Setup (zero-env-hassle)
+
+```sh
+glas setup                 # prompts for OpenRouter key, Jev key, default cartridge
+glas setup --show          # shows config path + masked keys
+# inside the REPL:
+:setup                     # interactive prompt
+:setup show                # inspect config
+```
+
+Config lives at `~/.config/glas/config.toml` (override with `GLAS_CONFIG_PATH`, or `$XDG_CONFIG_HOME/glas/config.toml`).
+Keys are saved atomically with mode `0600` on Unix and always masked in output (`sk-or-…a1b2`).
+Non-empty environment variables always win over `config.toml`:
+
+```toml
+openrouter_api_key = "..."
+openai_api_key = "..."
+jev_api_key = "..."
+openrouter_embedding_model = "openai/text-embedding-3-large"
+prepare_model = "deepseek/deepseek-v4.1-flash-1214"
+jev_model = "jev-latest"
+default_cartridge = "./cartridges/canon"
+```
+
+If `--cartridge` is omitted, `glas` uses `default_cartridge` from config, then falls back to `./cartridges/canon`.
+
 ## Quick start
 
 Seed the canonical cartridge (Wikipedia + OpenRouter embeddings; `--limit 1800` caps chunks):
@@ -67,6 +93,9 @@ JEV_API_KEY=... glas crawl https://yesterweb.org/no-to-web3/ \
   --max-pages 30 \
   --jev-gate \
   --focus "critique of web3 and decentralization"
+# Algebra steering from the cartridge (a non-empty Crystal):
+#   --by 'me - "crypto casino"'   (alias: --steer '...')
+# The steer expression ranks outgoing links; Jev page-gating still filters fetched pages.
 # Jev gate is enabled automatically when JEV_API_KEY / TYPESAFE_API_KEY is set;
 # disable with --no-jev-gate, or force --jev-gate (errors if the key is missing).
 # --same-domain stays on the seed host; default follows cross-domain essay links.
@@ -124,6 +153,9 @@ Meta-commands (they do not consume moves):
 | `:tree`, `:goto <n>`, `:back` | Inspect and branch the move tree chess-style |
 | `:symbols` | List cultivated personal symbols and Jev lenses |
 | `:lens <name> [@ <seed expr>] = "<rubric>"` | Score 120 distinct documents (rubric-guided or seeded) via Jev, cache `jev_scores`, print coverage and Position Card |
+| `:setup [show]` | Configure API keys/default cartridge or show masked config |
+| `:add <path> [-y]` | Prepare a local file/dir, preview kept/rejected, then ingest and hot-reload the live cartridge |
+| `:add <url>` / `:crawl <url>` | Crawl a URL (no LLM), optional `by <expr>` link steering, preview `[Y/n/inspect]`, then hot-reload |
 | `:save <file.glas>`, `:load <file.glas>` | Save/load the current line |
 | `:solve full` | Scan the full candidate pool instead of the coarse top-400 |
 
@@ -232,6 +264,30 @@ and usable in the loaded tree, but never overwrite persistent personal data in `
 from the current persistent baseline, so repeated replays do not feed prior mutations back in; partial progress is
 kept on a failed or interrupted load, and `:save` records the game for later. Ordinary interactive declarations and
 cultivation (outside replay) persist normally. `let a` never clears an existing symbol or its poles.
+
+### Live `:add` / `:crawl` and hot reload
+
+Inside the REPL (outside `:load` replay overlays):
+
+```text
+:add essays.txt -y
+:add https://example.com/essay --max-pages 20 -y
+:crawl https://example.com/essay --max-pages 20 -y by me - "crypto casino"
+```
+
+`by <expr>` (and CLI `glas crawl --by` / `--steer`) evaluates any `glas` expression in the current
+state — `_`, user symbols, lenses, text literals, functions — to a non-empty `Crystal`, batch-embeds
+outgoing link texts (anchor + surrounding context) into the cartridge's embedding space, and ranks
+which links to follow. Jev page-gating remains active when a Jev key exists in env/config (unless
+`--no-jev`). `--focus` and `by <expr>` cannot be mixed in the same REPL call.
+
+Staging outputs and shared caches live under `<cartridge>/staging/` (`staged.jsonl`,
+`rejected.jsonl`, `crawl_cache.sqlite`, `prepare_cache.sqlite`). Without `-y`, `:add`/`:crawl`
+prints a preview and asks `Ingest N chunk(s) from M doc(s) into <cartridge>? [Y/n/inspect]`.
+On acceptance the new beads are ingested and the active cartridge is hot-reloaded in place:
+the move tree, symbols, `_`, and law mode stay intact, and loaded lens score vectors extend with
+`NaN` for the new beads so `scored/total` coverage remains honest. `:load` replays remain a
+read-only session overlay; `:add` inside an overlay is refused.
 
 ### Text literals and caching
 

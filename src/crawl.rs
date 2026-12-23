@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
@@ -10,6 +11,8 @@ use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
 use url::Url;
 
+use crate::algebra::{self, Crystal, LawMode};
+use crate::cartridge::CartridgeData;
 use crate::ingest;
 use crate::prepare::{self, JevScorer};
 use crate::{GlasError, Result};
@@ -37,6 +40,14 @@ pub const CRAWL_SKIP_DOMAINS: &[&str] = &[
 const MIN_PAGE_WORDS: usize = 150;
 
 #[derive(Clone, Debug)]
+pub struct SteerTarget {
+    pub crystal: Crystal,
+    pub data: Arc<CartridgeData>,
+    pub mode: LawMode,
+    pub cartridge_dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
 pub struct CrawlOptions {
     pub out: PathBuf,
     pub rejected_out: Option<PathBuf>,
@@ -49,6 +60,8 @@ pub struct CrawlOptions {
     pub rubric: String,
     pub min_score: f32,
     pub focus: Option<String>,
+    pub steer: Option<SteerTarget>,
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl CrawlOptions {
@@ -59,6 +72,9 @@ impl CrawlOptions {
     }
 
     pub fn cache_path(&self) -> PathBuf {
+        if let Some(dir) = &self.cache_dir {
+            return dir.join("crawl_cache.sqlite");
+        }
         let dir = self
             .out
             .parent()
@@ -77,6 +93,7 @@ pub struct CrawlSummary {
     pub links_resolved: usize,
     pub jev_cache_hits: usize,
     pub jev_fetched: usize,
+    pub top_docs: Vec<(String, Option<f32>, Option<f32>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +159,8 @@ struct CrawledDoc {
     full_text: String,
     anchors: Vec<AnchorCandidate>,
     resolved_links: Vec<String>,
+    jev_score: Option<f32>,
+    steer_score: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +372,7 @@ pub fn crawl_url_with_fetcher(
     let mut jev_fetched = 0usize;
     let mut jev_checked = 0usize;
     let mut focus_checked = 0usize;
+    let mut steer_scores_by_url: HashMap<String, f32> = HashMap::new();
 
     if opts.skip_existing {
         if let Some((dk, title)) = existing.urls.get(&seed) {
@@ -507,7 +527,7 @@ pub fn crawl_url_with_fetcher(
             suffix += 1;
         }
 
-        let mut jev_score = None;
+        let mut jev_score: Option<f32> = None;
         if opts.jev_gate {
             let scorer = jev.expect("checked above");
             let rubric = opts.rubric.trim();
@@ -544,7 +564,6 @@ pub fn crawl_url_with_fetcher(
             }
             jev_score = Some(score);
         }
-        let _ = jev_score;
 
         used_doc_keys.insert(doc_key.to_lowercase());
         let anchors = extracted.anchors;
@@ -603,7 +622,55 @@ pub fn crawl_url_with_fetcher(
                 .max_pages
                 .saturating_sub(pages_fetched + queue.len());
             if free > 0 && !candidates.is_empty() {
-                if let Some(focus) = opts.focus.as_deref() {
+                if let Some(steer) = &opts.steer {
+                    let texts: Vec<String> = candidates
+                        .iter()
+                        .map(|cand| {
+                            let ctx = truncate_chars(&cand.surrounding_context, 240);
+                            let raw = if ctx.trim().is_empty() {
+                                cand.anchor_text.clone()
+                            } else {
+                                format!("{} — {}", cand.anchor_text, ctx)
+                            };
+                            truncate_chars(&raw, 420)
+                        })
+                        .collect();
+                    let (vecs, _model) = ingest::embed_texts_for_cartridge(
+                        &steer.cartridge_dir,
+                        steer.data.dim,
+                        &texts,
+                    )?;
+                    if vecs.len() != candidates.len() {
+                        return Err(GlasError::msg(format!(
+                            "link steer embedding returned {} vector(s) for {} link(s)",
+                            vecs.len(),
+                            candidates.len()
+                        )));
+                    }
+                    let mut scored: Vec<(f32, AnchorCandidate)> = Vec::with_capacity(candidates.len());
+                    for (cand, vec) in candidates.into_iter().zip(vecs.iter()) {
+                        let score = algebra::score_external_vector(
+                            &steer.crystal,
+                            &steer.data,
+                            vec,
+                            steer.mode,
+                        );
+                        steer_scores_by_url.insert(cand.target_url.clone(), score);
+                        scored.push((score, cand));
+                    }
+                    scored.sort_by(|a, b| {
+                        b.0.partial_cmp(&a.0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.1.target_url.cmp(&b.1.target_url))
+                    });
+                    let top_trace: Vec<String> = scored
+                        .iter()
+                        .take(5)
+                        .map(|(score, cand)| format!("{} ({:.2})", cand.anchor_text, score))
+                        .collect();
+                    eprintln!("[steer] top links: {}", top_trace.join(", "));
+                    candidates = scored.into_iter().take(free).map(|(_, c)| c).collect();
+                } else if let Some(focus) = opts.focus.as_deref() {
                     if candidates.len() > free {
                         let scorer = jev.expect("checked above");
                         let model = scorer.model();
@@ -662,6 +729,7 @@ pub fn crawl_url_with_fetcher(
             }
         }
 
+        let steer_score = steer_scores_by_url.get(&source_url).copied();
         docs.push(CrawledDoc {
             doc_key,
             title,
@@ -670,6 +738,8 @@ pub fn crawl_url_with_fetcher(
             full_text: extracted.full_text,
             anchors,
             resolved_links: Vec::new(),
+            jev_score,
+            steer_score,
         });
     }
 
@@ -765,6 +835,18 @@ pub fn crawl_url_with_fetcher(
     atomic_write_lines(&opts.out, &clean_lines)?;
     atomic_write_lines(&opts.rejected_path(), &rejected_lines)?;
 
+    let mut top_docs: Vec<(String, Option<f32>, Option<f32>)> = docs
+        .iter()
+        .map(|d| (d.title.clone(), d.jev_score, d.steer_score))
+        .collect();
+    top_docs.sort_by(|a, b| {
+        let sa = a.2.or(a.1);
+        let sb = b.2.or(b.1);
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    top_docs.truncate(5);
     let summary = CrawlSummary {
         pages_fetched,
         kept_docs: docs.len(),
@@ -773,6 +855,7 @@ pub fn crawl_url_with_fetcher(
         links_resolved,
         jev_cache_hits,
         jev_fetched,
+        top_docs,
     };
     eprintln!(
         "[crawl] summary: fetched {} page(s) · kept {} docs / {} chunks · rejected {} · links {} · jev cache hits {} / fetched {}",

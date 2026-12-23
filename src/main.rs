@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use glas::algebra::Value;
+use glas::config;
 use glas::crawl;
 use glas::engine::Engine;
 use glas::ingest;
@@ -15,12 +16,12 @@ use glas::repl;
     name = "glas",
     version,
     about = "Glasperlenspiel — offline algebraic engine & console REPL for playing with knowledge",
-    after_help = "Embeddings: OPENROUTER_API_KEY=... glas seed --out ./cartridges/canon\nPrepare:    OPENROUTER_API_KEY=... JEV_API_KEY=... glas prepare essays.txt --out clean.jsonl --jev-gate\nCrawl:      JEV_API_KEY=... glas crawl https://example.com/essay --out crawl.jsonl\nLenses:     JEV_API_KEY=... glas lens <name> --rubric \"...\" [--top 300 --seed-expr \"...\"]"
+    after_help = "Setup:      glas setup            (saves keys/default cartridge in ~/.config/glas/config.toml)\nEmbeddings: OPENROUTER_API_KEY=... glas seed --out ./cartridges/canon\nPrepare:    OPENROUTER_API_KEY=... JEV_API_KEY=... glas prepare essays.txt --out clean.jsonl --jev-gate\nCrawl:      JEV_API_KEY=... glas crawl https://example.com/essay --out crawl.jsonl [--by \"me - \\\"crypto casino\\\"\"]\nLenses:     JEV_API_KEY=... glas lens <name> --rubric \"...\" [--top 300 --seed-expr \"...\"]"
 )]
 struct Cli {
-    /// Cartridge directory (meta.sqlite + vectors.f16)
-    #[arg(long, global = true, default_value = "./cartridges/canon")]
-    cartridge: PathBuf,
+    /// Cartridge directory (meta.sqlite + vectors.f16); defaults to config or ./cartridges/canon
+    #[arg(long, global = true)]
+    cartridge: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -28,6 +29,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Configure API keys and default cartridge in ~/.config/glas/config.toml
+    Setup {
+        /// Show current configuration with masked keys
+        #[arg(long, default_value_t = false)]
+        show: bool,
+    },
     /// Open the interactive blackboard console
     Repl {
         /// Interpret plain "..." strings as legacy corpus document references
@@ -106,6 +113,9 @@ enum Commands {
         /// Optional topic rubric; ranks/filters outgoing links when page budget is tight
         #[arg(long)]
         focus: Option<String>,
+        /// Algebra steering expression (Crystal) ranking outgoing links
+        #[arg(long = "by", alias = "steer")]
+        steer_expr: Option<String>,
         /// Automatically run `glas ingest` on the crawl output
         #[arg(long, default_value_t = false)]
         ingest: bool,
@@ -153,7 +163,20 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse();
+    let loaded_config = match config::GlasConfig::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("glas: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let cartridge = cli
+        .cartridge
+        .clone()
+        .or_else(|| loaded_config.default_cartridge.clone())
+        .unwrap_or_else(|| PathBuf::from("./cartridges/canon"));
     let result = match cli.command {
+        Some(Commands::Setup { show }) => config::run_setup_cli(show),
         Some(Commands::Seed {
             out,
             limit,
@@ -177,11 +200,12 @@ fn main() {
             let opts = prepare::PrepareOptions {
                 out,
                 rejected_out,
-                cartridge: Some(cli.cartridge.clone()),
+                cartridge: Some(cartridge.clone()),
                 skip_existing,
                 jev_gate,
                 rubric,
                 min_score,
+                cache_dir: None,
             };
             prepare::prepare_path(&path, &opts).map(|summary| {
                 eprintln!(
@@ -206,6 +230,7 @@ fn main() {
             rubric,
             min_score,
             focus,
+            steer_expr,
             ingest,
         }) => {
             let jev_client = if jev_gate || focus.is_some() || !no_jev_gate {
@@ -225,39 +250,61 @@ fn main() {
                 Err(glas::GlasError::msg(
                     "JEV_API_KEY (or TYPESAFE_API_KEY) is required for --focus",
                 ))
+            } else if focus.is_some() && steer_expr.is_some() {
+                Err(glas::GlasError::msg(
+                    "use either --focus or --by/--steer, not both",
+                ))
             } else {
-                let opts = crawl::CrawlOptions {
-                    out: out.clone(),
-                    rejected_out,
-                    cartridge: Some(cli.cartridge.clone()),
-                    depth,
-                    max_pages,
-                    same_domain,
-                    skip_existing,
-                    jev_gate: !no_jev_gate && jev_client.is_some(),
-                    rubric,
-                    min_score,
-                    focus,
-                };
-                let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
-                crawl::crawl_url(&url, &opts, scorer).and_then(|_| {
-                    if ingest {
-                        ingest::ingest_path_with_options(&out, &cli.cartridge, None, false)
-                            .map(|n| {
-                                eprintln!(
-                                    "ingested {} bead(s) into {}",
-                                    n,
-                                    cli.cartridge.display()
-                                );
-                            })
+                let steer_res: glas::Result<Option<crawl::SteerTarget>> =
+                    if let Some(expr) = steer_expr.as_deref() {
+                        Engine::open(&cartridge).and_then(|mut engine| {
+                            let crystal = engine.eval_steer_crystal(expr)?;
+                            Ok(Some(crawl::SteerTarget {
+                                crystal,
+                                data: engine.cartridge.data.clone(),
+                                mode: engine.law,
+                                cartridge_dir: cartridge.clone(),
+                            }))
+                        })
                     } else {
-                        eprintln!(
-                            "[crawl] ready to ingest: glas ingest {} --cartridge {}",
-                            out.display(),
-                            cli.cartridge.display()
-                        );
-                        Ok(())
-                    }
+                        Ok(None)
+                    };
+                steer_res.and_then(|steer| {
+                    let opts = crawl::CrawlOptions {
+                        out: out.clone(),
+                        rejected_out,
+                        cartridge: Some(cartridge.clone()),
+                        depth,
+                        max_pages,
+                        same_domain,
+                        skip_existing,
+                        jev_gate: !no_jev_gate && jev_client.is_some(),
+                        rubric,
+                        min_score,
+                        focus,
+                        steer,
+                        cache_dir: None,
+                    };
+                    let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
+                    crawl::crawl_url(&url, &opts, scorer).and_then(|_| {
+                        if ingest {
+                            ingest::ingest_path_with_options(&out, &cartridge, None, false)
+                                .map(|n| {
+                                    eprintln!(
+                                        "ingested {} bead(s) into {}",
+                                        n,
+                                        cartridge.display()
+                                    );
+                                })
+                        } else {
+                            eprintln!(
+                                "[crawl] ready to ingest: glas ingest {} --cartridge {}",
+                                out.display(),
+                                cartridge.display()
+                            );
+                            Ok(())
+                        }
+                    })
                 })
             }
         }
@@ -268,7 +315,7 @@ fn main() {
         }) => {
             ingest::ingest_path_with_options(
                 &path,
-                &cli.cartridge,
+                &cartridge,
                 limit,
                 allow_duplicates,
             )
@@ -276,7 +323,7 @@ fn main() {
                 eprintln!(
                     "ingested {} bead(s) into {}",
                     n,
-                    cli.cartridge.display()
+                    cartridge.display()
                 );
             })
         }
@@ -284,7 +331,7 @@ fn main() {
             file,
             color,
             legacy_strings,
-        }) => Engine::open(&cli.cartridge).and_then(|mut engine| {
+        }) => Engine::open(&cartridge).and_then(|mut engine| {
             engine.set_legacy_strings(legacy_strings);
             repl::run_play(&file, engine, color)
         }),
@@ -296,7 +343,7 @@ fn main() {
             limit,
         }) => {
             let limit = limit.unwrap_or(top);
-            Engine::open(&cli.cartridge).and_then(|mut engine| {
+            Engine::open(&cartridge).and_then(|mut engine| {
                 let report =
                     engine.compile_lens(&name, &rubric, seed_expr.as_deref(), limit, false)?;
                 eprintln!(
@@ -322,12 +369,12 @@ fn main() {
             })
         }
         Some(Commands::Repl { legacy_strings }) => {
-            Engine::open(&cli.cartridge).and_then(|mut engine| {
+            Engine::open(&cartridge).and_then(|mut engine| {
                 engine.set_legacy_strings(legacy_strings);
                 repl::run_repl(engine)
             })
         }
-        None => Engine::open(&cli.cartridge).and_then(repl::run_repl),
+        None => Engine::open(&cartridge).and_then(repl::run_repl),
     };
     if let Err(e) = result {
         eprintln!("glas: {}", e);

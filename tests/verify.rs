@@ -8,6 +8,7 @@ use glas::algebra::{
     WeightedVec, TAU_FLOOR,
 };
 use glas::cartridge::{Cartridge, NewBead, NewLink};
+use glas::config;
 use glas::crawl;
 use glas::engine::{Engine, RunResult};
 use glas::ingest;
@@ -3849,10 +3850,13 @@ fn patch04_lens_check_member_uses_half_threshold() {
 }
 
 fn with_empty_jev_key<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let old_j = std::env::var("JEV_API_KEY").ok();
     let old_t = std::env::var("TYPESAFE_API_KEY").ok();
-    std::env::set_var("JEV_API_KEY", "");
-    std::env::set_var("TYPESAFE_API_KEY", "");
+    let old_c = std::env::var("GLAS_CONFIG_PATH").ok();
+    std::env::remove_var("JEV_API_KEY");
+    std::env::remove_var("TYPESAFE_API_KEY");
+    std::env::set_var("GLAS_CONFIG_PATH", "/nonexistent/glas-test-config.toml");
     let out = f();
     match old_j {
         Some(v) => std::env::set_var("JEV_API_KEY", v),
@@ -3861,6 +3865,10 @@ fn with_empty_jev_key<T>(f: impl FnOnce() -> T) -> T {
     match old_t {
         Some(v) => std::env::set_var("TYPESAFE_API_KEY", v),
         None => std::env::remove_var("TYPESAFE_API_KEY"),
+    }
+    match old_c {
+        Some(v) => std::env::set_var("GLAS_CONFIG_PATH", v),
+        None => std::env::remove_var("GLAS_CONFIG_PATH"),
     }
     out
 }
@@ -4098,19 +4106,32 @@ impl JevScorer for PrepareFakeJev {
     }
 }
 
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 fn with_empty_embedding_keys<T>(f: impl FnOnce() -> T) -> T {
-    let old_or = std::env::var("OPENROUTER_API_KEY").ok();
-    let old_oa = std::env::var("OPENAI_API_KEY").ok();
-    std::env::remove_var("OPENROUTER_API_KEY");
-    std::env::remove_var("OPENAI_API_KEY");
-    let out = f();
-    match old_or {
-        Some(v) => std::env::set_var("OPENROUTER_API_KEY", v),
-        None => std::env::remove_var("OPENROUTER_API_KEY"),
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = [
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "JEV_API_KEY",
+        "TYPESAFE_API_KEY",
+        "GLAS_PREPARE_MODEL",
+        "JEV_MODEL",
+        "OPENROUTER_EMBEDDING_MODEL",
+        "GLAS_CONFIG_PATH",
+    ];
+    let mut old = Vec::new();
+    for k in keys {
+        old.push((k, std::env::var(k).ok()));
+        std::env::remove_var(k);
     }
-    match old_oa {
-        Some(v) => std::env::set_var("OPENAI_API_KEY", v),
-        None => std::env::remove_var("OPENAI_API_KEY"),
+    std::env::set_var("GLAS_CONFIG_PATH", "/nonexistent/glas-test-config.toml");
+    let out = f();
+    for (k, v) in old {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
     }
     out
 }
@@ -4124,6 +4145,7 @@ fn prepare_opts(out: PathBuf) -> PrepareOptions {
         jev_gate: false,
         rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
         min_score: 0.35,
+        cache_dir: None,
     }
 }
 
@@ -4461,6 +4483,8 @@ fn crawl_opts(out: PathBuf) -> crawl::CrawlOptions {
         rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
         min_score: 0.35,
         focus: None,
+        steer: None,
+        cache_dir: None,
     }
 }
 
@@ -4734,4 +4758,434 @@ fn crawl_output_roundtrips_through_ingest_link_graph() {
     let mut engine = Engine::open(&cart).unwrap();
     let linked = eval_crystal(&mut engine, "seed_essay >> links");
     assert!(linked.witnesses.iter().any(|w| w.doc_key == "child_essay"));
+}
+
+// ----------------------------------------------------------------------
+// Unified UX patch tests (config, steer crawl, hot reload, REPL :add/:crawl)
+// ----------------------------------------------------------------------
+
+#[test]
+fn config_roundtrip_permissions_and_env_precedence() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("glas").join("config.toml");
+    let cfg = config::GlasConfig {
+        openrouter_api_key: Some("config-or-key".to_string()),
+        openai_api_key: Some("config-oa-key".to_string()),
+        jev_api_key: Some("config-jev-key".to_string()),
+        openrouter_embedding_model: Some("openai/text-embedding-3-large".to_string()),
+        prepare_model: Some("deepseek/deepseek-v4.1-flash-1214".to_string()),
+        jev_model: Some("jev-latest".to_string()),
+        default_cartridge: Some(PathBuf::from("/tmp/canon")),
+    };
+    cfg.save_to(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config.toml must be saved with mode 0600");
+    }
+    let loaded = config::GlasConfig::load_from(&path).unwrap();
+    assert_eq!(loaded.openrouter_api_key.as_deref(), Some("config-or-key"));
+    assert_eq!(loaded.default_cartridge, Some(PathBuf::from("/tmp/canon")));
+    assert!(config::mask_key("config-or-key").contains('…'));
+    assert!(!config::mask_key("config-or-key").contains("config-or-key"));
+
+    let old_path = std::env::var("GLAS_CONFIG_PATH").ok();
+    let old_or = std::env::var("OPENROUTER_API_KEY").ok();
+    let old_jev = std::env::var("JEV_API_KEY").ok();
+    std::env::set_var("GLAS_CONFIG_PATH", &path);
+    std::env::remove_var("OPENROUTER_API_KEY");
+    std::env::remove_var("JEV_API_KEY");
+    assert_eq!(config::openrouter_api_key().as_deref(), Some("config-or-key"));
+    assert_eq!(config::jev_api_key().as_deref(), Some("config-jev-key"));
+    std::env::set_var("OPENROUTER_API_KEY", "env-or-key");
+    std::env::set_var("JEV_API_KEY", "env-jev-key");
+    assert_eq!(config::openrouter_api_key().as_deref(), Some("env-or-key"));
+    assert_eq!(config::jev_api_key().as_deref(), Some("env-jev-key"));
+    match old_path {
+        Some(v) => std::env::set_var("GLAS_CONFIG_PATH", v),
+        None => std::env::remove_var("GLAS_CONFIG_PATH"),
+    }
+    match old_or {
+        Some(v) => std::env::set_var("OPENROUTER_API_KEY", v),
+        None => std::env::remove_var("OPENROUTER_API_KEY"),
+    }
+    match old_jev {
+        Some(v) => std::env::set_var("JEV_API_KEY", v),
+        None => std::env::remove_var("JEV_API_KEY"),
+    }
+}
+
+#[test]
+fn score_external_vector_and_algebra_steered_crawl_prioritize_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cart_dir = tmp.path().join("steer-cart");
+    let dim = 64usize;
+    let alpha_link_text = "Alpha Signal — Alpha Signal";
+    let beta_link_text = "Beta Signal — Beta Signal";
+    let alpha_vec = ingest::hash_embed_dim(alpha_link_text, dim);
+    let beta_vec = ingest::hash_embed_dim(beta_link_text, dim);
+    let mut items = Vec::new();
+    items.push(NewBead {
+        doc_key: "alpha_doc".to_string(),
+        title: "Alpha Doc".to_string(),
+        section: "Lead".to_string(),
+        year: None,
+        source_url: "test://alpha".to_string(),
+        snippet: "alpha".to_string(),
+        full_text: "alpha doc".to_string(),
+        model: "local-hash-64".to_string(),
+        vector: alpha_vec.clone(),
+    });
+    items.push(NewBead {
+        doc_key: "alpha_doc_2".to_string(),
+        title: "Alpha Doc Two".to_string(),
+        section: "Lead".to_string(),
+        year: None,
+        source_url: "test://alpha2".to_string(),
+        snippet: "alpha2".to_string(),
+        full_text: "alpha doc two".to_string(),
+        model: "local-hash-64".to_string(),
+        vector: alpha_vec.clone(),
+    });
+    items.push(NewBead {
+        doc_key: "beta_doc".to_string(),
+        title: "Beta Doc".to_string(),
+        section: "Lead".to_string(),
+        year: None,
+        source_url: "test://beta".to_string(),
+        snippet: "beta".to_string(),
+        full_text: "beta doc".to_string(),
+        model: "local-hash-64".to_string(),
+        vector: beta_vec.clone(),
+    });
+    for i in 10..16usize {
+        let mut v = vec![0.0f32; dim];
+        v[i] = 1.0;
+        items.push(NewBead {
+            doc_key: format!("distractor_{}", i),
+            title: format!("Distractor {}", i),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: format!("test://d/{}", i),
+            snippet: "distractor".to_string(),
+            full_text: format!("distractor {}", i),
+            model: "local-hash-64".to_string(),
+            vector: v,
+        });
+    }
+    Cartridge::create(&cart_dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&cart_dir).unwrap();
+    engine
+        .execute("let me = @\"Alpha Doc\" + @\"Alpha Doc Two\"")
+        .unwrap();
+    engine.execute("let B = @\"Beta Doc\"").unwrap();
+    let crystal = engine.eval_steer_crystal("me - B").unwrap();
+    let alpha_score =
+        algebra::score_external_vector(&crystal, engine.data(), &alpha_vec, engine.law);
+    let beta_score =
+        algebra::score_external_vector(&crystal, engine.data(), &beta_vec, engine.law);
+    assert!(
+        alpha_score > beta_score,
+        "me - B must prefer the alpha link ({} vs {})",
+        alpha_score,
+        beta_score
+    );
+
+    let steer = crawl::SteerTarget {
+        crystal,
+        data: engine.cartridge.data.clone(),
+        mode: engine.law,
+        cartridge_dir: cart_dir.clone(),
+    };
+    let seed_html = format!(
+        "<!doctype html><html><head><title>Steer Seed</title></head><body><article><h1>Steer Seed</h1>\
+         <p>{}</p><p><a href=\"https://alpha.example/a\">Alpha Signal</a></p>\
+         <p><a href=\"https://beta.example/b\">Beta Signal</a></p></article></body></html>",
+        crawl_long_para("Steer seed prose.", 170)
+    );
+    let alpha_html = crawl_html_doc(
+        "Alpha Child",
+        &[crawl_long_para("Alpha child prose.", 170)],
+        &[],
+    );
+    let beta_html = crawl_html_doc(
+        "Beta Child",
+        &[crawl_long_para("Beta child prose.", 170)],
+        &[],
+    );
+    let fetcher = CrawlFakeFetcher::new(vec![
+        (
+            "https://seed.example/steer",
+            200,
+            "text/html",
+            "https://seed.example/steer",
+            seed_html,
+        ),
+        (
+            "https://alpha.example/a",
+            200,
+            "text/html",
+            "https://alpha.example/a",
+            alpha_html,
+        ),
+        (
+            "https://beta.example/b",
+            200,
+            "text/html",
+            "https://beta.example/b",
+            beta_html,
+        ),
+    ]);
+    let out = tmp.path().join("steer.jsonl");
+    let mut opts = crawl_opts(out.clone());
+    opts.cartridge = Some(cart_dir.clone());
+    opts.max_pages = 2; // seed + one child only
+    opts.steer = Some(steer);
+    let summary = crawl::crawl_url_with_fetcher(
+        "https://seed.example/steer",
+        &opts,
+        &fetcher,
+        None,
+    )
+    .unwrap();
+    assert_eq!(summary.kept_docs, 2);
+    let calls = fetcher.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|u| u == "https://alpha.example/a"));
+    assert!(
+        !calls.iter().any(|u| u == "https://beta.example/b"),
+        "steered crawl must skip the non-matching link when budget is tight"
+    );
+    let clean = std::fs::read_to_string(&out).unwrap();
+    let rows: Vec<serde_json::Value> =
+        clean.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    assert!(rows.iter().any(|r| r["title"] == "Alpha Child"));
+    assert!(!rows.iter().any(|r| r["title"] == "Beta Child"));
+}
+
+#[test]
+fn reload_cartridge_extends_lens_coverage_and_makes_new_docs_playable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cart_dir = tmp.path().join("reload-cart");
+    let mut items = Vec::new();
+    add_doc(&mut items, "alpha_doc", "Alpha Doc", None, vec![unit(0)]);
+    add_doc(&mut items, "beta_doc", "Beta Doc", None, vec![unit(1)]);
+    Cartridge::create(&cart_dir, &items, &[]).unwrap();
+    {
+        let c = Cartridge::open(&cart_dir).unwrap();
+        c.replace_jev_scores("l1", "rubric", "model", 0, &[(0, 0.9)])
+            .unwrap();
+    }
+    let mut engine = Engine::open(&cart_dir).unwrap();
+    assert_eq!(engine.data().len(), 2);
+    assert_eq!(engine.lens("l1").unwrap().total_count(), 2);
+    assert_eq!(engine.lens("l1").unwrap().scored_count(), 1);
+    engine.execute("let keep = @\"Alpha Doc\"").unwrap();
+
+    let new_jsonl = tmp.path().join("new.jsonl");
+    let row = serde_json::json!({
+        "doc_key": "new_doc",
+        "title": "New Doc",
+        "section": "Lead",
+        "year": 2024,
+        "source_url": "test://new",
+        "snippet": "new",
+        "full_text": "Newly ingested document immediately playable.",
+        "vector": unit(0),
+        "links": []
+    });
+    std::fs::write(&new_jsonl, serde_json::to_string(&row).unwrap() + "\n").unwrap();
+    with_empty_embedding_keys(|| ingest::ingest_path(&new_jsonl, &cart_dir, None)).unwrap();
+    let total = engine.reload_cartridge().unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(engine.data().len(), 3);
+    assert!(engine.symbol("keep").is_some(), "symbols survive hot reload");
+    let lens = engine.lens("l1").unwrap();
+    assert_eq!(lens.total_count(), 3);
+    assert_eq!(lens.scored_count(), 1);
+    assert!(lens.scores[2].is_nan(), "new bead slot must be explicitly unscored NaN");
+    let res = engine.execute("@\"New Doc\"").unwrap();
+    match res {
+        RunResult::Value(Value::Crystal(c)) => {
+            assert!(c.witnesses.iter().any(|w| w.doc_key == "new_doc"));
+        }
+        other => panic!("unexpected execute result: {:?}", other),
+    }
+}
+
+fn spawn_local_http_server(
+    routes: HashMap<String, String>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>, std::sync::Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log_t = log.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    log_t.lock().unwrap().push(path.clone());
+                    let (status, body) = match routes.get(&path) {
+                        Some(b) => ("200 OK", b.clone()),
+                        None => ("404 Not Found", "not found".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{}/seed", addr), stop, handle, log)
+}
+
+#[test]
+fn repl_add_local_and_crawl_by_expr_hot_reload() {
+    with_empty_embedding_keys(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_dir = tmp.path().join("repl-cart");
+        let local_dim = ingest::LOCAL_DIM;
+        let alpha_link_text = "Alpha Signal — Alpha Signal";
+        let beta_link_text = "Beta Signal — Beta Signal";
+        let mut items = Vec::new();
+        items.push(NewBead {
+            doc_key: "alpha_doc".to_string(),
+            title: "Alpha Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha".to_string(),
+            snippet: "alpha".to_string(),
+            full_text: "alpha doc".to_string(),
+            model: format!("local-hash-{}", local_dim),
+            vector: ingest::hash_embed_dim(alpha_link_text, local_dim),
+        });
+        items.push(NewBead {
+            doc_key: "alpha_doc_2".to_string(),
+            title: "Alpha Doc Two".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha2".to_string(),
+            snippet: "alpha2".to_string(),
+            full_text: "alpha doc two".to_string(),
+            model: format!("local-hash-{}", local_dim),
+            vector: ingest::hash_embed_dim(alpha_link_text, local_dim),
+        });
+        items.push(NewBead {
+            doc_key: "beta_doc".to_string(),
+            title: "Beta Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://beta".to_string(),
+            snippet: "beta".to_string(),
+            full_text: "beta doc".to_string(),
+            model: format!("local-hash-{}", local_dim),
+            vector: ingest::hash_embed_dim(beta_link_text, local_dim),
+        });
+        for i in 10..16usize {
+            let mut v = vec![0.0f32; local_dim];
+            v[i] = 1.0;
+            items.push(NewBead {
+                doc_key: format!("distractor_{}", i),
+                title: format!("Distractor {}", i),
+                section: "Lead".to_string(),
+                year: None,
+                source_url: format!("test://d/{}", i),
+                snippet: "distractor".to_string(),
+                full_text: format!("distractor {}", i),
+                model: format!("local-hash-{}", local_dim),
+                vector: v,
+            });
+        }
+        Cartridge::create(&cart_dir, &items, &[]).unwrap();
+        let engine = Engine::open(&cart_dir).unwrap();
+        let mut session = Session::new(engine);
+        assert_eq!(session.engine.data().len(), 9);
+
+        // Local :add -y (deterministic prepare fallback, no API keys).
+        let note_md = tmp.path().join("note.md");
+        let words = "local note prose about voluntary isolation and craft ".repeat(12);
+        std::fs::write(&note_md, format!("# Local Note\n\n{}\n", words)).unwrap();
+        let add_lines = session
+            .handle_line(&format!(":add {} -y", note_md.display()), false)
+            .unwrap();
+        let joined = add_lines.join("\n");
+        assert!(joined.contains("hot-reloaded"), "output: {}", joined);
+        assert_eq!(session.engine.data().len(), 10);
+        assert_eq!(session.nodes.len(), 1, "meta-command must not add a move node");
+        assert!(session.engine.data().centroids.contains_key("local_note"));
+
+        // :crawl ... by <expr> -y against a local deterministic HTTP server.
+        session
+            .handle_line("let me = @\"Alpha Doc\" + @\"Alpha Doc Two\"", false)
+            .unwrap();
+        session.handle_line("let B = @\"Beta Doc\"", false).unwrap();
+        let seed_html = format!(
+            "<!doctype html><html><head><title>Steer Seed</title></head><body><article><h1>Steer Seed</h1>\
+             <p>{}</p><p><a href=\"/alpha\">Alpha Signal</a></p>\
+             <p><a href=\"/beta\">Beta Signal</a></p></article></body></html>",
+            crawl_long_para("Steer seed prose.", 170)
+        );
+        let alpha_html = crawl_html_doc(
+            "Alpha Child",
+            &[crawl_long_para("Alpha child prose.", 170)],
+            &[],
+        );
+        let beta_html = crawl_html_doc(
+            "Beta Child",
+            &[crawl_long_para("Beta child prose.", 170)],
+            &[],
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/seed".to_string(), seed_html);
+        routes.insert("/alpha".to_string(), alpha_html);
+        routes.insert("/beta".to_string(), beta_html);
+        let (seed_url, stop, handle, log) = spawn_local_http_server(routes);
+        let crawl_lines = session
+            .handle_line(
+                &format!(":crawl {} --max-pages 2 -y by me - B", seed_url),
+                false,
+            )
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let joined = crawl_lines.join("\n");
+        assert!(joined.contains("hot-reloaded"), "output: {}", joined);
+        let paths = log.lock().unwrap().clone();
+        assert!(paths.iter().any(|p| p == "/alpha"), "alpha child fetched: {:?}", paths);
+        assert!(
+            !paths.iter().any(|p| p == "/beta"),
+            "beta child must not be fetched when max-pages=2 and by expr favors alpha: {:?}",
+            paths
+        );
+        assert!(session.engine.data().centroids.contains_key("alpha_child"));
+        assert!(!session.engine.data().centroids.contains_key("beta_child"));
+    });
 }

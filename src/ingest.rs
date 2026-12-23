@@ -412,9 +412,9 @@ pub fn embedding_config_from(
 
 pub fn embedding_config_from_env() -> Option<EmbeddingConfig> {
     embedding_config_from(
-        env::var("OPENROUTER_API_KEY").ok(),
-        env::var("OPENAI_API_KEY").ok(),
-        env::var("OPENROUTER_EMBEDDING_MODEL").ok(),
+        crate::config::openrouter_api_key(),
+        crate::config::openai_api_key(),
+        crate::config::openrouter_embedding_model(),
     )
 }
 
@@ -884,6 +884,57 @@ pub struct EmbeddedNote {
     pub model: String,
 }
 
+/// Batch-embed arbitrary texts into an existing cartridge dimension. Reuses
+/// embed_cache.sqlite for semantic cartridges and deterministic hashed vectors
+/// for small/local synthetic cartridges.
+pub fn embed_texts_for_cartridge(
+    cartridge_dir: &Path,
+    dim: usize,
+    texts: &[String],
+) -> Result<(Vec<Vec<f32>>, String)> {
+    if dim == 0 {
+        return Err(GlasError::msg(
+            "cannot embed text into an empty cartridge with no vector dimension",
+        ));
+    }
+    if texts.is_empty() {
+        return Ok((Vec::new(), if dim == 3072 { String::new() } else { format!("local-hash-{}", dim) }));
+    }
+    if dim == 3072 {
+        let embedder = OpenAiEmbedder::new(&cartridge_dir.join("embed_cache.sqlite"))?
+            .ok_or_else(|| {
+                GlasError::msg(
+                    "OPENROUTER_API_KEY is required to embed new text into a 3072-dim cartridge (set OPENROUTER_API_KEY=...; OPENAI_API_KEY is also accepted as fallback)",
+                )
+            })?;
+        let vectors = embedder.embed(texts)?;
+        if vectors.len() != texts.len() {
+            return Err(GlasError::msg(format!(
+                "embedding provider returned {} vectors for {} text(s)",
+                vectors.len(),
+                texts.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(vectors.len());
+        for vec in vectors {
+            if vec.len() != dim {
+                return Err(GlasError::msg(format!(
+                    "embedding provider returned dim {}, cartridge expects {}. Check the embedding model.",
+                    vec.len(),
+                    dim
+                )));
+            }
+            out.push(normalize(&vec));
+        }
+        return Ok((out, embedder.model().to_string()));
+    }
+    let out = texts
+        .iter()
+        .map(|text| hash_embed_dim(text, dim))
+        .collect::<Vec<_>>();
+    Ok((out, format!("local-hash-{}", dim)))
+}
+
 /// Embed a raw personal note into an existing cartridge dimension.
 /// Real 3072-dim cartridges require OPENROUTER_API_KEY (or OPENAI_API_KEY).
 /// Small/local synthetic cartridges use deterministic hashed embeddings offline.
@@ -892,40 +943,11 @@ pub fn embed_for_cartridge(
     dim: usize,
     text: &str,
 ) -> Result<EmbeddedNote> {
-    if dim == 0 {
-        return Err(GlasError::msg(
-            "cannot append a note to an empty cartridge with no vector dimension",
-        ));
-    }
-    if dim == 3072 {
-        let embedder = OpenAiEmbedder::new(&cartridge_dir.join("embed_cache.sqlite"))?
-            .ok_or_else(|| {
-                GlasError::msg(
-                    "OPENROUTER_API_KEY is required to embed new raw text into a 3072-dim cartridge (set OPENROUTER_API_KEY=...; OPENAI_API_KEY is also accepted as fallback)",
-                )
-            })?;
-        let vectors = embedder.embed(&[text.to_string()])?;
-        let vec = vectors
-            .into_iter()
-            .next()
-            .ok_or_else(|| GlasError::msg("embedding provider returned no vector"))?;
-        if vec.len() != dim {
-            return Err(GlasError::msg(format!(
-                "embedding provider returned dim {}, cartridge expects {}. Check the embedding model.",
-                vec.len(),
-                dim
-            )));
-        }
-        return Ok(EmbeddedNote {
-            vector: normalize(&vec),
-            model: embedder.model().to_string(),
-        });
-    }
-    let vec = hash_embed_dim(text, dim);
-    Ok(EmbeddedNote {
-        vector: vec,
-        model: format!("local-hash-{}", dim),
-    })
+    let (mut vectors, model) = embed_texts_for_cartridge(cartridge_dir, dim, &[text.to_string()])?;
+    let vector = vectors
+        .pop()
+        .ok_or_else(|| GlasError::msg("embedding provider returned no vector"))?;
+    Ok(EmbeddedNote { vector, model })
 }
 
 fn literal_text_hash(text: &str) -> String {

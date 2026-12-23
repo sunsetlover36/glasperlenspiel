@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,11 +19,7 @@ const MAX_BLOCKS_PER_LLM_CALL: usize = 120;
 const MAX_BLOCK_WORDS: usize = 2500;
 
 pub fn prepare_model_from_env() -> String {
-    env::var("GLAS_PREPARE_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_PREPARE_MODEL.to_string())
+    crate::config::prepare_model()
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +31,7 @@ pub struct PrepareOptions {
     pub jev_gate: bool,
     pub rubric: String,
     pub min_score: f32,
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl PrepareOptions {
@@ -46,6 +42,9 @@ impl PrepareOptions {
     }
 
     pub fn cache_path(&self) -> PathBuf {
+        if let Some(dir) = &self.cache_dir {
+            return dir.join("prepare_cache.sqlite");
+        }
         let dir = self
             .out
             .parent()
@@ -55,7 +54,7 @@ impl PrepareOptions {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrepareSummary {
     pub kept_docs: usize,
     pub kept_chunks: usize,
@@ -63,6 +62,7 @@ pub struct PrepareSummary {
     pub links_resolved: usize,
     pub jev_cache_hits: usize,
     pub jev_fetched: usize,
+    pub top_docs: Vec<(String, Option<f32>, Option<f32>)>,
 }
 
 pub trait ChatCompleter {
@@ -92,15 +92,11 @@ pub struct OpenRouterChatClient {
 
 impl OpenRouterChatClient {
     pub fn from_env() -> Result<Self> {
-        let api_key = env::var("OPENROUTER_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                GlasError::msg(
-                    "OPENROUTER_API_KEY is required for `glas prepare` structural LLM annotation",
-                )
-            })?;
+        let api_key = crate::config::openrouter_api_key().ok_or_else(|| {
+            GlasError::msg(
+                "OPENROUTER_API_KEY is required for `glas prepare` structural LLM annotation",
+            )
+        })?;
         let client = Client::builder()
             .user_agent("glas/0.1 (Glasperlenspiel prepare structural annotator)")
             .build()?;
@@ -170,6 +166,15 @@ pub fn prepare_path_with_clients(
     llm: &dyn ChatCompleter,
     jev: Option<&dyn JevScorer>,
 ) -> Result<PrepareSummary> {
+    prepare_path_optional_llm(path, opts, Some(llm), jev)
+}
+
+pub fn prepare_path_optional_llm(
+    path: &Path,
+    opts: &PrepareOptions,
+    llm: Option<&dyn ChatCompleter>,
+    jev: Option<&dyn JevScorer>,
+) -> Result<PrepareSummary> {
     if opts.jev_gate && jev.is_none() {
         return Err(GlasError::msg(
             "JEV_API_KEY (or TYPESAFE_API_KEY) is required when --jev-gate is enabled",
@@ -221,12 +226,16 @@ pub fn prepare_path_with_clients(
             continue;
         }
         eprintln!(
-            "[prepare] LLM structure pass {}/{}: {} block(s)",
+            "[prepare] {} structure pass {}/{}: {} block(s)",
+            if llm.is_some() { "LLM" } else { "deterministic" },
             input_idx + 1,
             inputs.len(),
             blocks.len()
         );
-        let plans = annotate_blocks(input, &blocks, llm)?;
+        let plans = match llm {
+            Some(llm) => annotate_blocks(input, &blocks, llm)?,
+            None => deterministic_plans(input, &blocks),
+        };
 
         let mut covered: HashSet<usize> = HashSet::new();
         let mut junk_indices: BTreeSet<usize> = BTreeSet::new();
@@ -479,6 +488,16 @@ pub fn prepare_path_with_clients(
     atomic_write_lines(&out, &clean_lines)?;
     atomic_write_lines(&rejected_path, &rejected_lines)?;
 
+    let mut top_docs: Vec<(String, Option<f32>, Option<f32>)> = kept_docs
+        .iter()
+        .map(|d| (d.title.clone(), d.jev_score, None))
+        .collect();
+    top_docs.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    top_docs.truncate(5);
     let summary = PrepareSummary {
         kept_docs: kept_docs.len(),
         kept_chunks,
@@ -486,6 +505,7 @@ pub fn prepare_path_with_clients(
         links_resolved,
         jev_cache_hits,
         jev_fetched,
+        top_docs,
     };
     eprintln!(
         "[prepare] summary: kept {} docs / {} chunks · rejected {} · links {} · jev cache hits {} / fetched {}",
@@ -950,6 +970,64 @@ fn parse_llm_plans(response: &str, first_block: usize, last_block: usize) -> Res
         });
     }
     Ok(out)
+}
+
+fn deterministic_plans(input: &RawInput, blocks: &[String]) -> Vec<LlmDocumentPlan> {
+    let mut junk = BTreeSet::new();
+    let mut first = 0usize;
+    let mut last = 0usize;
+    for (i, block) in blocks.iter().enumerate() {
+        let idx = i + 1;
+        let t = block.trim();
+        let lower = t.to_ascii_lowercase();
+        let words = t.split_whitespace().count();
+        let nav_like = words <= 4
+            && (lower.contains("http://")
+                || lower.contains("https://")
+                || matches!(
+                    lower.as_str(),
+                    "home" | "menu" | "navigation" | "subscribe" | "sign in" | "log in" | "share"
+                ));
+        if nav_like {
+            junk.insert(idx);
+        } else {
+            if first == 0 {
+                first = idx;
+            }
+            last = idx;
+        }
+    }
+    if first == 0 {
+        return Vec::new();
+    }
+    let full: String = blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !junk.contains(&(i + 1)))
+        .map(|(_, b)| b.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut mentions = Vec::new();
+    let mut seen = HashSet::new();
+    for m in &input.mentions {
+        let m = m.trim().to_string();
+        if !m.is_empty() && seen.insert(m.to_lowercase()) {
+            mentions.push(m);
+        }
+    }
+    vec![LlmDocumentPlan {
+        start_block: first,
+        end_block: last,
+        title: fallback_title(input, blocks),
+        year: input.year.or_else(|| ingest::extract_year(&full)),
+        section: if input.section.trim().is_empty() {
+            None
+        } else {
+            Some(input.section.clone())
+        },
+        junk_blocks: junk,
+        mentions,
+    }]
 }
 
 fn fallback_title(input: &RawInput, blocks: &[String]) -> String {

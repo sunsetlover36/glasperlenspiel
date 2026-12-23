@@ -1,4 +1,3 @@
-use std::env;
 
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -20,10 +19,7 @@ pub fn normalize_jev_model(model: &str) -> String {
 
 /// Resolve the concrete Jev model from env, defaulting to `jev-latest`.
 pub fn model_from_env() -> String {
-    match env::var("JEV_MODEL") {
-        Ok(raw) => normalize_jev_model(&raw),
-        Err(_) => JEV_DEFAULT_MODEL.to_string(),
-    }
+    crate::config::jev_model()
 }
 
 /// Build the exact SystemOne choice request used for a calibrated lens.
@@ -99,17 +95,11 @@ pub struct JevClient {
 
 impl JevClient {
     pub fn from_env() -> Result<Self> {
-        let api_key = match env::var("JEV_API_KEY") {
-            Ok(k) if !k.trim().is_empty() => k,
-            _ => match env::var("TYPESAFE_API_KEY") {
-                Ok(k) if !k.trim().is_empty() => k,
-                _ => {
-                    return Err(GlasError::msg(
-                        "JEV_API_KEY (or TYPESAFE_API_KEY) is required to compile a new lens; already-cached jev_scores evaluate offline without a key",
-                    ))
-                }
-            },
-        };
+        let api_key = crate::config::jev_api_key().ok_or_else(|| {
+            GlasError::msg(
+                "JEV_API_KEY (or TYPESAFE_API_KEY) is required to compile a new lens; already-cached jev_scores evaluate offline without a key",
+            )
+        })?;
         let client = Client::builder()
             .user_agent("glas/0.1 (Glasperlenspiel offline cartridge lens compiler)")
             .build()?;

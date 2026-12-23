@@ -998,6 +998,33 @@ fn score_core_noalloc(data: &CartridgeData, u: &[f32], core: &CrystalCore) -> f3
     }
 }
 
+/// Score an arbitrary normalized external embedding vector against an evaluated
+/// Crystal under the given LawMode. Used by algebra-steered crawling; never
+/// allocates per candidate beyond the single centered vector.
+pub fn score_external_vector(
+    c: &Crystal,
+    data: &CartridgeData,
+    raw_vec: &[f32],
+    mode: LawMode,
+) -> f32 {
+    if raw_vec.is_empty() || data.dim == 0 || raw_vec.len() != data.dim {
+        return 0.0;
+    }
+    let value = match mode {
+        LawMode::Glas => {
+            let centered = center_and_normalize(raw_vec, &data.corpus_mean);
+            finite_score(score_core_noalloc(data, &centered, &c.core))
+        }
+        LawMode::Naive => {
+            let Some(cent) = crystal_centroid(&c.core) else {
+                return 0.0;
+            };
+            dot(raw_vec, &cent).max(0.0).clamp(0.0, 1.0)
+        }
+    };
+    finite_score(apply_lens_outer_scale(c, value)).clamp(0.0, 1.0)
+}
+
 /// Allocation-free per-bead scoring (source-balanced, normalized, bounded).
 pub fn score_bead_centered(data: &CartridgeData, bead_id: usize, core: &CrystalCore) -> f32 {
     score_core_noalloc(data, data.centered_vector(bead_id), core)

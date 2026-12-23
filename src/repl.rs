@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
@@ -10,8 +12,13 @@ use crate::algebra::{
     Crystal, LawMode, Outcome, ScoredBead, Value, COHERENCE_MIN, TAU_FLOOR,
 };
 use crate::cartridge::CartridgeData;
+use crate::config;
+use crate::crawl;
 use crate::engine::{CheckMemberReport, Engine, EveryReport, RunResult, SolveReport, SymbolKind};
+use crate::ingest;
+use crate::jev::JevClient;
 use crate::parser::{self, Token};
+use crate::prepare::{self, ChatCompleter, PrepareOptions};
 use crate::{GlasError, Result};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +172,187 @@ pub fn parse_lens_command(arg: &str) -> Result<ParsedLensCommand> {
         name,
         seed_expr,
         rubric,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedAddCommand {
+    pub target: String,
+    pub depth: Option<usize>,
+    pub max_pages: Option<usize>,
+    pub focus: Option<String>,
+    pub no_jev: bool,
+    pub yes: bool,
+    pub by_expr: Option<String>,
+}
+
+fn split_standalone_by(input: &str) -> Result<(String, Option<String>)> {
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    for (i, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !double {
+            single = !single;
+            continue;
+        }
+        if ch == '"' && !single {
+            double = !double;
+            continue;
+        }
+        if single || double {
+            continue;
+        }
+        let prev_boundary = i == 0
+            || input[..i]
+                .chars()
+                .next_back()
+                .map(|c| c.is_whitespace())
+                .unwrap_or(true);
+        if prev_boundary && input[i..].starts_with("by") {
+            let rest = &input[i + 2..];
+            let next_boundary = rest
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace())
+                .unwrap_or(true);
+            if next_boundary {
+                let left = input[..i].trim().to_string();
+                let expr = rest.trim().to_string();
+                if expr.is_empty() {
+                    return Err(GlasError::msg("usage: ... by <glas expression>"));
+                }
+                return Ok((left, Some(expr)));
+            }
+        }
+    }
+    if single || double {
+        return Err(GlasError::msg("unterminated quote in :add/:crawl arguments"));
+    }
+    Ok((input.trim().to_string(), None))
+}
+
+fn shell_tokens(input: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            has_token = true;
+            escaped = false;
+            continue;
+        }
+        if double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !double {
+            single = !single;
+            has_token = true;
+            continue;
+        }
+        if ch == '"' && !single {
+            double = !double;
+            has_token = true;
+            continue;
+        }
+        if !single && !double && ch.is_whitespace() {
+            if has_token {
+                out.push(std::mem::take(&mut cur));
+                has_token = false;
+            }
+            continue;
+        }
+        cur.push(ch);
+        has_token = true;
+    }
+    if single || double {
+        return Err(GlasError::msg("unterminated quote in :add/:crawl arguments"));
+    }
+    if has_token {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
+    let (left, by_expr) = split_standalone_by(arg)?;
+    let tokens = shell_tokens(&left)?;
+    let mut target: Option<String> = None;
+    let mut depth = None;
+    let mut max_pages = None;
+    let mut focus = None;
+    let mut no_jev = false;
+    let mut yes = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        match t.as_str() {
+            "--depth" => {
+                i += 1;
+                let v = tokens.get(i).ok_or_else(|| GlasError::msg("usage: --depth <n>"))?;
+                depth = Some(v.parse::<usize>().map_err(|_| GlasError::msg("--depth must be an integer"))?);
+            }
+            "--max-pages" => {
+                i += 1;
+                let v = tokens.get(i).ok_or_else(|| GlasError::msg("usage: --max-pages <n>"))?;
+                max_pages = Some(v.parse::<usize>().map_err(|_| GlasError::msg("--max-pages must be an integer"))?);
+            }
+            "--focus" => {
+                i += 1;
+                let v = tokens.get(i).ok_or_else(|| GlasError::msg("usage: --focus \"<rubric>\""))?;
+                focus = Some(v.clone());
+            }
+            "--no-jev" | "--no-jev-gate" => no_jev = true,
+            "-y" | "--yes" => yes = true,
+            other if other.starts_with("--") => {
+                return Err(GlasError::msg(format!("unknown :add/:crawl option '{}'", other)));
+            }
+            other => {
+                if target.is_some() {
+                    return Err(GlasError::msg(format!(
+                        "unexpected extra argument '{}' (quote paths containing spaces)",
+                        other
+                    )));
+                }
+                target = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+    let target = target.ok_or_else(|| {
+        GlasError::msg("usage: :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--no-jev] [-y|--yes] [by <expr>]")
+    })?;
+    if focus.is_some() && by_expr.is_some() {
+        return Err(GlasError::msg(
+            "cannot mix --focus and by <expr> in the same :add/:crawl call (use one)",
+        ));
+    }
+    if depth == Some(0) {
+        return Err(GlasError::msg("--depth must be greater than zero"));
+    }
+    if max_pages == Some(0) {
+        return Err(GlasError::msg("--max-pages must be greater than zero"));
+    }
+    Ok(ParsedAddCommand {
+        target,
+        depth,
+        max_pages,
+        focus,
+        no_jev,
+        yes,
+        by_expr,
     })
 }
 
@@ -837,6 +1025,19 @@ impl Session {
                     _ => Err(GlasError::msg("usage: :legacy [on|off]")),
                 }
             }
+            ":setup" => {
+                let mut cfg = config::GlasConfig::load()?;
+                if arg.trim().eq_ignore_ascii_case("show") || arg.trim() == "--show" {
+                    Ok(cfg.masked())
+                } else if arg.trim().is_empty() {
+                    cfg.prompt_setup()?;
+                    Ok(Vec::new())
+                } else {
+                    Err(GlasError::msg("usage: :setup [show]"))
+                }
+            }
+            ":add" => self.handle_add(":add", arg, color),
+            ":crawl" => self.handle_add(":crawl", arg, color),
             ":law" => {
                 if arg.is_empty() {
                     return Ok(vec![format!("law mode: {}", self.engine.law.name())]);
@@ -1029,7 +1230,9 @@ impl Session {
                 "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
-                "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :quit".into(),
+                "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
+                "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--no-jev] [-y] [by <expr>]".into(),
+                "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
             ]),
             ":quit" | ":q" | ":exit" => {
                 self.quit = true;
@@ -1039,6 +1242,236 @@ impl Session {
                 "unknown meta-command '{}' (try :help)",
                 other
             ))),
+        }
+    }
+
+    fn handle_add(&mut self, cmd: &str, arg: &str, color: bool) -> Result<Vec<String>> {
+        if self.engine.is_replay_scope() {
+            return Err(GlasError::msg(format!(
+                "{} is disabled during a :load replay overlay (it is session-only and read-only). Finish or :load from the prompt instead.",
+                cmd
+            )));
+        }
+        let parsed = parse_add_command(arg)?;
+        let is_url = parsed.target.starts_with("http://") || parsed.target.starts_with("https://");
+        if cmd == ":crawl" && !is_url {
+            return Err(GlasError::msg(
+                ":crawl requires an http:// or https:// URL (use :add <path> for local files)",
+            ));
+        }
+        if !is_url
+            && (parsed.depth.is_some()
+                || parsed.max_pages.is_some()
+                || parsed.focus.is_some()
+                || parsed.by_expr.is_some())
+        {
+            return Err(GlasError::msg(
+                "URL crawl options (--depth, --max-pages, --focus, by <expr>) cannot be used with a local path",
+            ));
+        }
+        let p = Paint { color };
+        let cart_dir = self.engine.cartridge.dir.clone();
+        let staging_root = cart_dir.join("staging");
+        fs::create_dir_all(&staging_root)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = now.as_secs();
+        let mut stage_dir = staging_root.join(format!("{}", secs));
+        let mut suffix = 1usize;
+        while stage_dir.exists() {
+            stage_dir = staging_root.join(format!("{}-{}", secs, suffix));
+            suffix += 1;
+        }
+        fs::create_dir_all(&stage_dir)?;
+        let out_path = stage_dir.join("staged.jsonl");
+        let rejected_path = stage_dir.join("rejected.jsonl");
+
+        let jev_client = if parsed.no_jev {
+            None
+        } else {
+            JevClient::from_env().ok()
+        };
+        let gate_enabled = jev_client.is_some();
+        let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
+
+        let (kept_docs, kept_chunks, rejected_count, top_docs) = if is_url {
+            let steer = if let Some(expr) = parsed.by_expr.as_deref() {
+                let crystal = self.engine.eval_steer_crystal(expr)?;
+                Some(crawl::SteerTarget {
+                    crystal,
+                    data: self.engine.cartridge.data.clone(),
+                    mode: self.engine.law,
+                    cartridge_dir: cart_dir.clone(),
+                })
+            } else {
+                None
+            };
+            let opts = crawl::CrawlOptions {
+                out: out_path.clone(),
+                rejected_out: Some(rejected_path.clone()),
+                cartridge: Some(cart_dir.clone()),
+                depth: parsed.depth.unwrap_or(1),
+                max_pages: parsed.max_pages.unwrap_or(30),
+                same_domain: false,
+                skip_existing: true,
+                jev_gate: gate_enabled,
+                rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
+                min_score: 0.35,
+                focus: parsed.focus.clone(),
+                steer,
+                cache_dir: Some(staging_root.clone()),
+            };
+            let summary = crawl::crawl_url(&parsed.target, &opts, scorer)?;
+            (
+                summary.kept_docs,
+                summary.kept_chunks,
+                summary.rejected,
+                summary.top_docs,
+            )
+        } else {
+            let llm = prepare::OpenRouterChatClient::from_env().ok();
+            let opts = PrepareOptions {
+                out: out_path.clone(),
+                rejected_out: Some(rejected_path.clone()),
+                cartridge: Some(cart_dir.clone()),
+                skip_existing: true,
+                jev_gate: gate_enabled,
+                rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
+                min_score: 0.35,
+                cache_dir: Some(staging_root.clone()),
+            };
+            let summary = prepare::prepare_path_optional_llm(
+                Path::new(&parsed.target),
+                &opts,
+                llm.as_ref().map(|c| c as &dyn ChatCompleter),
+                scorer,
+            )?;
+            (
+                summary.kept_docs,
+                summary.kept_chunks,
+                summary.rejected,
+                summary.top_docs,
+            )
+        };
+
+        let mut lines = vec![p.bold(&format!(
+            "staged {} chunk(s) from {} doc(s) -> {}",
+            kept_chunks,
+            kept_docs,
+            out_path.display()
+        ))];
+        for (idx, (title, jev_score, steer_score)) in top_docs.iter().take(5).enumerate() {
+            let score = if let Some(s) = steer_score {
+                format!("  [steer {:.2}]", s)
+            } else if let Some(j) = jev_score {
+                format!("  [jev {:.2}]", j)
+            } else {
+                String::new()
+            };
+            lines.push(format!("  #{}  {}{}", idx + 1, truncate(title, 64), score));
+        }
+        let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
+        if rejected_count > 0 || !rejected_rows.is_empty() {
+            let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+            for row in &rejected_rows {
+                let reason = row
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                *reasons.entry(reason).or_insert(0) += 1;
+            }
+            let reason_str = reasons
+                .iter()
+                .map(|(k, v)| format!("{}×{}", k, v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(p.dim(&format!(
+                "  rejected {}  ({}) -> {}",
+                rejected_count.max(rejected_rows.len()),
+                reason_str,
+                rejected_path.display()
+            )));
+        }
+        if kept_chunks == 0 {
+            lines.push(p.dim("  nothing to ingest"));
+            return Ok(lines);
+        }
+
+        let inspect_lines = || -> Vec<String> {
+            let mut out = vec![p.bold(&format!(
+                "inspect: staged {} doc(s) / {} chunk(s)",
+                kept_docs, kept_chunks
+            ))];
+            for row in crawl::parse_rejected_rows(&out_path).unwrap_or_default() {
+                let dk = row.get("doc_key").and_then(|v| v.as_str()).unwrap_or("?");
+                let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("?");
+                out.push(format!("  keep  {}  ({})", title, dk));
+            }
+            for row in crawl::parse_rejected_rows(&rejected_path).unwrap_or_default() {
+                let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("?");
+                let reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
+                let score = row
+                    .get("jev_score")
+                    .and_then(|v| v.as_f64())
+                    .map(|s| format!(" jev={:.3}", s))
+                    .unwrap_or_default();
+                out.push(format!("  reject {}  ({}{})", title, reason, score));
+            }
+            out
+        };
+
+        let mut do_ingest = || -> Result<Vec<String>> {
+            let inserted = ingest::ingest_path_with_options(&out_path, &cart_dir, None, false)?;
+            let total = self.engine.reload_cartridge()?;
+            Ok(vec![
+                format!("ingested {} bead(s)", inserted),
+                format!(
+                    "✓ {} updated ({} beads) · hot-reloaded",
+                    cart_dir.display(),
+                    total
+                ),
+            ])
+        };
+
+        if parsed.yes {
+            let mut all = lines;
+            all.extend(do_ingest()?);
+            return Ok(all);
+        }
+
+        {
+            let mut handle = io::stdout().lock();
+            for l in &lines {
+                writeln!(handle, "{}", l)?;
+            }
+            handle.flush()?;
+        }
+        loop {
+            print!(
+                "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect] ",
+                kept_chunks,
+                kept_docs,
+                cart_dir.display()
+            );
+            let _ = io::stdout().flush();
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "" | "y" | "yes" => return do_ingest(),
+                "n" | "no" => return Ok(vec![p.dim("cancelled")]),
+                "i" | "inspect" => {
+                    let mut handle = io::stdout().lock();
+                    for l in inspect_lines() {
+                        writeln!(handle, "{}", l)?;
+                    }
+                    handle.flush()?;
+                }
+                _ => {
+                    println!("please answer y, n, or inspect");
+                }
+            }
         }
     }
 
@@ -1461,7 +1894,7 @@ impl Session {
         }
         for name in lens_names {
             if let Some(lens) = self.engine.lens(&name) {
-                let scored = lens.scores.iter().filter(|s| **s > 0.0).count();
+                let scored = lens.scores.iter().filter(|s| !s.is_nan()).count();
                 out.push(format!(
                     "  {:<16} {:<8} {}/{} scored  {}",
                     name,

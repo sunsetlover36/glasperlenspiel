@@ -1237,6 +1237,43 @@ impl Engine {
         Engine::new(cartridge)
     }
 
+    /// Evaluate a steering expression in the current REPL state and return a
+    /// non-empty Crystal (used by algebra-steered crawling).
+    pub fn eval_steer_crystal(&mut self, expr_src: &str) -> Result<Crystal> {
+        let expr = parser::parse_expr_str(expr_src)?;
+        match self.eval_ast(&expr)? {
+            Value::Crystal(c) => {
+                if c.is_empty() {
+                    return Err(GlasError::msg(format!(
+                        "steer expression '{}' evaluated to an empty crystal (∅)",
+                        expr_src.trim()
+                    )));
+                }
+                Ok(c)
+            }
+            Value::Rotor(_) => Err(GlasError::msg(format!(
+                "steer expression '{}' must evaluate to a Crystal, not a Rotor",
+                expr_src.trim()
+            ))),
+        }
+    }
+
+    /// Hot-reload the cartridge from disk after an ingest. Existing symbols,
+    /// move state (`_`, witnesses), law mode and move tree stay intact; loaded
+    /// lens score vectors are extended with NaNs for newly appended beads.
+    pub fn reload_cartridge(&mut self) -> Result<usize> {
+        let dir = self.cartridge.dir.clone();
+        let fresh = Cartridge::open(&dir)?;
+        let new_len = fresh.data.len();
+        self.cartridge = fresh;
+        for lens in self.lenses.values_mut() {
+            if lens.scores.len() != new_len {
+                lens.scores.resize(new_len, f32::NAN);
+            }
+        }
+        Ok(new_len)
+    }
+
     fn load_persistent_state(
         cartridge: &Cartridge,
     ) -> Result<(

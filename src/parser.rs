@@ -18,6 +18,8 @@ pub enum Token {
     QuestionOp,
     Assign,
     Neq,
+    In,
+    NotIn,
     PlusEq,
     MinusEq,
     LParen,
@@ -174,8 +176,18 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
                     out.push(Token::Neq);
                     i += 2;
+                } else if i + 2 < chars.len()
+                    && chars[i + 1] == 'i'
+                    && chars[i + 2] == 'n'
+                    && (i + 3 >= chars.len()
+                        || !(chars[i + 3].is_alphanumeric() || chars[i + 3] == '_'))
+                {
+                    out.push(Token::NotIn);
+                    i += 3;
                 } else {
-                    return Err(GlasError::msg("unexpected '!' (did you mean '!='?)"));
+                    return Err(GlasError::msg(
+                        "unexpected '!' (did you mean '!=', '!in', or 'not'?)",
+                    ));
                 }
             }
             '(' => {
@@ -272,6 +284,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                 let s: String = chars[start..i].iter().collect();
                 if s == "_" {
                     out.push(Token::Underscore);
+                } else if s == "in" {
+                    out.push(Token::In);
                 } else {
                     out.push(Token::Ident(s));
                 }
@@ -590,9 +604,19 @@ impl Parser {
                         SolveConstraint::NonIdentity { lhs, rhs }
                     }
                 }
+                Token::In => {
+                    self.next();
+                    let rhs = self.parse_expr_bp(0)?;
+                    SolveConstraint::Member { lhs, rhs }
+                }
+                Token::NotIn => {
+                    self.next();
+                    let rhs = self.parse_expr_bp(0)?;
+                    SolveConstraint::NotMember { lhs, rhs }
+                }
                 other => {
                     return Err(GlasError::msg(format!(
-                        "expected '=' or '!=' in {} constraint, found {:?}",
+                        "expected '=', '!=', 'in', or '!in' in {} constraint, found {:?}",
                         verb,
                         other
                     )));
@@ -778,8 +802,29 @@ impl Parser {
                     constraints: vec![SolveConstraint::NonIdentity { lhs: a, rhs }],
                 })))
             }
+            Token::In | Token::NotIn => {
+                let negated = matches!(self.peek(), Token::NotIn);
+                self.next();
+                let rhs = self.parse_expr_bp(0)?;
+                if self.peek() != &Token::Eof {
+                    return Err(GlasError::msg(format!(
+                        "unexpected trailing token {:?} in solve",
+                        self.peek()
+                    )));
+                }
+                let constraint = if negated {
+                    SolveConstraint::NotMember { lhs: a, rhs }
+                } else {
+                    SolveConstraint::Member { lhs: a, rhs }
+                };
+                Ok(Stmt::Solve(SolveKind::System(SolveSystem {
+                    var: "x".to_string(),
+                    horizon: None,
+                    constraints: vec![constraint],
+                })))
+            }
             other => Err(GlasError::msg(format!(
-                "solve expects '=', '!=', '?op', or a '{{ ... }}' system, found {:?}",
+                "solve expects '=', '!=', 'in', '!in', '?op', or a '{{ ... }}' system, found {:?}",
                 other
             ))),
         }
@@ -886,6 +931,22 @@ impl Parser {
             }
             _ => {
                 let expr = self.parse_expr_bp(0)?;
+                if matches!(self.peek(), Token::In | Token::NotIn) {
+                    let negated = matches!(self.peek(), Token::NotIn);
+                    self.next();
+                    let rhs = self.parse_expr_bp(0)?;
+                    if self.peek() != &Token::Eof {
+                        return Err(GlasError::msg(format!(
+                            "unexpected trailing token {:?}",
+                            self.peek()
+                        )));
+                    }
+                    return Ok(Stmt::CheckMember {
+                        lhs: expr,
+                        rhs,
+                        negated,
+                    });
+                }
                 if self.peek() != &Token::Eof {
                     return Err(GlasError::msg(format!(
                         "unexpected trailing token {:?}",

@@ -144,14 +144,17 @@ pub enum SolveConstraint {
     Existence { lhs: Expr },
     Silence { lhs: Expr },
     NonIdentity { lhs: Expr, rhs: Expr },
+    Member { lhs: Expr, rhs: Expr },
+    NotMember { lhs: Expr, rhs: Expr },
 }
 
 impl SolveConstraint {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
-            SolveConstraint::Equation { lhs, rhs } | SolveConstraint::NonIdentity { lhs, rhs } => {
-                vec![lhs, rhs]
-            }
+            SolveConstraint::Equation { lhs, rhs }
+            | SolveConstraint::NonIdentity { lhs, rhs }
+            | SolveConstraint::Member { lhs, rhs }
+            | SolveConstraint::NotMember { lhs, rhs } => vec![lhs, rhs],
             SolveConstraint::Existence { lhs } | SolveConstraint::Silence { lhs } => vec![lhs],
         }
     }
@@ -164,6 +167,8 @@ impl fmt::Display for SolveConstraint {
             SolveConstraint::Existence { lhs } => write!(f, "{} != ()", lhs),
             SolveConstraint::Silence { lhs } => write!(f, "{} = ()", lhs),
             SolveConstraint::NonIdentity { lhs, rhs } => write!(f, "{} != {}", lhs, rhs),
+            SolveConstraint::Member { lhs, rhs } => write!(f, "{} in {}", lhs, rhs),
+            SolveConstraint::NotMember { lhs, rhs } => write!(f, "{} !in {}", lhs, rhs),
         }
     }
 }
@@ -279,6 +284,11 @@ pub enum Stmt {
     },
     Solve(SolveKind),
     Every(EverySystem),
+    CheckMember {
+        lhs: Expr,
+        rhs: Expr,
+        negated: bool,
+    },
     Expr(Expr),
 }
 

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -5,6 +6,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::cartridge::{CartridgeData, Bead};
 use crate::{GlasError, Result};
+
+thread_local! {
+    static COLLECT_PEEK: Cell<bool> = const { Cell::new(true) };
+}
+
+struct PeekFlagGuard(bool);
+impl Drop for PeekFlagGuard {
+    fn drop(&mut self) {
+        COLLECT_PEEK.with(|c| c.set(self.0));
+    }
+}
+
+/// Temporarily enable/disable top-3 peek collection in `materialize_with_floor`.
+/// Solve and every candidate/constraint evaluations run with `false` so no
+/// peek bookkeeping is performed inside parallel hot loops.
+pub fn with_peek<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let old = COLLECT_PEEK.with(|c| c.replace(enabled));
+    let _guard = PeekFlagGuard(old);
+    f()
+}
+
+fn collect_peek_enabled() -> bool {
+    COLLECT_PEEK.with(|c| c.get())
+}
 
 // Calibrated for corpus-centered normalized embeddings (see score_bead_centered).
 // In centered space unrelated passages have expected cosine ~0.00 instead of
@@ -1088,9 +1113,12 @@ fn materialize_with_floor(
         None
     };
     let n = data.len();
+    let collect_peek = collect_peek_enabled();
     let mut max_score = 0.0f32;
     let mut candidates: Vec<(f32, usize)> = Vec::new();
-    let mut all_scored: Vec<(f32, usize)> = Vec::new();
+    // Bounded inline top-3 distinct-doc buffer; avoids N-element allocation
+    // and O(N log N) sort for :peek.
+    let mut peek_best: Vec<(f32, usize)> = Vec::with_capacity(3);
     for i in 0..n {
         let bead = &data.beads[i];
         if !allowed_by_core(bead, core) {
@@ -1112,7 +1140,35 @@ fn materialize_with_floor(
         if s > max_score {
             max_score = s;
         }
-        all_scored.push((s, i));
+        if collect_peek {
+            let existing = peek_best
+                .iter()
+                .position(|(_, j)| data.beads[*j].doc_key == bead.doc_key);
+            let mut changed = false;
+            if let Some(pos) = existing {
+                let old = peek_best[pos];
+                if s > old.0 || (s == old.0 && i < old.1) {
+                    peek_best[pos] = (s, i);
+                    changed = true;
+                }
+            } else if peek_best.len() < 3 {
+                peek_best.push((s, i));
+                changed = true;
+            } else {
+                let worst = *peek_best.last().unwrap();
+                if s > worst.0 || (s == worst.0 && i < worst.1) {
+                    *peek_best.last_mut().unwrap() = (s, i);
+                    changed = true;
+                }
+            }
+            if changed {
+                peek_best.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+            }
+        }
         if s >= floor {
             candidates.push((s, i));
         }
@@ -1131,31 +1187,21 @@ fn materialize_with_floor(
         }
     }
 
-    all_scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    let mut peek_seen: HashSet<String> = HashSet::new();
-    let mut peek: Vec<ScoredBead> = Vec::new();
-    for (s, i) in all_scored {
-        let b = &data.beads[i];
-        if !peek_seen.insert(b.doc_key.clone()) {
-            continue;
-        }
-        peek.push(ScoredBead {
-            bead_id: i,
-            doc_key: b.doc_key.clone(),
-            title: b.title.clone(),
-            year: b.year,
-            section: b.section.clone(),
-            score: s,
-            snippet: b.snippet.clone(),
-        });
-        if peek.len() >= 3 {
-            break;
-        }
-    }
+    let peek: Vec<ScoredBead> = peek_best
+        .into_iter()
+        .map(|(s, i)| {
+            let b = &data.beads[i];
+            ScoredBead {
+                bead_id: i,
+                doc_key: b.doc_key.clone(),
+                title: b.title.clone(),
+                year: b.year,
+                section: b.section.clone(),
+                score: s,
+                snippet: b.snippet.clone(),
+            }
+        })
+        .collect();
 
     let coh_n = distinct.len().min(5);
     let mut coherence = 0.0f32;

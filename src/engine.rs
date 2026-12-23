@@ -111,12 +111,27 @@ pub struct EveryReport {
 }
 
 #[derive(Clone, Debug)]
+pub struct CheckMemberReport {
+    pub lhs: String,
+    pub rhs: String,
+    pub negated: bool,
+    /// Truth value of the proposition (`A in B`, or inverted for `A !in B`).
+    pub holds: bool,
+    /// Raw membership result (support >= tau_in).
+    pub membership: bool,
+    pub support: f32,
+    pub threshold: f32,
+    pub lhs_value: Value,
+}
+
+#[derive(Clone, Debug)]
 pub enum RunResult {
     Value(Value),
     Defined { name: String, detail: String },
     Cultivated { name: String, detail: String },
     Solved(SolveReport),
     Every(EveryReport),
+    CheckMember(CheckMemberReport),
     Empty,
 }
 
@@ -152,6 +167,7 @@ pub(crate) struct EngineStateSnapshot {
     literals: HashMap<String, LiteralEmbedding>,
     last: Option<Value>,
     last_witnesses: Vec<ScoredBead>,
+    peek_available: bool,
     overlay_active: bool,
     overlay_data: Option<CartridgeData>,
 }
@@ -167,6 +183,7 @@ pub struct Engine {
     legacy_strings: bool,
     last: Option<Value>,
     last_witnesses: Vec<ScoredBead>,
+    peek_available: bool,
     interrupt: Arc<AtomicBool>,
     overlay_active: bool,
     overlay_data: Option<CartridgeData>,
@@ -408,6 +425,49 @@ fn doc_horizon_score(
     }
 }
 
+/// Horizon score used by `every`: in Glas (non-lens), combine the lead chunk
+/// score with the top-2 chunk mean so long multi-section articles are not
+/// diluted below stubby short pages.
+fn every_doc_horizon_score(
+    h: &Crystal,
+    data: &CartridgeData,
+    dk: &str,
+    prep: Option<&algebra::PreparedCenteredCore>,
+    h_naive: Option<&[f32]>,
+    mode: LawMode,
+) -> f32 {
+    if h.from_lens || mode != LawMode::Glas {
+        return doc_horizon_score(h, data, dk, prep, h_naive, mode);
+    }
+    let Some(doc) = data.centroids.get(dk) else {
+        return 0.0;
+    };
+    let Some(p) = prep else {
+        return 0.0;
+    };
+    let Some(&lead_id) = doc.bead_ids.first() else {
+        return 0.0;
+    };
+    let lead_score = p.score(data.centered_vector(lead_id)).clamp(0.0, 1.0);
+    let mut chunk_scores: Vec<f32> = doc
+        .bead_ids
+        .iter()
+        .filter(|id| match h.core.year {
+            Some((lo, hi)) => data.beads[**id]
+                .year
+                .map(|y| y >= lo && y <= hi)
+                .unwrap_or(false),
+            None => true,
+        })
+        .map(|id| p.score(data.centered_vector(*id)).clamp(0.0, 1.0))
+        .collect();
+    if chunk_scores.is_empty() {
+        chunk_scores.push(lead_score);
+    }
+    let top2 = top2_mean_scores(chunk_scores);
+    (0.55 * lead_score + 0.45 * top2).clamp(0.0, 1.0)
+}
+
 fn symbol_horizon_score(
     h: &Crystal,
     c: &Crystal,
@@ -481,6 +541,266 @@ fn core_single_doc_key(core: &CrystalCore) -> Option<String> {
     key
 }
 
+fn membership_tau(mode: LawMode) -> f32 {
+    match mode {
+        LawMode::Glas => 0.18,
+        LawMode::Naive => 0.28,
+    }
+}
+
+fn all_pos_doc_keys(core: &CrystalCore) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if core.pos.is_empty() {
+        return out;
+    }
+    for w in &core.pos {
+        match &w.doc_key {
+            Some(dk) => {
+                out.insert(dk.clone());
+            }
+            None => return BTreeSet::new(),
+        }
+    }
+    out
+}
+
+fn explicit_year_satisfied(
+    data: &CartridgeData,
+    docs: &BTreeSet<String>,
+    year: Option<(i32, i32)>,
+) -> bool {
+    match year {
+        None => true,
+        Some((lo, hi)) => {
+            for dk in docs {
+                if let Some(doc) = data.centroids.get(dk) {
+                    for id in &doc.bead_ids {
+                        if let Some(y) = data.beads[*id].year {
+                            if y >= lo && y <= hi {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn top2_mean_scores(mut vals: Vec<f32>) -> f32 {
+    vals.retain(|v| v.is_finite());
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let top = if vals.len() >= 2 {
+        (vals[0] + vals[1]) * 0.5
+    } else {
+        vals[0]
+    };
+    top.max(0.0).clamp(0.0, 1.0)
+}
+
+/// First-class membership relation (`A in B`) used identically by top-level
+/// `CheckMember`, `solve`, and `every`. Unlike corpus-wide `A & B` harmonic
+/// resonance, this audits `A`'s own constituent evidence against `B`.
+pub fn eval_membership(
+    data: &CartridgeData,
+    a: &Crystal,
+    b: &Crystal,
+    mode: LawMode,
+) -> (bool, f32) {
+    // 1. Empty operands.
+    if (a.core.pos.is_empty() && !a.from_lens)
+        || (b.core.pos.is_empty() && b.core.neg.is_empty() && !b.from_lens)
+    {
+        return (false, 0.0);
+    }
+
+    // 2. Explicit exclusion / set rejection tier.
+    let a_pos_docs = all_pos_doc_keys(&a.core);
+    let b_neg_docs: BTreeSet<String> = b
+        .core
+        .neg
+        .iter()
+        .filter_map(|w| w.doc_key.clone())
+        .chain(b.core.excluded_docs.iter().cloned())
+        .collect();
+    if !a_pos_docs.is_empty() && a_pos_docs.iter().all(|dk| b_neg_docs.contains(dk)) {
+        return (false, 0.0);
+    }
+
+    // 3. Explicit constituent / set inclusion tier (a ⊆ b).
+    let b_pos_docs: BTreeSet<String> = b
+        .core
+        .pos
+        .iter()
+        .filter_map(|w| w.doc_key.clone())
+        .filter(|dk| !b_neg_docs.contains(dk))
+        .collect();
+    if !a_pos_docs.is_empty()
+        && a.core.neg.is_empty()
+        && a_pos_docs.iter().all(|dk| b_pos_docs.contains(dk))
+        && explicit_year_satisfied(data, &a_pos_docs, b.core.year)
+    {
+        return (true, 1.0);
+    }
+
+    // 4. Jev lens tier.
+    if b.from_lens {
+        let Some(scores) = &b.override_scores else {
+            return (false, 0.0);
+        };
+        let mut ids: Vec<usize> = Vec::new();
+        for dk in &a_pos_docs {
+            if let Some(doc) = data.centroids.get(dk) {
+                ids.extend(doc.bead_ids.iter().copied());
+            }
+        }
+        if ids.is_empty() {
+            ids.extend(a.witnesses.iter().map(|w| w.bead_id));
+        }
+        if ids.is_empty() {
+            return (false, 0.0);
+        }
+        let vals: Vec<f32> = ids
+            .into_iter()
+            .filter_map(|id| scores.get(id).copied())
+            .collect();
+        if vals.is_empty() {
+            return (false, 0.0);
+        }
+        let prob = top2_mean_scores(vals);
+        return (prob >= 0.50, prob);
+    }
+
+    // 5. Direct local semantic audit tier (no third-party bystanders).
+    let tau_in = membership_tau(mode);
+    let a_neg_docs: BTreeSet<String> = a
+        .core
+        .neg
+        .iter()
+        .filter_map(|w| w.doc_key.clone())
+        .chain(a.core.excluded_docs.iter().cloned())
+        .collect();
+    let mut doc_ids: Vec<usize> = Vec::new();
+    for dk in &a_pos_docs {
+        if a_neg_docs.contains(dk) {
+            continue;
+        }
+        if let Some(doc) = data.centroids.get(dk) {
+            doc_ids.extend(doc.bead_ids.iter().copied());
+        }
+    }
+    let had_doc_ids = !doc_ids.is_empty();
+    let a_bead_ids: Vec<usize> = if let Some((lo, hi)) = b.core.year {
+        let filtered: Vec<usize> = doc_ids
+            .into_iter()
+            .filter(|id| {
+                data.beads[*id]
+                    .year
+                    .map(|y| y >= lo && y <= hi)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if had_doc_ids && filtered.is_empty() {
+            return (false, 0.0);
+        }
+        filtered
+    } else {
+        doc_ids
+    };
+
+    let score = match mode {
+        LawMode::Naive => match (
+            algebra::crystal_centroid(&a.core),
+            algebra::crystal_centroid(&b.core),
+        ) {
+            (Some(ca), Some(cb)) => {
+                let d = algebra::dot(&ca, &cb);
+                if d.is_finite() {
+                    d.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        },
+        LawMode::Glas => {
+            let prep_b = algebra::PreparedCenteredCore::new(&b.core, &data.corpus_mean);
+            let cen_score = algebra::core_summary_centered(data, &a.core)
+                .map(|v| prep_b.score(&v).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let own_top2 = if !a_bead_ids.is_empty() {
+                let vals: Vec<f32> = a_bead_ids
+                    .iter()
+                    .map(|id| prep_b.score(data.centered_vector(*id)).clamp(0.0, 1.0))
+                    .collect();
+                top2_mean_scores(vals)
+            } else {
+                let vals: Vec<f32> = a
+                    .core
+                    .pos
+                    .iter()
+                    .filter(|w| {
+                        w.doc_key
+                            .as_ref()
+                            .map(|dk| !a_neg_docs.contains(dk))
+                            .unwrap_or(true)
+                    })
+                    .map(|w| {
+                        let c = algebra::center_and_normalize(&w.vec, &data.corpus_mean);
+                        prep_b.score(&c).clamp(0.0, 1.0)
+                    })
+                    .collect();
+                top2_mean_scores(vals)
+            };
+            let mut local = (0.50 * cen_score + 0.50 * own_top2).clamp(0.0, 1.0);
+            let raw_a = if !a_bead_ids.is_empty() {
+                let mut sum = vec![0.0f32; data.dim];
+                for id in &a_bead_ids {
+                    let v = data.vector(*id);
+                    for d in 0..data.dim.min(v.len()) {
+                        sum[d] += v[d];
+                    }
+                }
+                if algebra::norm(&sum) > 1e-9 {
+                    algebra::normalize(&sum)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                algebra::crystal_pos_centroid(&a.core).unwrap_or_default()
+            };
+            if !b.core.pos.is_empty()
+                && (raw_a.is_empty()
+                    || !b
+                        .core
+                        .pos
+                        .iter()
+                        .any(|p| algebra::dot(&raw_a, &p.vec) > 0.0))
+            {
+                local = 0.0;
+            }
+            local
+        }
+    };
+    let score = if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (score >= tau_in, score)
+}
+
+fn eval_crystal_as_side(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Crystal> {
+    match eval_expr(ctx, expr)? {
+        Value::Crystal(c) => Ok(c),
+        Value::Rotor(r) => Ok(r.to),
+    }
+}
+
 fn evaluate_system_constraint(
     ctx: &EvalCtx<'_>,
     constraint: &SolveConstraint,
@@ -538,6 +858,28 @@ fn evaluate_system_constraint(
             }
             let margin = (1.0 - sim).clamp(0.22, 1.0);
             Some(ConstraintScore::Margin(margin))
+        }
+        SolveConstraint::Member { lhs, rhs } => {
+            let lc = eval_side_crystal(ctx, lhs)?;
+            let rc = eval_side_crystal(ctx, rhs)?;
+            let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
+            if ok {
+                Some(ConstraintScore::Positive(support.clamp(0.0, 1.0)))
+            } else {
+                None
+            }
+        }
+        SolveConstraint::NotMember { lhs, rhs } => {
+            let lc = eval_side_crystal(ctx, lhs)?;
+            let rc = eval_side_crystal(ctx, rhs)?;
+            let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
+            if !ok {
+                let tau = membership_tau(ctx.law);
+                let margin = (1.0 - (support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                Some(ConstraintScore::Margin(margin))
+            } else {
+                None
+            }
         }
     }
 }
@@ -660,6 +1002,36 @@ fn evaluate_every_constraint(
                         (false, None, sev)
                     } else {
                         (true, Some(ConstraintScore::Margin((1.0 - sim).clamp(0.22, 1.0))), 0.0)
+                    }
+                }
+                _ => (false, None, 1.0),
+            }
+        }
+        SolveConstraint::Member { lhs, rhs } => {
+            match (eval_side_crystal(ctx, lhs), eval_side_crystal(ctx, rhs)) {
+                (Some(lc), Some(rc)) => {
+                    let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
+                    let tau = membership_tau(ctx.law);
+                    if ok {
+                        (true, Some(ConstraintScore::Positive(support.clamp(0.0, 1.0))), 0.0)
+                    } else {
+                        let sev = (1.0 - (support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        (false, None, sev)
+                    }
+                }
+                _ => (false, None, 1.0),
+            }
+        }
+        SolveConstraint::NotMember { lhs, rhs } => {
+            match (eval_side_crystal(ctx, lhs), eval_side_crystal(ctx, rhs)) {
+                (Some(lc), Some(rc)) => {
+                    let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
+                    let tau = membership_tau(ctx.law);
+                    if !ok {
+                        let margin = (1.0 - (support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        (true, Some(ConstraintScore::Margin(margin)), 0.0)
+                    } else {
+                        (false, None, support.clamp(0.40, 1.0))
                     }
                 }
                 _ => (false, None, 1.0),
@@ -833,7 +1205,8 @@ impl Engine {
             legacy_strings: false,
             last: None,
             last_witnesses: Vec::new(),
-            interrupt: crate::interrupt::global_flag(),
+            peek_available: false,
+            interrupt: Arc::new(AtomicBool::new(false)),
             overlay_active: false,
             overlay_data: None,
             move_count: 0,
@@ -858,6 +1231,7 @@ impl Engine {
             literals: self.literals.clone(),
             last: self.last.clone(),
             last_witnesses: self.last_witnesses.clone(),
+            peek_available: self.peek_available,
             overlay_active: self.overlay_active,
             overlay_data: self.overlay_data.clone(),
         }
@@ -870,6 +1244,7 @@ impl Engine {
         self.literals = snapshot.literals;
         self.last = snapshot.last;
         self.last_witnesses = snapshot.last_witnesses;
+        self.peek_available = snapshot.peek_available;
         self.overlay_active = snapshot.overlay_active;
         self.overlay_data = snapshot.overlay_data;
     }
@@ -887,6 +1262,7 @@ impl Engine {
         self.overlay_active = true;
         self.last = None;
         self.last_witnesses.clear();
+        self.peek_available = false;
         Ok(())
     }
 
@@ -924,6 +1300,10 @@ impl Engine {
 
     pub fn last_witnesses(&self) -> &[ScoredBead] {
         &self.last_witnesses
+    }
+
+    pub fn is_peek_available(&self) -> bool {
+        self.peek_available
     }
 
     pub fn last_peek(&self) -> &[ScoredBead] {
@@ -1125,6 +1505,14 @@ impl Engine {
     }
 
     fn execute_stmt(&mut self, stmt: Stmt) -> Result<RunResult> {
+        if matches!(
+            &stmt,
+            Stmt::Solve(_) | Stmt::Every(_) | Stmt::CheckMember { .. }
+        ) {
+            // solve/every/check evaluations do not expose crystal-move :peek;
+            // clear before they run so errors also leave :peek unavailable.
+            self.peek_available = false;
+        }
         {
             let (roots, all_functions): (Vec<&Expr>, bool) = match &stmt {
                 Stmt::Let { .. } | Stmt::LetEmpty { .. } => (Vec::new(), false),
@@ -1162,6 +1550,7 @@ impl Engine {
                     (roots, true)
                 }
                 Stmt::Every(system) => (system.all_exprs(), true),
+                Stmt::CheckMember { lhs, rhs, .. } => (vec![lhs, rhs], false),
                 Stmt::Expr(expr) => (vec![expr], false),
             };
             self.prepare_literals(&roots, all_functions)?;
@@ -1270,23 +1659,48 @@ impl Engine {
                 Ok(RunResult::Value(value))
             }
             Stmt::Solve(kind) => {
-                let report = self.run_solve(&kind)?;
+                let report = algebra::with_peek(false, || self.run_solve(&kind))?;
                 self.last_witnesses = report.winner.witnesses().to_vec();
                 self.last = Some(report.winner.clone());
                 Ok(RunResult::Solved(report))
             }
             Stmt::Every(system) => {
-                let report = self.run_every(&system)?;
+                let report = algebra::with_peek(false, || self.run_every(&system))?;
                 self.last_witnesses = report.witnesses.clone();
                 self.last = Some(report.winner.clone());
                 Ok(RunResult::Every(report))
             }
+            Stmt::CheckMember { lhs, rhs, negated } => {
+                let (lc, rc) = algebra::with_peek(false, || -> Result<(Crystal, Crystal)> {
+                    let ctx = self.base_ctx();
+                    let lc = eval_crystal_as_side(&ctx, &lhs)?;
+                    let rc = eval_crystal_as_side(&ctx, &rhs)?;
+                    Ok((lc, rc))
+                })?;
+                let (membership, support) = eval_membership(self.data(), &lc, &rc, self.law);
+                let holds = if negated { !membership } else { membership };
+                let lhs_value = Value::Crystal(lc.clone());
+                self.last_witnesses = lc.witnesses.clone();
+                self.last = Some(lhs_value.clone());
+                Ok(RunResult::CheckMember(CheckMemberReport {
+                    lhs: lhs.to_string(),
+                    rhs: rhs.to_string(),
+                    negated,
+                    holds,
+                    membership,
+                    support,
+                    threshold: membership_tau(self.law),
+                    lhs_value,
+                }))
+            }
             Stmt::Expr(expr) => {
+                self.peek_available = false;
                 let value = {
                     let ctx = self.base_ctx();
                     eval_expr(&ctx, &expr)?
                 };
                 self.set_last_value(value.clone());
+                self.peek_available = true;
                 Ok(RunResult::Value(value))
             }
         }
@@ -2270,11 +2684,43 @@ impl Engine {
     fn collect_symbol_candidates(
         &self,
         excl_syms: &BTreeSet<String>,
+        excl_docs: &BTreeSet<String>,
+        seed_excluded_cores: bool,
     ) -> (Vec<Candidate>, BTreeSet<String>) {
         let mut symbol_candidates: Vec<Candidate> = Vec::new();
         let mut seen_symbol_cores: Vec<(u64, CrystalCore)> = Vec::new();
         let mut alias_docs: BTreeSet<String> = BTreeSet::new();
+        let mut record_core = |core: &CrystalCore| {
+            if core.pos.is_empty() && core.neg.is_empty() {
+                return;
+            }
+            let fp = algebra::core_fingerprint(core);
+            if !seen_symbol_cores
+                .iter()
+                .any(|(h, oc)| *h == fp && algebra::cores_effectively_equal(core, oc))
+            {
+                seen_symbol_cores.push((fp, core.clone()));
+            }
+        };
         let mut names = self.symbol_names();
+        if seed_excluded_cores {
+            // Record excluded constant symbols' cores before the main loop so an
+            // identical twin defined under another name cannot bypass exclusion.
+            for name in &names {
+                if !excl_syms.contains(name) {
+                    continue;
+                }
+                let ctx = self.base_ctx();
+                if let Ok(Value::Crystal(c)) = eval_expr(&ctx, &Expr::Ident(name.clone())) {
+                    record_core(&c.core);
+                }
+            }
+            // Exact alias symbols of constant documents are also not independent.
+            for dk in excl_docs {
+                let core = algebra::doc_core(self.data(), dk);
+                record_core(&core);
+            }
+        }
         for name in names.drain(..) {
             if let Some(sym) = self.symbols.get(&name) {
                 if let SymbolKind::Function { params, .. } = &sym.kind {
@@ -2383,26 +2829,30 @@ impl Engine {
             doc_keys
                 .into_par_iter()
                 .map(|dk| {
-                    let crystal = lightweight_doc_crystal(data, &dk, &prepared);
-                    Candidate {
-                        label: dk,
-                        value: Value::Crystal(crystal),
-                        alias_doc: None,
-                        horizon_score: None,
-                    }
+                    algebra::with_peek(false, || {
+                        let crystal = lightweight_doc_crystal(data, &dk, &prepared);
+                        Candidate {
+                            label: dk,
+                            value: Value::Crystal(crystal),
+                            alias_doc: None,
+                            horizon_score: None,
+                        }
+                    })
                 })
                 .collect()
         } else {
             doc_keys
                 .into_par_iter()
                 .map(|dk| {
-                    let crystal = algebra::doc_crystal(data, &dk, law);
-                    Candidate {
-                        label: dk,
-                        value: Value::Crystal(crystal),
-                        alias_doc: None,
-                        horizon_score: None,
-                    }
+                    algebra::with_peek(false, || {
+                        let crystal = algebra::doc_crystal(data, &dk, law);
+                        Candidate {
+                            label: dk,
+                            value: Value::Crystal(crystal),
+                            alias_doc: None,
+                            horizon_score: None,
+                        }
+                    })
                 })
                 .collect()
         }
@@ -2422,7 +2872,11 @@ impl Engine {
         };
         let (excl_docs, excl_syms) = self.collect_exclusions(&exprs, fixed, "x");
         let referenced_notes = self.referenced_note_docs(&exprs, "x");
-        let (symbol_candidates, alias_docs) = self.collect_symbol_candidates(&excl_syms);
+        // For the trivial equation `x = Target`, an exact alias symbol `w = @"Target"`
+        // is intentionally the preferred representation of the target; only
+        // unbounded systems seed constant-doc cores to block twin masquerades.
+        let (symbol_candidates, alias_docs) =
+            self.collect_symbol_candidates(&excl_syms, &BTreeSet::new(), false);
 
         let data = self.data();
         let mut doc_keys: Vec<String> = data
@@ -2522,7 +2976,11 @@ impl Engine {
             let h_excluded = &h.core.excluded_docs;
 
             let (symbol_candidates, alias_docs) =
-                self.collect_symbol_candidates(&BTreeSet::new());
+                self.collect_symbol_candidates(
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    false,
+                );
             enum HorizonItem {
                 Symbol(Candidate),
                 Doc(String),
@@ -2620,8 +3078,10 @@ impl Engine {
                 selected_docs
                     .into_par_iter()
                     .map(|dk| {
-                        let crystal = lightweight_doc_crystal(data, &dk, &prepared);
-                        (dk, crystal)
+                        algebra::with_peek(false, || {
+                            let crystal = lightweight_doc_crystal(data, &dk, &prepared);
+                            (dk, crystal)
+                        })
                     })
                     .collect()
             } else {
@@ -2629,8 +3089,10 @@ impl Engine {
                 selected_docs
                     .into_par_iter()
                     .map(|dk| {
-                        let crystal = algebra::doc_crystal(data, &dk, law);
-                        (dk, crystal)
+                        algebra::with_peek(false, || {
+                            let crystal = algebra::doc_crystal(data, &dk, law);
+                            (dk, crystal)
+                        })
                     })
                     .collect()
             };
@@ -2665,8 +3127,9 @@ impl Engine {
             .iter()
             .flat_map(|c| c.exprs())
             .collect();
-        let (seed_docs, _) = self.collect_exclusions(&constraint_exprs, false, &system.var);
-        let (excl_docs, excl_syms) = if system.constraints.len() == 1 {
+        let (seed_docs, seed_syms) =
+            self.collect_exclusions(&constraint_exprs, false, &system.var);
+        let (excl_docs, _excl_syms) = if system.constraints.len() == 1 {
             match &system.constraints[0] {
                 SolveConstraint::Equation { lhs, rhs }
                     if matches!(lhs, Expr::Ident(s) if s == &system.var) =>
@@ -2683,7 +3146,8 @@ impl Engine {
             (BTreeSet::new(), BTreeSet::new())
         };
 
-        let (symbol_candidates, alias_docs) = self.collect_symbol_candidates(&excl_syms);
+        let (symbol_candidates, alias_docs) =
+            self.collect_symbol_candidates(&seed_syms, &seed_docs, true);
         let mut doc_keys: Vec<String> = data
             .centroid_order
             .iter()
@@ -2740,20 +3204,54 @@ impl Engine {
                 && !h_excluded.contains(dk)
         };
 
+        let category_name: Option<String> = match &system.horizon {
+            Expr::Str(s) | Expr::Doc(s) => Some(s.trim().to_lowercase()),
+            Expr::Ident(name)
+                if !self.symbols.contains_key(name) && !self.lenses.contains_key(name) =>
+            {
+                Some(name.trim().to_lowercase())
+            }
+            _ => None,
+        };
+        let is_meta_echo = |dk: &str| -> bool {
+            let Some(cat) = &category_name else {
+                return false;
+            };
+            let title = data
+                .centroids
+                .get(dk)
+                .and_then(|doc| doc.bead_ids.first())
+                .map(|id| data.beads[*id].title.as_str())
+                .unwrap_or("");
+            let nt = title.trim().to_lowercase();
+            let nk = dk.replace('_', " ").trim().to_lowercase();
+            nt == *cat
+                || nk == *cat
+                || nt.starts_with("outline of ")
+                || nt.starts_with("list of ")
+                || nt.starts_with("index of ")
+                || nk.starts_with("outline of ")
+                || nk.starts_with("list of ")
+                || nk.starts_with("index of ")
+        };
+
+        #[derive(Clone)]
         enum HorizonItem {
             Symbol(Candidate),
             Doc(String),
         }
+        #[derive(Clone)]
         struct RawItem {
             hscore: f32,
             explicit: bool,
+            meta_echo: bool,
             label: String,
             item: HorizonItem,
         }
         let mut items: Vec<RawItem> = Vec::new();
 
         let (symbol_candidates, alias_docs) =
-            self.collect_symbol_candidates(&BTreeSet::new());
+            self.collect_symbol_candidates(&BTreeSet::new(), &BTreeSet::new(), false);
         for cand in symbol_candidates {
             if horizon_ident.as_deref() == Some(cand.label.as_str())
                 && cand.alias_doc.is_none()
@@ -2786,9 +3284,15 @@ impl Engine {
             } else {
                 0.0
             };
+            let meta_echo = cand
+                .alias_doc
+                .as_deref()
+                .map(&is_meta_echo)
+                .unwrap_or(false);
             items.push(RawItem {
                 hscore,
                 explicit,
+                meta_echo,
                 label: cand.label.clone(),
                 item: HorizonItem::Symbol(cand),
             });
@@ -2822,7 +3326,7 @@ impl Engine {
                     continue;
                 }
             }
-            let mut hscore = doc_horizon_score(
+            let mut hscore = every_doc_horizon_score(
                 h,
                 data,
                 dk,
@@ -2841,6 +3345,7 @@ impl Engine {
             items.push(RawItem {
                 hscore,
                 explicit,
+                meta_echo: is_meta_echo(dk),
                 label: dk.clone(),
                 item: HorizonItem::Doc(dk.clone()),
             });
@@ -2852,44 +3357,77 @@ impl Engine {
                 system.horizon
             )));
         }
-        let max_h = items
-            .iter()
-            .map(|it| it.hscore)
-            .fold(0.0f32, f32::max);
         let tau_floor = horizon_tau(self.law);
         let tau_named = every_tau_named(self.law);
-        let (threshold, cap) = if max_h >= tau_named {
-            (tau_named.max(0.55 * max_h), 100usize)
-        } else if max_h >= tau_floor {
-            (tau_floor.max(0.75 * max_h), 40usize)
-        } else {
-            (f32::INFINITY, 0usize)
-        };
-        let mut qualifying: Vec<RawItem> = items
-            .into_iter()
-            .filter(|it| it.explicit || it.hscore >= threshold)
-            .collect();
-        qualifying.sort_by(|a, b| {
-            b.hscore
-                .partial_cmp(&a.hscore)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.label.cmp(&b.label))
-        });
-        let selected: Vec<RawItem> = if self.solve_full || qualifying.len() <= cap {
-            qualifying
-        } else {
-            let explicit_count = qualifying.iter().filter(|it| it.explicit).count();
-            let mut room = cap.saturating_sub(explicit_count);
-            let mut out = Vec::with_capacity(cap.max(explicit_count));
-            for it in qualifying {
-                if it.explicit {
-                    out.push(it);
-                } else if room > 0 {
-                    room -= 1;
-                    out.push(it);
-                }
+        let solve_full = self.solve_full;
+        let select_members = |pool: Vec<RawItem>| -> Vec<RawItem> {
+            if pool.is_empty() {
+                return Vec::new();
             }
-            out
+            let max_h = pool
+                .iter()
+                .map(|it| it.hscore)
+                .fold(0.0f32, f32::max);
+            let (threshold, cap) = if max_h >= tau_named {
+                let mut non_explicit: Vec<f32> = pool
+                    .iter()
+                    .filter(|it| !it.explicit && it.hscore > tau_floor)
+                    .map(|it| it.hscore)
+                    .collect();
+                non_explicit.sort_by(|a, b| {
+                    b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let anchor_h = if non_explicit.len() >= 10 {
+                    non_explicit[9]
+                } else {
+                    max_h
+                };
+                (0.20_f32.max(0.55 * anchor_h), 300usize)
+            } else if max_h >= tau_floor {
+                (tau_floor.max(0.75 * max_h), 40usize)
+            } else {
+                (f32::INFINITY, 0usize)
+            };
+            let mut qualifying: Vec<RawItem> = pool
+                .into_iter()
+                .filter(|it| it.explicit || it.hscore >= threshold)
+                .collect();
+            qualifying.sort_by(|a, b| {
+                b.hscore
+                    .partial_cmp(&a.hscore)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            if solve_full || qualifying.len() <= cap {
+                qualifying
+            } else {
+                let explicit_count = qualifying.iter().filter(|it| it.explicit).count();
+                let mut room = cap.saturating_sub(explicit_count);
+                let mut out = Vec::with_capacity(cap.max(explicit_count));
+                for it in qualifying {
+                    if it.explicit {
+                        out.push(it);
+                    } else if room > 0 {
+                        room -= 1;
+                        out.push(it);
+                    }
+                }
+                out
+            }
+        };
+        let has_meta_echo = items.iter().any(|it| it.meta_echo);
+        let selected: Vec<RawItem> = if has_meta_echo {
+            let non_meta: Vec<RawItem> =
+                items.iter().filter(|it| !it.meta_echo).cloned().collect();
+            let sel_non_meta = select_members(non_meta);
+            if sel_non_meta.is_empty() {
+                // Tiny fixture fallback: never let self/index exclusion empty H.
+                select_members(items)
+            } else {
+                sel_non_meta
+            }
+        } else {
+            select_members(items)
         };
         if selected.is_empty() {
             return Err(GlasError::msg(format!(
@@ -2912,8 +3450,10 @@ impl Engine {
             selected_docs
                 .into_par_iter()
                 .map(|dk| {
-                    let crystal = lightweight_doc_crystal(data, &dk, &prepared);
-                    (dk, crystal)
+                    algebra::with_peek(false, || {
+                        let crystal = lightweight_doc_crystal(data, &dk, &prepared);
+                        (dk, crystal)
+                    })
                 })
                 .collect()
         } else {
@@ -2921,8 +3461,10 @@ impl Engine {
             selected_docs
                 .into_par_iter()
                 .map(|dk| {
-                    let crystal = algebra::doc_crystal(data, &dk, law);
-                    (dk, crystal)
+                    algebra::with_peek(false, || {
+                        let crystal = algebra::doc_crystal(data, &dk, law);
+                        (dk, crystal)
+                    })
                 })
                 .collect()
         };
@@ -3013,14 +3555,15 @@ impl Engine {
                     let mut ctx = base.clone();
                     ctx.locals.insert(system.var.clone(), cand.value.clone());
                     ctx.call_depth += 1;
-                    let (holds, satisfaction, severity, failed) =
-                        evaluate_every_member(&ctx, &system.constraints);
+                    let (holds, satisfaction, severity, failed) = algebra::with_peek(false, || {
+                        evaluate_every_member(&ctx, &system.constraints)
+                    });
                     let h = cand.horizon_score.unwrap_or(0.0).clamp(0.0, 1.0);
                     let (score, condition_score) = if holds {
                         let s = (0.50 * h + 0.50 * satisfaction).clamp(0.0, 1.0);
                         (s, satisfaction)
                     } else {
-                        let s = (h * (0.60 + 0.40 * severity)).clamp(0.0, 1.0);
+                        let s = (h.sqrt() * (0.35 + 0.65 * severity)).clamp(0.0, 1.0);
                         (s, severity)
                     };
                     let item = EveryItem {
@@ -3186,7 +3729,7 @@ impl Engine {
                     if flag.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let outcome: Option<f32> = (|| {
+                    let outcome: Option<f32> = algebra::with_peek(false, || {
                         let mut ctx = base.clone();
                         ctx.locals.insert(system.var.clone(), cand.value.clone());
                         ctx.call_depth += 1;
@@ -3207,7 +3750,7 @@ impl Engine {
                             &neg,
                             cand.horizon_score,
                         ))
-                    })();
+                    });
                     let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                     report_progress(d);
                     let score = outcome?;
@@ -3451,7 +3994,7 @@ impl Engine {
                         let mut ctx = base.clone();
                         ctx.locals.insert("x".to_string(), cand.value.clone());
                         ctx.call_depth += 1;
-                        let lhs_val = eval_expr(&ctx, lhs).ok()?;
+                        let lhs_val = algebra::with_peek(false, || eval_expr(&ctx, lhs)).ok()?;
                         let lhs_c = match lhs_val {
                             Value::Crystal(c) => c,
                             _ => return None,
@@ -3461,7 +4004,7 @@ impl Engine {
                             report_progress(d);
                             return None;
                         }
-                        let rhs_val = eval_expr(&ctx, rhs).ok()?;
+                        let rhs_val = algebra::with_peek(false, || eval_expr(&ctx, rhs)).ok()?;
                         let rhs_c = match rhs_val {
                             Value::Crystal(c) => c,
                             _ => return None,
@@ -3493,7 +4036,7 @@ impl Engine {
                         let mut ctx = base.clone();
                         ctx.locals.insert("x".to_string(), cand.value.clone());
                         ctx.call_depth += 1;
-                        let lhs_val = eval_expr(&ctx, lhs).ok()?;
+                        let lhs_val = algebra::with_peek(false, || eval_expr(&ctx, lhs)).ok()?;
                         let lhs_c = match lhs_val {
                             Value::Crystal(c) => c,
                             _ => return None,

@@ -87,6 +87,7 @@ Do NOT fake `solve` with a static heuristic! Implement **both**:
    - `solve A ?op B = C` (unknown operator search across `+`, `-`, `&`, `>>`, `:`)
    - `solve [var][: Horizon] { constraints... }` — implicit `x` or explicit variable, optional horizon domain, constraints separated by newlines and/or `;`; constraint forms include `expr = ()` (silence), `expr != ()` (existence), `lhs = rhs` (similarity), `lhs != rhs` (non-identity/period-cycle gate). Multiple positive constraints combine by conjunction (`0.65*min + 0.35*geometric_mean`), with horizon affinity blended at `0.15`; pure-exclusion horizon queries score `h * (0.75 + 0.25*mean_margin)`.
    - `()` is ASCII notation for the empty crystal `∅` in prefix expressions and constraints; zero-arg `let live() = ...` and `live()` remain unchanged.
+   - `lhs in rhs` / `lhs !in rhs` are first-class membership constraints and top-level propositions (`Stmt::CheckMember`). They audit `lhs`'s own constituent evidence against `rhs` with `tau_in` 0.18 (Glas) / 0.28 (Naive), explicit constituent inclusion/exclusion tiers, and Jev lens tiers; `algebra::harmonic` (`A & B`) remains unchanged corpus-wide resonance everywhere.
    - `every <var>: <H> { constraints... }` — universal claim over the core horizon of `H`. Horizon membership = explicit positive-pole constituent documents (effective score floored at 0.85) plus strong semantic members `h_score >= max(tau_named, 0.55*max_h_score)` (cap 100; fallback cap 40 when `max_h_score` lies between floor and named threshold). Constraints hold with universal thresholds: `lhs = rhs` requires similarity `>= tau_named` (Glas 0.26 / Naive 0.45), `expr = ()` requires silence, `expr != ()` requires non-silence, `lhs != rhs` requires distinct cores and similarity `< 0.78`. Counterexamples rank by `h_score * (0.60 + 0.40 * violation_severity)` and holding witnesses by `0.50*h_score + 0.50*satisfaction`. Refuted binds `_` and `:open 1` to the chief counterexample; holds binds them to the chief witness.
 
    **How `solve` executes:**
@@ -149,9 +150,12 @@ solve r { @"Francis Bacon" >> r = @"New Atlantis" }
 solve x: Religion { x & "personal deity" = () }
 solve x: (ars - me) { (x >> chaos) = (x >> order); x != @"Umberto Eco" }
 solve x { f(f(x)) = x; f(x) != x }   # period-2 cycle, rejecting fixed points
+solve x in team                      # single-line membership constraint
+solve x !in team                     # negated single-line membership
 
 # Universal claims / Socratic elenchus (horizon required; multi-line blocks ok)
-every x: Religion { x & "personal deity" != () }
+every x: Religion { x in "Creator God" }
+every x: Religion { x !in "RDBMS" }
 every x: me { spark(x) != () }
 every x: (ars & Computing) { x >> Philosophy = @"Gottfried Wilhelm Leibniz" }
 every x: SubGroup { x - SuperTheme = () }

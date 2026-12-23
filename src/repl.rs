@@ -10,7 +10,7 @@ use crate::algebra::{
     Crystal, LawMode, Outcome, ScoredBead, Value, COHERENCE_MIN, TAU_FLOOR,
 };
 use crate::cartridge::CartridgeData;
-use crate::engine::{Engine, EveryReport, RunResult, SolveReport, SymbolKind};
+use crate::engine::{CheckMemberReport, Engine, EveryReport, RunResult, SolveReport, SymbolKind};
 use crate::{GlasError, Result};
 
 struct Paint {
@@ -431,6 +431,32 @@ pub fn render_every_lines(
     lines
 }
 
+pub fn render_check_member_lines(
+    report: &CheckMemberReport,
+    law: LawMode,
+    color: bool,
+) -> Vec<String> {
+    let p = Paint { color };
+    let op = if report.negated { "!in" } else { "in" };
+    let verdict = if report.holds { "✓ true" } else { "✗ false" };
+    let cmp = match (report.negated, report.holds) {
+        (false, true) | (true, false) => ">=",
+        (false, false) | (true, true) => "<",
+    };
+    let line = format!(
+        "{} · {} {} {}  [support {:.2} {} {:.2} · {}]",
+        verdict,
+        truncate(&report.lhs, 42),
+        op,
+        truncate(&report.rhs, 42),
+        report.support,
+        cmp,
+        report.threshold,
+        law.name()
+    );
+    vec![p.bold(&line)]
+}
+
 #[derive(Clone)]
 pub struct Node {
     pub id: usize,
@@ -583,6 +609,17 @@ impl Session {
                 );
                 Ok(lines)
             }
+            RunResult::CheckMember(report) => {
+                let lines = render_check_member_lines(report, law, color);
+                self.push_node(
+                    trimmed,
+                    lines.clone(),
+                    Some(report.lhs_value.clone()),
+                    witnesses,
+                    true,
+                );
+                Ok(lines)
+            }
             RunResult::Defined { detail, .. } => {
                 let p = Paint { color };
                 let lines = vec![p.dim(&format!("✓ {}", detail))];
@@ -641,6 +678,11 @@ impl Session {
                 self.render_open_witness(n, color)
             }
             ":peek" => {
+                if !self.engine.is_peek_available() {
+                    return Ok(vec![p.dim(
+                        ":peek is only available after a crystal move (last move was solve/every)",
+                    )]);
+                }
                 let peek = self.engine.last_peek().to_vec();
                 if peek.is_empty() {
                     return Err(GlasError::msg(
@@ -811,6 +853,7 @@ impl Session {
                 "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
                 "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
                 "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
+                "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> = <rubric> · :quit".into(),
@@ -1290,9 +1333,10 @@ impl Session {
     }
 }
 
-pub fn run_repl(engine: Engine) -> Result<()> {
-    let mut session = Session::new(engine);
+pub fn run_repl(mut engine: Engine) -> Result<()> {
     crate::interrupt::install();
+    engine.set_interrupt_flag(crate::interrupt::global_flag());
+    let mut session = Session::new(engine);
     let color = io::stdout().is_terminal() && env::var("NO_COLOR").is_err();
     let mut rl = DefaultEditor::new()
         .map_err(|e| GlasError::msg(format!("failed to start line editor: {}", e)))?;

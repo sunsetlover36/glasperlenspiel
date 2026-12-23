@@ -3485,3 +3485,234 @@ fn patch02_every_parse_validation_and_save_load_roundtrip() {
     );
     run_play(saved.path(), Engine::open(&dir).unwrap(), false).unwrap();
 }
+
+#[test]
+fn patch03_membership_relations_referential_transparency_and_solve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("membership");
+    let mut items = Vec::new();
+    let add_pair = |items: &mut Vec<NewBead>, dk: &str, title: &str, v: &[f32]| {
+        add_doc(items, dk, title, Some(2000), vec![v.to_vec()]);
+        let neg: Vec<f32> = v.iter().map(|x| -x).collect();
+        add_doc(
+            items,
+            &format!("neg_{}", dk),
+            &format!("Neg {}", title),
+            Some(2001),
+            vec![neg],
+        );
+    };
+    let religion = unit(0);
+    let creator = unit(5);
+    let rdbms = unit(6);
+    let christianity = mixture(&[(0, 0.72), (5, 0.69)]);
+    let buddhism = mixture(&[(0, 0.98), (3, 0.20)]);
+    let taoism = mixture(&[(0, 0.90), (2, 0.436)]);
+    let comparative = mixture(&[(0, 0.30), (6, 0.22), (4, 0.928)]);
+    let templeos = unit(7);
+    add_pair(&mut items, "religion", "Religion", &religion);
+    add_pair(&mut items, "christianity", "Christianity", &christianity);
+    add_pair(&mut items, "buddhism", "Buddhism", &buddhism);
+    add_pair(&mut items, "taoism", "Taoism", &taoism);
+    add_pair(&mut items, "comparative_systems", "Comparative Systems", &comparative);
+    let comparative_two = mixture(&[(0, 0.31), (6, 0.21), (4, 0.928)]);
+    add_pair(&mut items, "comparative_two", "Comparative Overview", &comparative_two);
+    add_pair(&mut items, "rdbms", "RDBMS", &rdbms);
+    add_pair(&mut items, "creator_god", "Creator God", &creator);
+    add_pair(&mut items, "templeos", "TempleOS", &templeos);
+    add_pair(&mut items, "bg_one", "BG One", &unit(1));
+    Cartridge::create(&dir, &items, &[]).unwrap();
+
+    // A & B remains corpus-wide harmonic resonance (third-party bystander can
+    // resonate with both), while `in` audits only the candidate's own evidence.
+    let mut engine = Engine::open(&dir).unwrap();
+    let buddy = eval_crystal(&mut engine, "@\"Buddhism\" & @\"RDBMS\"");
+    assert!(
+        !buddy.is_empty(),
+        "A & B harmonic should still see Comparative Systems bystander"
+    );
+    let mut session = Session::new(engine);
+
+    let refuted = match session
+        .engine
+        .execute("every x: @\"Religion\" { x in @\"RDBMS\" }")
+        .unwrap()
+    {
+        RunResult::Every(r) => r,
+        other => panic!("expected every, got {:?}", other),
+    };
+    assert_eq!(refuted.held, 0, "no Religion member is in RDBMS");
+    assert_eq!(refuted.held + refuted.counterexamples.len(), refuted.total);
+    assert!(refuted.total >= 3);
+    assert!(!refuted.counterexamples.iter().any(|i| i.label == "religion"));
+    assert!(!refuted
+        .counterexamples
+        .iter()
+        .any(|i| i.label == "comparative_systems"));
+    let lines = session
+        .handle_line("every x: @\"Religion\" { x in @\"RDBMS\" }", false)
+        .unwrap();
+    assert!(lines.join("\n").contains("✗ refuted"));
+
+    let creator_rep = match session
+        .engine
+        .execute("every x: @\"Religion\" { x in @\"Creator God\" }")
+        .unwrap()
+    {
+        RunResult::Every(r) => r,
+        other => panic!("expected every, got {:?}", other),
+    };
+    assert!(creator_rep.held >= 1);
+    assert!(creator_rep
+        .holding
+        .iter()
+        .any(|i| i.label == "christianity"));
+    let counter_labels: Vec<&str> = creator_rep
+        .counterexamples
+        .iter()
+        .map(|i| i.label.as_str())
+        .collect();
+    assert!(counter_labels.contains(&"buddhism"));
+    assert!(counter_labels.contains(&"taoism"));
+    assert!(!counter_labels.contains(&"comparative_systems"));
+
+    let false_lines = session
+        .handle_line("@\"Buddhism\" in @\"Creator God\"", false)
+        .unwrap();
+    let false_text = false_lines.join(" ");
+    assert!(false_text.contains("✗ false"), "{}", false_text);
+    assert!(false_text.contains("in"), "{}", false_text);
+
+    session.handle_line("let me", false).unwrap();
+    session.handle_line("me += @\"TempleOS\"", false).unwrap();
+    let true_lines = session.handle_line("TempleOS in me", false).unwrap();
+    let true_text = true_lines.join(" ");
+    assert!(true_text.contains("✓ true"), "{}", true_text);
+    assert!(true_text.contains("1.00"), "{}", true_text);
+    let not_member_lines = session
+        .handle_line("TempleOS !in me", false)
+        .unwrap();
+    let not_member_text = not_member_lines.join(" ");
+    assert!(not_member_text.contains("✗ false"), "{}", not_member_text);
+
+    session.handle_line("let team", false).unwrap();
+    session.handle_line("team += @\"Buddhism\"", false).unwrap();
+    session.handle_line("team += @\"Taoism\"", false).unwrap();
+    session.handle_line("team += @\"Christianity\"", false).unwrap();
+    let solved = match session
+        .engine
+        .execute("solve x { x in team; x !in @\"Creator God\" }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    let labels: Vec<&str> = solved.solutions.iter().map(|s| s.label.as_str()).collect();
+    assert!(labels.contains(&"buddhism"), "{:?}", labels);
+    assert!(labels.contains(&"taoism"), "{:?}", labels);
+    assert!(!labels.contains(&"christianity"), "{:?}", labels);
+
+    // Single-line membership solve parses identically to the system form.
+    assert!(matches!(
+        glas::parser::parse_statement("solve x in @\"Christianity\"").unwrap(),
+        glas::ast::Stmt::Solve(glas::ast::SolveKind::System(_))
+    ));
+    assert!(matches!(
+        glas::parser::parse_statement("solve x !in @\"Christianity\"").unwrap(),
+        glas::ast::Stmt::Solve(glas::ast::SolveKind::System(_))
+    ));
+    let single = match session
+        .engine
+        .execute("solve x in @\"Christianity\"")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(single.solutions[0].label, "christianity");
+    assert!(single.solutions.iter().all(|s| s.label != "rdbms"));
+}
+
+#[test]
+fn patch03_twin_symbol_self_substitution_blocked() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let me").unwrap();
+    engine.execute("me += @\"Beta One\"").unwrap();
+    engine.execute("me += @\"Beta Two\"").unwrap();
+    engine.execute("let fresh").unwrap();
+    engine.execute("fresh += @\"Beta One\"").unwrap();
+    engine.execute("fresh += @\"Beta Two\"").unwrap();
+    let report = match engine
+        .execute("solve x { (x >> me) = (me >> x) }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert!(!report.solutions.iter().any(|s| s.label == "me"));
+    assert!(!report.solutions.iter().any(|s| s.label == "fresh"));
+    assert!(engine.last_witnesses().iter().all(|w| w.doc_key != "note:"));
+}
+
+#[test]
+fn patch03_peek_disabled_after_solve_every_and_check() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+
+    session
+        .handle_line("ortho_a1 & ortho_b1", false)
+        .unwrap();
+    let peek = session.handle_line(":peek", false).unwrap().join("\n");
+    assert!(peek.contains("sub-threshold") || peek.contains("above floor"));
+
+    session
+        .handle_line("solve x = @\"Beta Two\"", false)
+        .unwrap();
+    let after_solve = session.handle_line(":peek", false).unwrap().join("\n");
+    assert!(
+        after_solve.contains(":peek is only available after a crystal move (last move was solve/every)"),
+        "{}",
+        after_solve
+    );
+
+    session
+        .handle_line("ortho_a1 & ortho_b1", false)
+        .unwrap();
+    let returned = session.handle_line(":peek", false).unwrap().join("\n");
+    assert!(returned.contains("sub-threshold") || returned.contains("above floor"));
+
+    let failed = session.handle_line(
+        "solve x { x in @\"Alpha One\"; x !in @\"Alpha One\" }",
+        false,
+    );
+    assert!(failed.is_err());
+    let after_failed_solve = session.handle_line(":peek", false).unwrap().join("\n");
+    assert!(
+        after_failed_solve.contains(":peek is only available after a crystal move (last move was solve/every)"),
+        "{}",
+        after_failed_solve
+    );
+
+    session
+        .handle_line("every x: @\"Alpha One\" { x != () }", false)
+        .unwrap();
+    let after_every = session.handle_line(":peek", false).unwrap().join("\n");
+    assert!(
+        after_every.contains(":peek is only available after a crystal move (last move was solve/every)"),
+        "{}",
+        after_every
+    );
+
+    let check = session
+        .handle_line("@\"Alpha One\" in @\"Alpha One\"", false)
+        .unwrap()
+        .join(" ");
+    assert!(check.contains("✓ true"), "{}", check);
+    let after_check = session.handle_line(":peek", false).unwrap().join("\n");
+    assert!(
+        after_check.contains(":peek is only available after a crystal move (last move was solve/every)"),
+        "{}",
+        after_check
+    );
+}

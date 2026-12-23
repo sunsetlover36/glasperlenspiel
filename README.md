@@ -108,6 +108,8 @@ C >> (A : B)   # rotor transport; A : B :: C : ? desugars to this
 A @ 1960..1975 # time slice (also @"Douglas Engelbart" @ 1960..1975)
 ?A             # boundary probe for active refinement
 A >> ?         # distant search outside A's top-80 neighbors and links
+A in B         # first-class membership audit: A's own evidence supports B?
+A !in B        # negated membership audit (works at prompt, solve, every)
 
 let a = expr               # static snapshot symbol
 let a                      # empty PolesOnly symbol (keeps existing poles)
@@ -138,9 +140,10 @@ solve x: (ars - me) {
 
 # Universal claim across a horizon (∀): reports holds/refuted and ranks
 # Socratic counterexamples by horizon membership × violation severity.
-every x: Religion { x & "personal deity" != () }
+every x: Religion { x in "Creator God" }
 every x: me { spark(x) != () }
 every x: SubGroup { x - SuperTheme = () }
+every x: Religion { x !in "RDBMS" }
 ```
 
 Inside `{ ... }`, constraints may be separated by newlines and/or `;`; the REPL uses a
@@ -148,12 +151,22 @@ continuation prompt `..> ` until braces balance, and `:load` / `glas play` / `:s
 round-trip multi-line blocks. A horizon (`x: H`) evaluates `H` once, scores all
 eligible symbols and documents against it (without excluding `H`'s own constituent
 documents), and restricts the parallel solver to the qualifying horizon members.
-`every x: H { ... }` is the universal counterpart: it keeps only the core horizon
-(explicit positive-pole constituent documents plus strong semantic members, with a
-small-crystal fallback), checks each member in parallel, and ranks counterexamples
-by `h_score * (0.60 + 0.40 * violation_severity)`. On `✗ refuted`, `_` and `:open 1`
-point at the chief Socratic counterexample; on `✓ holds`, they point at the chief
-supporting witness.
+`every x: H { ... }` is the universal counterpart: it keeps the core horizon
+(explicit positive-pole constituents plus strong semantic members, using lead + top-2
+chunk horizon scoring, excluding self-named category/index meta-pages when `H` names
+a category, cap 300, outlier-resistant cutoff), checks each member in parallel, and
+ranks counterexamples by `sqrt(h_score) * (0.35 + 0.65 * violation_severity)`. On
+`✗ refuted`, `_` and `:open 1` point at the chief Socratic counterexample; on `✓ holds`,
+they point at the chief supporting witness.
+
+`A in B` / `A !in B` are first-class membership relations meaning the same thing at
+the prompt, in `solve`, and in `every`: unlike corpus-wide harmonic `A & B`, membership
+audits `A`'s own constituent evidence against `B` (`tau_in` = 0.18 Glas / 0.28 Naive),
+with explicit constituent inclusion (`TempleOS in me` → support 1.00), explicit
+exclusion, and Jev lens probability tiers. Top-level `A in B` prints a compact
+`✓ true` / `✗ false` verdict with support and threshold; `solve x { x in team; x !in P }`
+uses the same semantics. `:peek` is available only after a crystal move (not after
+`solve`, `every`, or membership checks).
 
 ### Cultivation weights and idempotence
 

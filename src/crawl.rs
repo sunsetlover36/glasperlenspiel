@@ -644,13 +644,7 @@ pub fn crawl_url_with_fetcher(
             continue;
         }
 
-        let mime = page
-            .content_type
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let mime = effective_content_type(&page.content_type, &page.final_url, &page.body);
         if mime != "text/html" && mime != "text/plain" {
             let source_url = canonicalize_url(&page.final_url).unwrap_or(page.final_url);
             rejected.push(RejectedItem {
@@ -1072,6 +1066,53 @@ pub struct ExtractedArticle {
     pub anchors: Vec<AnchorCandidate>,
 }
 
+/// Resolve the effective MIME type for a fetched page. Some CDNs serve
+/// plain-text documents without any `Content-Type` header (or as a generic
+/// `application/octet-stream`), so sniff the URL extension and body when needed.
+fn effective_content_type(raw_content_type: &str, final_url: &str, body: &str) -> String {
+    let mime = raw_content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !mime.is_empty()
+        && mime != "application/octet-stream"
+        && mime != "binary/octet-stream"
+        && mime != "application/x-octet-stream"
+    {
+        return mime;
+    }
+    let path = url::Url::parse(final_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| final_url.to_ascii_lowercase());
+    if path.ends_with(".txt") || path.ends_with(".text") || path.ends_with(".md") {
+        return "text/plain".to_string();
+    }
+    let trimmed = body.trim_start();
+    let head: String = trimmed.chars().take(1024).collect::<String>().to_ascii_lowercase();
+    if head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.contains("<body")
+        || head.contains("<article")
+        || head.contains("<main")
+    {
+        return "text/html".to_string();
+    }
+    // Treat valid UTF-8 text without NUL bytes as plain text.
+    if !body.contains('\0') {
+        let total = body.chars().count().max(1);
+        let printable = body
+            .chars()
+            .filter(|c| !c.is_control() || c.is_whitespace())
+            .count();
+        if printable * 20 >= total * 19 && !body.trim().is_empty() {
+            return "text/plain".to_string();
+        }
+    }
+    mime
+}
+
 fn extract_plain_text(body: &str, final_url: &str) -> ExtractedArticle {
     let paragraphs: Vec<String> = body
         .split("\n\n")
@@ -1083,7 +1124,7 @@ fn extract_plain_text(body: &str, final_url: &str) -> ExtractedArticle {
     } else {
         paragraphs.join("\n\n")
     };
-    let title = title_from_url_str(final_url);
+    let title = plain_text_title(body).unwrap_or_else(|| title_from_url_str(final_url));
     let year = ingest::extract_year(&full_text).or_else(|| year_from_url(final_url));
     ExtractedArticle {
         title,
@@ -1092,6 +1133,21 @@ fn extract_plain_text(body: &str, final_url: &str) -> ExtractedArticle {
         full_text,
         anchors: Vec::new(),
     }
+}
+
+fn plain_text_title(body: &str) -> Option<String> {
+    let first = body
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())?;
+    let words = first.split_whitespace().count();
+    if words == 0 || words > 12 || first.chars().count() > 120 {
+        return None;
+    }
+    if first.ends_with('.') || first.starts_with("http://") || first.starts_with("https://") {
+        return None;
+    }
+    Some(first.to_string())
 }
 
 pub fn extract_html_article(html: &str, final_url: &str) -> ExtractedArticle {

@@ -4509,6 +4509,39 @@ fn crawl_extracts_article_text_and_ignores_nav_footer_links() {
 }
 
 #[test]
+fn crawl_accepts_plain_text_with_missing_content_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("crawl.jsonl");
+    let opts = crawl_opts(out.clone());
+    let para = crawl_long_para("Privacy is necessary for an open society.", 190);
+    let body = format!("A Cypherpunk's Manifesto\n\n by Eric Hughes\n\n{}", para);
+    let fetcher = CrawlFakeFetcher::new(vec![(
+        "https://cdn.example.org/docs/cypherpunk-manifesto.txt",
+        200,
+        "",
+        "https://cdn.example.org/docs/cypherpunk-manifesto.txt",
+        body,
+    )]);
+    let summary = crawl::crawl_url_with_fetcher(
+        "https://cdn.example.org/docs/cypherpunk-manifesto.txt",
+        &opts,
+        &fetcher,
+        None,
+    )
+    .unwrap();
+    assert_eq!(summary.kept_docs, 1, "missing content-type .txt should be read as plain text");
+    let clean = std::fs::read_to_string(&out).unwrap();
+    let rows: Vec<serde_json::Value> = clean
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["title"], "A Cypherpunk's Manifesto");
+    assert_eq!(rows[0]["doc_key"], "a_cypherpunk_s_manifesto");
+    assert!(rows[0]["full_text"].as_str().unwrap().contains("by Eric Hughes"));
+}
+
+#[test]
 fn crawl_depth_one_cross_domain_filters_and_rejects_stubs() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("crawl.jsonl");

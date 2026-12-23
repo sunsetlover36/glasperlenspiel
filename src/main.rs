@@ -124,8 +124,14 @@ fn main() {
                 let report =
                     engine.compile_lens(&name, &rubric, seed_expr.as_deref(), limit, false)?;
                 eprintln!(
-                    "[lens] {}: {} evaluated ({} cached, {} fetched, model {})",
-                    report.name, report.evaluated, report.cached, report.fetched, report.model
+                    "[lens] {}: {} evaluated ({} cached, {} fetched, coverage {}/{}, model {})",
+                    report.name,
+                    report.evaluated,
+                    report.cached,
+                    report.fetched,
+                    report.scored_count,
+                    report.total_count,
+                    report.model
                 );
                 let lines = repl::render_value_lines(
                     &Value::Crystal(report.crystal.clone()),

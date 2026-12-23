@@ -285,11 +285,16 @@ pub fn render_solve_lines(
     let p = Paint { color };
     let mut lines = Vec::new();
     let eq = truncate(&report.equation, 72);
+    let coverage = report
+        .lens_coverage
+        .map(|(s, t)| format!(" (lens {}/{} scored)", s, t))
+        .unwrap_or_default();
     lines.push(p.bold(&format!(
-        "solve · {}  {}  [scanned {} · {}]",
+        "solve · {}  {}  [scanned {}{} · {}]",
         report.kind,
         eq,
         report.scanned,
+        coverage,
         law.name()
     )));
     let label = if report.kind == "op-search" {
@@ -349,14 +354,19 @@ pub fn render_every_lines(
     } else {
         "✗ refuted"
     };
+    let coverage = report
+        .lens_coverage
+        .map(|(s, t)| format!(" · lens {}/{} scored", s, t))
+        .unwrap_or_default();
     lines.push(p.bold(&format!(
-        "{} · every {}: {}  [held {}/{} ({}%) · {}]",
+        "{} · every {}: {}  [held {}/{} ({}%){} · {}]",
         verdict,
         report.var,
         report.horizon,
         report.held,
         report.total,
         pct,
+        coverage,
         law.name()
     )));
     if !report.counterexamples.is_empty() {
@@ -438,6 +448,17 @@ pub fn render_check_member_lines(
 ) -> Vec<String> {
     let p = Paint { color };
     let op = if report.negated { "!in" } else { "in" };
+    if report.unscored {
+        let line = format!(
+            "? unscored · {} {} {}  [0/{} beads scored by lens · {}]",
+            truncate(&report.lhs, 42),
+            op,
+            truncate(&report.rhs, 42),
+            report.total_count,
+            law.name()
+        );
+        return vec![p.bold(&line)];
+    }
     let verdict = if report.holds { "✓ true" } else { "✗ false" };
     let cmp = match (report.negated, report.holds) {
         (false, true) | (true, false) => ">=",
@@ -792,30 +813,42 @@ impl Session {
             }
             ":load" => self.handle_load(arg, color),
             ":lens" => {
-                let Some((name, rubric)) = arg.split_once('=') else {
+                let Some((left, rubric)) = arg.split_once('=') else {
                     return Err(GlasError::msg(
-                        "usage: :lens <name> = <rubric description>",
+                        "usage: :lens <name> [@ <seed expr>] = <rubric description>",
                     ));
                 };
-                let name = name.trim();
+                let (name, seed_expr) = match left.split_once('@') {
+                    Some((n, s)) => (n.trim(), Some(s.trim())),
+                    None => (left.trim(), None),
+                };
                 let rubric = rubric.trim();
                 let rubric = rubric
                     .strip_prefix('"')
                     .and_then(|r| r.strip_suffix('"'))
                     .or_else(|| rubric.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
                     .unwrap_or(rubric);
-                if name.is_empty() || rubric.is_empty() {
+                if name.is_empty()
+                    || rubric.is_empty()
+                    || seed_expr.map(|s| s.is_empty()).unwrap_or(false)
+                {
                     return Err(GlasError::msg(
-                        "usage: :lens <name> = <rubric description>",
+                        "usage: :lens <name> [@ <seed expr>] = <rubric description>",
                     ));
                 }
-                let report = self.engine.compile_lens(name, rubric, None, 60, true)?;
+                let report = if let Some(seed) = seed_expr {
+                    self.engine.compile_lens(name, rubric, Some(seed), 120, false)?
+                } else {
+                    self.engine.compile_lens_rubric(name, rubric, 120)?
+                };
                 let mut out = vec![format!(
-                    "lens {} compiled  [{} evaluated · {} cached · {} fetched · {}]",
+                    "lens {} compiled  [{} evaluated · {} cached · {} fetched · coverage {}/{} · {}]",
                     report.name,
                     report.evaluated,
                     report.cached,
                     report.fetched,
+                    report.scored_count,
+                    report.total_count,
                     report.model
                 )];
                 let card = render_value_lines(
@@ -856,7 +889,7 @@ impl Session {
                 "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
-                "     :lens <name> = <rubric> · :quit".into(),
+                "     :lens <name> [@ <seed expr>] = <rubric> · :quit".into(),
             ]),
             ":quit" | ":q" | ":exit" => {
                 self.quit = true;
@@ -1123,10 +1156,10 @@ impl Session {
             return Ok(out);
         }
         if let Some(lens) = self.engine.lens(arg) {
-            let n = self.engine.data().len();
-            let scored = lens.scores.iter().filter(|s| **s > 0.0).count();
+            let n = lens.total_count().max(self.engine.data().len());
+            let scored = lens.scored_count();
             let mut out = vec![p.bold(&format!(
-                "lens {}  [{} · {}/{} scored]",
+                "lens {}  [{} · coverage {}/{}]",
                 lens.name, lens.model, scored, n
             ))];
             out.push(format!("  rubric: {}", lens.rubric));

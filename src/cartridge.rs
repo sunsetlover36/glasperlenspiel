@@ -836,6 +836,47 @@ impl Cartridge {
         )?;
         Ok(())
     }
+    pub fn delete_jev_scores(&self, lens: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GlasError::msg("cartridge connection lock poisoned"))?;
+        conn.execute("DELETE FROM jev_scores WHERE lens=?1", params![lens])?;
+        Ok(())
+    }
+
+    /// Atomically replace every cached score for a lens after a rubric/model
+    /// change or complete recompile.
+    pub fn replace_jev_scores(
+        &self,
+        name: &str,
+        rubric: &str,
+        model: &str,
+        now: i64,
+        rows: &[(usize, f32)],
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| GlasError::msg("cartridge connection lock poisoned"))?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM jev_scores WHERE lens=?1", params![name])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO jev_scores(lens, bead_id, prob) VALUES (?1, ?2, ?3)",
+            )?;
+            for (bead_id, prob) in rows {
+                stmt.execute(params![name, *bead_id as i64, *prob as f64])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO jev_lenses(name, rubric, model, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET rubric=excluded.rubric, model=excluded.model",
+            params![name, rubric, model, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 
     pub fn load_jev_lenses(&self) -> Result<Vec<JevLensRow>> {
         let conn = self

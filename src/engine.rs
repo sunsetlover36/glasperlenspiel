@@ -40,7 +40,19 @@ pub struct LensDef {
     pub name: String,
     pub rubric: String,
     pub model: String,
+    /// Length equals the cartridge bead count. `f32::NAN` means "not scored
+    /// by this lens"; a finite value (including explicit `0.0`) means scored.
     pub scores: Vec<f32>,
+}
+
+impl LensDef {
+    pub fn scored_count(&self) -> usize {
+        self.scores.iter().filter(|s| !s.is_nan()).count()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.scores.len()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +62,8 @@ pub struct LensCompileReport {
     pub evaluated: usize,
     pub cached: usize,
     pub fetched: usize,
+    pub scored_count: usize,
+    pub total_count: usize,
     pub crystal: Crystal,
 }
 
@@ -82,6 +96,8 @@ pub struct SolveReport {
     pub solutions: Vec<SolveSolution>,
     pub winner: Value,
     pub scanned: usize,
+    /// `(scored beads, total beads)` when the horizon is a Jev lens.
+    pub lens_coverage: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +124,8 @@ pub struct EveryReport {
     pub winner_is_counterexample: bool,
     pub witnesses: Vec<ScoredBead>,
     pub scanned: usize,
+    /// `(scored beads, total beads)` when the horizon is a Jev lens.
+    pub lens_coverage: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,10 +135,14 @@ pub struct CheckMemberReport {
     pub negated: bool,
     /// Truth value of the proposition (`A in B`, or inverted for `A !in B`).
     pub holds: bool,
-    /// Raw membership result (support >= tau_in).
+    /// Raw membership result (support >= threshold).
     pub membership: bool,
     pub support: f32,
     pub threshold: f32,
+    /// True when the right-hand lens has no scored beads for the left crystal.
+    pub unscored: bool,
+    pub scored_count: usize,
+    pub total_count: usize,
     pub lhs_value: Value,
 }
 
@@ -385,6 +407,15 @@ fn horizon_tau(mode: LawMode) -> f32 {
     }
 }
 
+fn lens_override_coverage(c: &Crystal) -> Option<(usize, usize)> {
+    if !c.from_lens {
+        return None;
+    }
+    let ov = c.override_scores.as_deref().unwrap_or(&[]);
+    let scored = ov.iter().filter(|v| !v.is_nan()).count();
+    Some((scored, ov.len()))
+}
+
 fn doc_horizon_score(
     h: &Crystal,
     data: &CartridgeData,
@@ -394,18 +425,26 @@ fn doc_horizon_score(
     mode: LawMode,
 ) -> f32 {
     if h.from_lens {
-        if let Some(scores) = &h.override_scores {
-            if let Some(doc) = data.centroids.get(dk) {
-                let mut best = 0.0f32;
-                for id in &doc.bead_ids {
-                    if let Some(s) = scores.get(*id) {
-                        best = best.max(*s);
-                    }
-                }
-                return best.clamp(0.0, 1.0);
-            }
+        let Some(scores) = &h.override_scores else {
+            return 0.0;
+        };
+        let Some(doc) = data.centroids.get(dk) else {
+            return 0.0;
+        };
+        let vals: Vec<f32> = doc
+            .bead_ids
+            .iter()
+            .filter_map(|id| {
+                scores
+                    .get(*id)
+                    .copied()
+                    .filter(|s| !s.is_nan())
+            })
+            .collect();
+        if vals.is_empty() {
             return 0.0;
         }
+        return top2_mean_scores(vals).clamp(0.0, 1.0);
     }
     let Some(doc) = data.centroids.get(dk) else {
         return 0.0;
@@ -477,17 +516,37 @@ fn symbol_horizon_score(
     mode: LawMode,
 ) -> f32 {
     if h.from_lens {
-        if let Some(scores) = &h.override_scores {
-            let mut best = 0.0f32;
-            for w in &c.witnesses {
-                if let Some(s) = scores.get(w.bead_id) {
-                    best = best.max(*s);
+        let Some(scores) = &h.override_scores else {
+            return 0.0;
+        };
+        let mut ids: BTreeSet<usize> = BTreeSet::new();
+        for p in &c.core.pos {
+            if let Some(dk) = &p.doc_key {
+                if let Some(doc) = data.centroids.get(dk) {
+                    ids.extend(doc.bead_ids.iter().copied());
                 }
             }
-            if best > 0.0 {
-                return best.clamp(0.0, 1.0);
+        }
+        // If the symbol has no corpus-document constituent poles (e.g. it
+        // was built from an ephemeral literal), fall back to its witnesses.
+        if ids.is_empty() {
+            for w in &c.witnesses {
+                ids.insert(w.bead_id);
             }
         }
+        let vals: Vec<f32> = ids
+            .into_iter()
+            .filter_map(|id| {
+                scores
+                    .get(id)
+                    .copied()
+                    .filter(|s| !s.is_nan())
+            })
+            .collect();
+        if vals.is_empty() {
+            return 0.0;
+        }
+        return top2_mean_scores(vals).clamp(0.0, 1.0);
     }
     match mode {
         LawMode::Glas => match prep {
@@ -602,24 +661,105 @@ fn top2_mean_scores(mut vals: Vec<f32>) -> f32 {
     top.max(0.0).clamp(0.0, 1.0)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MembershipDetail {
+    pub membership: bool,
+    pub support: f32,
+    pub threshold: f32,
+    pub unscored: bool,
+    pub scored_count: usize,
+    pub total_count: usize,
+}
+
+fn membership_detail(
+    membership: bool,
+    support: f32,
+    threshold: f32,
+) -> MembershipDetail {
+    MembershipDetail {
+        membership,
+        support,
+        threshold,
+        unscored: false,
+        scored_count: 0,
+        total_count: 0,
+    }
+}
+
 /// First-class membership relation (`A in B`) used identically by top-level
 /// `CheckMember`, `solve`, and `every`. Unlike corpus-wide `A & B` harmonic
 /// resonance, this audits `A`'s own constituent evidence against `B`.
-pub fn eval_membership(
+pub fn eval_membership_detail(
     data: &CartridgeData,
     a: &Crystal,
     b: &Crystal,
     mode: LawMode,
-) -> (bool, f32) {
+) -> MembershipDetail {
+    let tau_in = membership_tau(mode);
     // 1. Empty operands.
     if (a.core.pos.is_empty() && !a.from_lens)
         || (b.core.pos.is_empty() && b.core.neg.is_empty() && !b.from_lens)
     {
-        return (false, 0.0);
+        if b.from_lens {
+            return MembershipDetail {
+                membership: false,
+                support: 0.0,
+                threshold: 0.50,
+                unscored: true,
+                scored_count: 0,
+                total_count: 0,
+            };
+        }
+        return membership_detail(false, 0.0, tau_in);
     }
 
-    // 2. Explicit exclusion / set rejection tier.
+    // 2. Jev lens tier (authoritative over derived core.neg misses). Lens
+    // probabilities are a different calibrated scale: membership is
+    // prob >= 0.50, and unscored beads are explicitly unknown.
     let a_pos_docs = all_pos_doc_keys(&a.core);
+    if b.from_lens {
+        let mut ids: Vec<usize> = Vec::new();
+        for dk in &a_pos_docs {
+            if let Some(doc) = data.centroids.get(dk) {
+                ids.extend(doc.bead_ids.iter().copied());
+            }
+        }
+        if ids.is_empty() {
+            ids.extend(a.witnesses.iter().map(|w| w.bead_id));
+        }
+        let total_count = ids.len();
+        let scores = b.override_scores.as_deref();
+        let vals: Vec<f32> = ids
+            .into_iter()
+            .filter_map(|id| {
+                scores
+                    .and_then(|s| s.get(id).copied())
+                    .filter(|p| !p.is_nan())
+            })
+            .collect();
+        if vals.is_empty() {
+            return MembershipDetail {
+                membership: false,
+                support: 0.0,
+                threshold: 0.50,
+                unscored: true,
+                scored_count: 0,
+                total_count,
+            };
+        }
+        let scored_count = vals.len();
+        let prob = top2_mean_scores(vals);
+        return MembershipDetail {
+            membership: prob >= 0.50,
+            support: prob,
+            threshold: 0.50,
+            unscored: false,
+            scored_count,
+            total_count,
+        };
+    }
+
+    // 3. Explicit exclusion / set rejection tier.
     let b_neg_docs: BTreeSet<String> = b
         .core
         .neg
@@ -628,10 +768,10 @@ pub fn eval_membership(
         .chain(b.core.excluded_docs.iter().cloned())
         .collect();
     if !a_pos_docs.is_empty() && a_pos_docs.iter().all(|dk| b_neg_docs.contains(dk)) {
-        return (false, 0.0);
+        return membership_detail(false, 0.0, tau_in);
     }
 
-    // 3. Explicit constituent / set inclusion tier (a ⊆ b).
+    // 4. Explicit constituent / set inclusion tier (a ⊆ b).
     let b_pos_docs: BTreeSet<String> = b
         .core
         .pos
@@ -644,39 +784,10 @@ pub fn eval_membership(
         && a_pos_docs.iter().all(|dk| b_pos_docs.contains(dk))
         && explicit_year_satisfied(data, &a_pos_docs, b.core.year)
     {
-        return (true, 1.0);
-    }
-
-    // 4. Jev lens tier.
-    if b.from_lens {
-        let Some(scores) = &b.override_scores else {
-            return (false, 0.0);
-        };
-        let mut ids: Vec<usize> = Vec::new();
-        for dk in &a_pos_docs {
-            if let Some(doc) = data.centroids.get(dk) {
-                ids.extend(doc.bead_ids.iter().copied());
-            }
-        }
-        if ids.is_empty() {
-            ids.extend(a.witnesses.iter().map(|w| w.bead_id));
-        }
-        if ids.is_empty() {
-            return (false, 0.0);
-        }
-        let vals: Vec<f32> = ids
-            .into_iter()
-            .filter_map(|id| scores.get(id).copied())
-            .collect();
-        if vals.is_empty() {
-            return (false, 0.0);
-        }
-        let prob = top2_mean_scores(vals);
-        return (prob >= 0.50, prob);
+        return membership_detail(true, 1.0, tau_in);
     }
 
     // 5. Direct local semantic audit tier (no third-party bystanders).
-    let tau_in = membership_tau(mode);
     let a_neg_docs: BTreeSet<String> = a
         .core
         .neg
@@ -705,7 +816,7 @@ pub fn eval_membership(
             })
             .collect();
         if had_doc_ids && filtered.is_empty() {
-            return (false, 0.0);
+            return membership_detail(false, 0.0, tau_in);
         }
         filtered
     } else {
@@ -791,7 +902,17 @@ pub fn eval_membership(
     } else {
         0.0
     };
-    (score >= tau_in, score)
+    membership_detail(score >= tau_in, score, tau_in)
+}
+
+pub fn eval_membership(
+    data: &CartridgeData,
+    a: &Crystal,
+    b: &Crystal,
+    mode: LawMode,
+) -> (bool, f32) {
+    let d = eval_membership_detail(data, a, b, mode);
+    (d.membership, d.support)
 }
 
 fn eval_crystal_as_side(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Crystal> {
@@ -1173,7 +1294,7 @@ impl Engine {
         let mut lenses: HashMap<String, LensDef> = HashMap::new();
         for row in cartridge.load_jev_lenses()? {
             let map = cartridge.load_jev_scores(&row.name)?;
-            let mut scores = vec![0.0f32; n];
+            let mut scores = vec![f32::NAN; n];
             for (id, prob) in map {
                 if id < n {
                     scores[id] = prob;
@@ -1677,8 +1798,14 @@ impl Engine {
                     let rc = eval_crystal_as_side(&ctx, &rhs)?;
                     Ok((lc, rc))
                 })?;
-                let (membership, support) = eval_membership(self.data(), &lc, &rc, self.law);
-                let holds = if negated { !membership } else { membership };
+                let detail = eval_membership_detail(self.data(), &lc, &rc, self.law);
+                let holds = if detail.unscored {
+                    false
+                } else if negated {
+                    !detail.membership
+                } else {
+                    detail.membership
+                };
                 let lhs_value = Value::Crystal(lc.clone());
                 self.last_witnesses = lc.witnesses.clone();
                 self.last = Some(lhs_value.clone());
@@ -1687,9 +1814,12 @@ impl Engine {
                     rhs: rhs.to_string(),
                     negated,
                     holds,
-                    membership,
-                    support,
-                    threshold: membership_tau(self.law),
+                    membership: detail.membership,
+                    support: detail.support,
+                    threshold: detail.threshold,
+                    unscored: detail.unscored,
+                    scored_count: detail.scored_count,
+                    total_count: detail.total_count,
                     lhs_value,
                 }))
             }
@@ -2151,7 +2281,27 @@ impl Engine {
                         let crystal = value.into_crystal().map_err(|e| {
                             GlasError::msg(format!("cultivation expression {}: {}", rhs, e))
                         })?;
-                        for w in crystal.peek.iter().filter(|w| w.score > 0.0).take(4) {
+                        let pick_witnesses: Vec<ScoredBead> = {
+                            let positive: Vec<ScoredBead> = crystal
+                                .witnesses
+                                .iter()
+                                .filter(|w| w.score > 0.0)
+                                .take(4)
+                                .cloned()
+                                .collect();
+                            if positive.is_empty() {
+                                crystal
+                                    .peek
+                                    .iter()
+                                    .filter(|w| w.score > 0.0)
+                                    .take(4)
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                positive
+                            }
+                        };
+                        for w in pick_witnesses {
                             if !targets.iter().any(|(i, s, _, _, _)| *i == w.bead_id && *s == sign) {
                                 targets.push((
                                     w.bead_id,
@@ -2352,7 +2502,91 @@ impl Engine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.1.cmp(&b.1))
         });
-        ranked.into_iter().take(limit).map(|(_, i)| i).collect()
+        // Distinct-document-first selection: at most one best bead per doc_key
+        // until every distinct document has been considered.
+        let mut out: Vec<usize> = Vec::with_capacity(limit.min(n));
+        let mut seen_docs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut seen_ids: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for &(_score, id) in &ranked {
+            let dk = data.beads[id].doc_key.clone();
+            if seen_docs.insert(dk) {
+                out.push(id);
+                seen_ids.insert(id);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        for &(_score, id) in &ranked {
+            if seen_ids.insert(id) {
+                out.push(id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn diverse_lens_candidates(&self, limit: usize) -> Vec<usize> {
+        let data = self.data();
+        let n = data.len();
+        let limit = limit.max(1).min(n);
+        let mut ids: Vec<usize> = Vec::with_capacity(limit);
+        for dk in &data.centroid_order {
+            if dk.starts_with("note:") {
+                continue;
+            }
+            if let Some(doc) = data.centroids.get(dk) {
+                if let Some(&lead) = doc.bead_ids.first() {
+                    ids.push(lead);
+                    if ids.len() >= limit {
+                        return ids;
+                    }
+                }
+            }
+        }
+        let mut used: std::collections::HashSet<usize> = ids.iter().copied().collect();
+        for i in 0..n {
+            if ids.len() >= limit {
+                break;
+            }
+            if used.insert(i) {
+                ids.push(i);
+            }
+        }
+        ids
+    }
+
+    /// Rank distinct documents by semantic affinity to the rubric text when
+    /// an embedding is available (or cached / synthetic local-hash). Falls
+    /// back to a diverse lead-bead sample when embedding is unavailable.
+    pub fn rubric_lens_candidates(&mut self, rubric: &str, limit: usize) -> Result<Vec<usize>> {
+        let n = self.data().len();
+        if n == 0 {
+            return Err(GlasError::msg("cannot compile a lens on an empty cartridge"));
+        }
+        let limit = limit.max(1).min(n);
+        let expr = Expr::Str(rubric.to_string());
+        let embedded = self.prepare_literals(&[&expr], false).is_ok();
+        if embedded {
+            if let Some(lit) = self.literals.get(rubric).cloned() {
+                let mut core = CrystalCore::default();
+                core.pos.push(WeightedVec {
+                    vec: lit.vector,
+                    weight: 1.0,
+                    doc_key: None,
+                });
+                let crystal = algebra::materialize_core(self.data(), &core, self.law);
+                let ids = self.rank_by_crystal(&crystal, limit);
+                if !ids.is_empty() {
+                    return Ok(ids);
+                }
+            }
+        }
+        Ok(self.diverse_lens_candidates(limit))
     }
 
     pub fn lens_candidates(
@@ -2387,31 +2621,7 @@ impl Engine {
                 return Ok(self.rank_by_crystal(&crystal, limit));
             }
         }
-        // Diverse default: one lead bead per document first, then remaining chunks.
-        let data = self.data();
-        let mut ids: Vec<usize> = Vec::with_capacity(limit);
-        for dk in &data.centroid_order {
-            if dk.starts_with("note:") {
-                continue;
-            }
-            if let Some(doc) = data.centroids.get(dk) {
-                if let Some(&lead) = doc.bead_ids.first() {
-                    ids.push(lead);
-                    if ids.len() >= limit {
-                        return Ok(ids);
-                    }
-                }
-            }
-        }
-        for i in 0..n {
-            if ids.len() >= limit {
-                break;
-            }
-            if !ids.contains(&i) {
-                ids.push(i);
-            }
-        }
-        Ok(ids)
+        Ok(self.diverse_lens_candidates(limit))
     }
 
     pub fn compile_lens(
@@ -2422,6 +2632,29 @@ impl Engine {
         limit: usize,
         around_last: bool,
     ) -> Result<LensCompileReport> {
+        let candidates = self.lens_candidates(seed_expr, limit, around_last)?;
+        self.compile_lens_candidates(name, rubric, candidates)
+    }
+
+    /// Compile a lens using distinct documents ranked by rubric embedding
+    /// affinity, with a diverse lead-bead fallback when offline without a
+    /// cached embedding.
+    pub fn compile_lens_rubric(
+        &mut self,
+        name: &str,
+        rubric: &str,
+        limit: usize,
+    ) -> Result<LensCompileReport> {
+        let candidates = self.rubric_lens_candidates(rubric, limit)?;
+        self.compile_lens_candidates(name, rubric, candidates)
+    }
+
+    fn compile_lens_candidates(
+        &mut self,
+        name: &str,
+        rubric: &str,
+        candidates: Vec<usize>,
+    ) -> Result<LensCompileReport> {
         let name = name.trim();
         if name.is_empty() {
             return Err(GlasError::msg("lens name cannot be empty"));
@@ -2430,16 +2663,37 @@ impl Engine {
         if rubric.is_empty() {
             return Err(GlasError::msg("lens rubric cannot be empty"));
         }
-        let candidates = self.lens_candidates(seed_expr, limit, around_last)?;
-        let mut score_map: HashMap<usize, f32> = if self.overlay_active {
+        let target_model = jev::model_from_env();
+        let existing_lens = self.lenses.get(name).cloned();
+        let invalidate = existing_lens
+            .as_ref()
+            .map(|l| {
+                l.rubric.trim() != rubric.trim()
+                    || (!l.model.trim().is_empty()
+                        && l.model.trim() != target_model.trim())
+            })
+            .unwrap_or(false);
+
+        let mut score_map: HashMap<usize, f32> = if invalidate {
+            if !self.overlay_active {
+                self.cartridge.delete_jev_scores(name)?;
+            }
+            self.lenses.remove(name);
+            HashMap::new()
+        } else if self.overlay_active {
             self.lenses
                 .get(name)
                 .map(|l| {
                     l.scores
                         .iter()
                         .enumerate()
-                        .filter(|(_, s)| **s > 0.0)
-                        .map(|(i, s)| (i, *s))
+                        .filter_map(|(i, s)| {
+                            if s.is_nan() {
+                                None
+                            } else {
+                                Some((i, *s))
+                            }
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -2454,12 +2708,8 @@ impl Engine {
             .collect();
         let cached = candidates.len().saturating_sub(missing.len());
         let mut fetched = 0usize;
-        let mut model = self
-            .lenses
-            .get(name)
-            .map(|l| l.model.clone())
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(jev::model_from_env);
+        let mut model = target_model;
+        let mut fetched_rows: Vec<(usize, f32)> = Vec::new();
 
         if !missing.is_empty() {
             let client = jev::JevClient::from_env()?;
@@ -2481,27 +2731,38 @@ impl Engine {
                     .collect()
             });
             let results = results?;
-            for (id, prob) in &results {
-                score_map.insert(*id, *prob);
-                if !self.overlay_active {
-                    self.cartridge.set_jev_score(name, *id, *prob)?;
-                }
+            for (id, prob) in results {
+                score_map.insert(id, prob);
+                fetched_rows.push((id, prob));
             }
-            fetched = results.len();
+            fetched = fetched_rows.len();
         }
 
         if !self.overlay_active {
             let now = now_secs();
-            self.cartridge
-                .upsert_jev_lens(name, rubric, &model, now)?;
+            if invalidate {
+                let rows: Vec<(usize, f32)> = score_map
+                    .iter()
+                    .map(|(id, prob)| (*id, *prob))
+                    .collect();
+                self.cartridge
+                    .replace_jev_scores(name, rubric, &model, now, &rows)?;
+            } else {
+                for (id, prob) in &fetched_rows {
+                    self.cartridge.set_jev_score(name, *id, *prob)?;
+                }
+                self.cartridge
+                    .upsert_jev_lens(name, rubric, &model, now)?;
+            }
         }
         let n = self.data().len();
-        let mut scores = vec![0.0f32; n];
+        let mut scores = vec![f32::NAN; n];
         for (id, prob) in score_map {
             if id < n {
                 scores[id] = prob;
             }
         }
+        let scored_count = scores.iter().filter(|s| !s.is_nan()).count();
         self.lenses.insert(
             name.to_string(),
             LensDef {
@@ -2523,6 +2784,8 @@ impl Engine {
             evaluated: candidates.len(),
             cached,
             fetched,
+            scored_count,
+            total_count: n,
             crystal,
         })
     }
@@ -3203,6 +3466,9 @@ impl Engine {
                 && !h_neg_docs.contains(dk)
                 && !h_excluded.contains(dk)
         };
+        let lens_note = lens_override_coverage(h)
+            .map(|(s, t)| format!(" (lens {}/{} scored)", s, t))
+            .unwrap_or_default();
 
         let category_name: Option<String> = match &system.horizon {
             Expr::Str(s) | Expr::Doc(s) => Some(s.trim().to_lowercase()),
@@ -3353,8 +3619,8 @@ impl Engine {
 
         if items.is_empty() {
             return Err(GlasError::msg(format!(
-                "every horizon '{}' has no qualifying members",
-                system.horizon
+                "every horizon '{}' has no qualifying members{}",
+                system.horizon, lens_note
             )));
         }
         let tau_floor = horizon_tau(self.law);
@@ -3431,8 +3697,8 @@ impl Engine {
         };
         if selected.is_empty() {
             return Err(GlasError::msg(format!(
-                "every horizon '{}' has no qualifying members",
-                system.horizon
+                "every horizon '{}' has no qualifying members{}",
+                system.horizon, lens_note
             )));
         }
 
@@ -3489,8 +3755,8 @@ impl Engine {
         }
         if out.is_empty() {
             return Err(GlasError::msg(format!(
-                "every horizon '{}' has no qualifying members",
-                system.horizon
+                "every horizon '{}' has no qualifying members{}",
+                system.horizon, lens_note
             )));
         }
         Ok(out)
@@ -3643,6 +3909,7 @@ impl Engine {
             winner_is_counterexample,
             witnesses,
             scanned,
+            lens_coverage: lens_override_coverage(&horizon_crystal),
         })
     }
 
@@ -3675,9 +3942,18 @@ impl Engine {
             None
         };
 
+        let lens_coverage = horizon_crystal
+            .as_ref()
+            .and_then(lens_override_coverage);
         let (candidates, scanned) =
             self.build_system_candidates(system, horizon_crystal.as_ref())?;
         if candidates.is_empty() {
+            if let Some((scored, total)) = lens_coverage {
+                return Err(GlasError::msg(format!(
+                    "solve horizon lens has {}/{} scored members: {}",
+                    scored, total, equation
+                )));
+            }
             return Err(GlasError::msg(format!(
                 "solve found no candidates for system: {}",
                 equation
@@ -3800,6 +4076,7 @@ impl Engine {
             solutions,
             winner,
             scanned,
+            lens_coverage,
         })
     }
 
@@ -3873,6 +4150,7 @@ impl Engine {
                 solutions: sols,
                 winner,
                 scanned: 5,
+                lens_coverage: None,
             });
         }
 
@@ -4099,6 +4377,7 @@ impl Engine {
             solutions,
             winner,
             scanned,
+            lens_coverage: None,
         })
     }
 }
@@ -4239,38 +4518,90 @@ fn eval_ident(ctx: &EvalCtx<'_>, name: &str) -> Result<Value> {
 
 /// Build the offline Crystal view of a Jev-calibrated lens.
 /// Cached probabilities are the bead resonance weights (override scores).
+/// `f32::NAN` marks unscored beads; explicit `0.0` is a real evaluated score.
 pub fn lens_crystal(data: &CartridgeData, lens: &LensDef, mode: LawMode) -> Crystal {
     let n = data.len();
-    let mut scores = vec![0.0f32; n];
+    let mut scores = vec![f32::NAN; n];
     for (i, p) in lens.scores.iter().enumerate().take(n) {
-        scores[i] = p.clamp(0.0, 1.0);
+        if !p.is_nan() {
+            scores[i] = p.clamp(0.0, 1.0);
+        }
     }
-    let mut picks: Vec<(f32, usize)> = scores
+
+    let mut high: Vec<(f32, usize)> = scores
         .iter()
         .enumerate()
-        .filter(|(_, s)| **s >= algebra::TAU_FLOOR)
+        .filter(|(_, s)| s.is_finite() && **s >= 0.50)
         .map(|(i, s)| (*s, i))
         .collect();
-    picks.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    let mut picks = if high.is_empty() {
+        scores
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_finite() && **s >= algebra::TAU_FLOOR)
+            .map(|(i, s)| (*s, i))
+            .collect()
+    } else {
+        high.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        high
+    };
+    if picks.is_empty() {
+        picks = Vec::new();
+    } else {
+        picks.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+    }
     let mut core = CrystalCore::default();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut pos_docs: BTreeSet<String> = BTreeSet::new();
     for (_s, id) in picks {
         let dk = data.beads[id].doc_key.clone();
-        if seen.insert(dk.clone()) {
+        if pos_docs.insert(dk.clone()) {
             core.pos.push(WeightedVec {
                 vec: data.vector(id).to_vec(),
                 weight: 1.0,
                 doc_key: Some(dk),
             });
-            if seen.len() >= 6 {
+            if pos_docs.len() >= 6 {
                 break;
             }
         }
     }
+
+    // Strong Jev misses become negative evidence for derived geometric moves.
+    let mut misses: Vec<(f32, usize)> = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_finite() && **s <= 0.20)
+        .map(|(i, s)| (*s, i))
+        .collect();
+    misses.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut neg_docs: BTreeSet<String> = BTreeSet::new();
+    for (_s, id) in misses {
+        let dk = data.beads[id].doc_key.clone();
+        if pos_docs.contains(&dk) || !neg_docs.insert(dk.clone()) {
+            continue;
+        }
+        core.neg.push(WeightedVec {
+            vec: data.vector(id).to_vec(),
+            weight: 1.0,
+            doc_key: Some(dk),
+        });
+        if neg_docs.len() >= 6 {
+            break;
+        }
+    }
+
     let mut crystal = algebra::materialize(data, &core, mode, Some(&scores), false);
     crystal.from_lens = true;
     crystal

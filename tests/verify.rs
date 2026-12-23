@@ -2328,7 +2328,7 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
     assert_eq!(lens.model, "jev-latest");
     assert!((lens.scores[old_b_id] - 0.77).abs() < 1e-6);
     assert!((lens.scores[note_id] - 0.91).abs() < 1e-6);
-    assert_eq!(lens.scores[edited_a_id], 0.0, "old lens score must not bind edited A");
+    assert!(lens.scores[edited_a_id].is_nan(), "old lens score must not bind edited A");
     assert_eq!(
         engine.symbol("legacy_fn").unwrap().source.as_deref(),
         Some("fn:legacy_fn(x) = @\"Doc A\"")
@@ -3714,5 +3714,254 @@ fn patch03_peek_disabled_after_solve_every_and_check() {
         after_check.contains(":peek is only available after a crystal move (last move was solve/every)"),
         "{}",
         after_check
+    );
+}
+
+fn build_lens_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("lens_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_doc(&mut items, "doc_a", "Doc A", Some(2000), vec![unit(0)]);
+    add_doc(&mut items, "doc_b", "Doc B", Some(2001), vec![unit(1)]);
+    add_doc(&mut items, "doc_c", "Doc C", Some(2002), vec![unit(2)]);
+    add_doc(&mut items, "doc_d", "Doc D", Some(2003), vec![unit(3)]);
+    add_doc(&mut items, "top_doc", "Top Doc", Some(2004), vec![unit(4)]);
+    add_doc(
+        &mut items,
+        "near_top",
+        "Near Top",
+        Some(2005),
+        vec![mixture(&[(4, 0.82), (5, 0.57)])],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+#[test]
+fn patch04_explicit_zero_vs_unscored_and_overlay_coverage() {
+    let (_tmp, dir) = build_lens_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let id_a = data.centroids["doc_a"].bead_ids[0];
+    let id_b = data.centroids["doc_b"].bead_ids[0];
+    let id_c = data.centroids["doc_c"].bead_ids[0];
+    engine.cartridge.set_jev_score("lens", id_a, 0.0).unwrap();
+    engine.cartridge.set_jev_score("lens", id_b, 0.9).unwrap();
+    engine
+        .cartridge
+        .upsert_jev_lens("lens", "R", "jev-latest", 1)
+        .unwrap();
+    drop(engine);
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let lens = session.engine.lens("lens").unwrap().clone();
+    assert_eq!(lens.scored_count(), 2);
+    assert_eq!(lens.total_count(), data.len());
+    assert_eq!(lens.scores[id_a], 0.0);
+    assert!(lens.scores[id_c].is_nan());
+
+    let unfold = session.handle_line(":unfold lens", false).unwrap().join("\n");
+    assert!(unfold.contains("coverage 2/"), "{}", unfold);
+
+    let res_c = session.engine.execute("@\"Doc C\" in lens").unwrap();
+    match res_c {
+        RunResult::CheckMember(r) => {
+            assert!(r.unscored);
+            assert!(!r.holds);
+            assert_eq!(r.support, 0.0);
+            assert_eq!(r.threshold, 0.50);
+            assert_eq!(r.scored_count, 0);
+            assert_eq!(r.total_count, 1);
+        }
+        _ => panic!("expected CheckMember"),
+    }
+    let res_c_not = session
+        .engine
+        .execute("@\"Doc C\" !in lens")
+        .unwrap();
+    match res_c_not {
+        RunResult::CheckMember(r) => {
+            assert!(r.unscored);
+            assert!(!r.holds);
+        }
+        _ => panic!("expected CheckMember"),
+    }
+    let rendered = session
+        .handle_line("@\"Doc C\" !in lens", false)
+        .unwrap()
+        .join("\n");
+    assert!(rendered.contains("? unscored"), "{}", rendered);
+
+    let res_a = session.engine.execute("@\"Doc A\" in lens").unwrap();
+    match res_a {
+        RunResult::CheckMember(r) => {
+            assert!(!r.unscored);
+            assert!(!r.holds);
+            assert_eq!(r.support, 0.0);
+            assert_eq!(r.threshold, 0.50);
+        }
+        _ => panic!("expected CheckMember"),
+    }
+
+    // Replay overlay reconstruction must preserve explicit 0.0 scores.
+    session.engine.begin_replay_scope().unwrap();
+    let report = session
+        .engine
+        .compile_lens("lens", "R", Some("@\"Doc A\""), 1, false)
+        .unwrap();
+    assert_eq!(report.cached, 1);
+    assert_eq!(report.fetched, 0);
+    assert_eq!(report.scored_count, 2);
+    let lens = session.engine.lens("lens").unwrap();
+    assert_eq!(lens.scored_count(), 2);
+    assert_eq!(lens.scores[id_a], 0.0);
+    assert!(lens.scores[id_c].is_nan());
+}
+
+#[test]
+fn patch04_lens_check_member_uses_half_threshold() {
+    let (_tmp, dir) = build_lens_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let id_d = data.centroids["doc_d"].bead_ids[0];
+    engine.cartridge.set_jev_score("lens", id_d, 0.30).unwrap();
+    engine
+        .cartridge
+        .upsert_jev_lens("lens", "R", "jev-latest", 1)
+        .unwrap();
+    drop(engine);
+    let mut engine = Engine::open(&dir).unwrap();
+    let res = engine.execute("@\"Doc D\" in lens").unwrap();
+    match res {
+        RunResult::CheckMember(r) => {
+            assert!(!r.unscored);
+            assert!(!r.holds);
+            assert!((r.support - 0.30).abs() < 1e-6);
+            assert_eq!(r.threshold, 0.50);
+        }
+        _ => panic!("expected CheckMember"),
+    }
+}
+
+fn with_empty_jev_key<T>(f: impl FnOnce() -> T) -> T {
+    let old_j = std::env::var("JEV_API_KEY").ok();
+    let old_t = std::env::var("TYPESAFE_API_KEY").ok();
+    std::env::set_var("JEV_API_KEY", "");
+    std::env::set_var("TYPESAFE_API_KEY", "");
+    let out = f();
+    match old_j {
+        Some(v) => std::env::set_var("JEV_API_KEY", v),
+        None => std::env::remove_var("JEV_API_KEY"),
+    }
+    match old_t {
+        Some(v) => std::env::set_var("TYPESAFE_API_KEY", v),
+        None => std::env::remove_var("TYPESAFE_API_KEY"),
+    }
+    out
+}
+
+#[test]
+fn patch04_rubric_change_invalidates_cached_scores() {
+    let (_tmp, dir) = build_lens_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let id_a = data.centroids["doc_a"].bead_ids[0];
+    engine.cartridge.set_jev_score("x", id_a, 0.95).unwrap();
+    engine
+        .cartridge
+        .upsert_jev_lens("x", "R1", "jev-latest", 1)
+        .unwrap();
+    drop(engine);
+
+    let mut engine = Engine::open(&dir).unwrap();
+    let err = with_empty_jev_key(|| {
+        engine.compile_lens("x", "R2", Some("@\"Doc A\""), 1, false)
+    });
+    assert!(err.is_err(), "changed rubric must not reuse old cached scores offline");
+    drop(engine);
+
+    let reopened = Engine::open(&dir).unwrap();
+    assert!(
+        reopened.cartridge.load_jev_scores("x").unwrap().is_empty(),
+        "old R1 scores must be cleared when rubric changes"
+    );
+    assert_eq!(reopened.lens("x").unwrap().scored_count(), 0);
+}
+
+#[test]
+fn patch04_unscored_symbol_does_not_leak_into_lens_horizon() {
+    let (_tmp, dir) = build_lens_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let id_top = data.centroids["top_doc"].bead_ids[0];
+    engine.cartridge.set_jev_score("craft", id_top, 0.9).unwrap();
+    engine
+        .cartridge
+        .upsert_jev_lens("craft", "craft", "jev-latest", 1)
+        .unwrap();
+    drop(engine);
+
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let unscored_sym").unwrap();
+    engine
+        .execute("unscored_sym += @\"Near Top\"")
+        .unwrap();
+    let res = engine.execute("solve x: craft { x != () }").unwrap();
+    match res {
+        RunResult::Solved(report) => {
+            assert!(
+                report.solutions.iter().all(|s| s.label != "unscored_sym"),
+                "unscored symbol leaked into lens horizon: {:?}",
+                report
+                    .solutions
+                    .iter()
+                    .map(|s| s.label.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert!(report.solutions.iter().any(|s| s.label == "top_doc"));
+            assert_eq!(report.lens_coverage, Some((1, data.len())));
+        }
+        _ => panic!("expected Solved"),
+    }
+}
+
+#[test]
+fn patch04_rank_by_crystal_prefers_distinct_documents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sampling_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_doc(&mut items, "seed", "Seed", Some(1900), vec![unit(0)]);
+    add_doc(
+        &mut items,
+        "multi",
+        "Multi Chunk",
+        Some(1901),
+        vec![unit(0); 10],
+    );
+    for i in 0..20 {
+        let other = 1 + (i % 7);
+        add_doc(
+            &mut items,
+            &format!("d_{:02}", i),
+            &format!("Doc {:02}", i),
+            Some(1910 + i as i32),
+            vec![mixture(&[(0, 0.68), (other, 0.73)])],
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    let ids = engine
+        .lens_candidates(Some("@\"Seed\""), 15, false)
+        .unwrap();
+    assert_eq!(ids.len(), 15);
+    let docs: std::collections::BTreeSet<String> = ids
+        .iter()
+        .map(|id| engine.data().beads[*id].doc_key.clone())
+        .collect();
+    assert_eq!(
+        docs.len(),
+        15,
+        "rank_by_crystal must pick distinct documents first, got {:?}",
+        docs
     );
 }

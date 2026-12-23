@@ -192,6 +192,19 @@ impl Crystal {
         }
     }
 
+    /// `(scored beads, total beads)` for a calibrated lens crystal; `None`
+    /// for ordinary crystals.
+    pub fn lens_coverage(&self) -> Option<(usize, usize)> {
+        if !self.from_lens {
+            return None;
+        }
+        let ov = self.override_scores.as_deref().unwrap_or(&[]);
+        Some((
+            ov.iter().filter(|v| !v.is_nan()).count(),
+            ov.len(),
+        ))
+    }
+
     pub fn coherence(&self) -> f32 {
         match &self.outcome {
             Outcome::Named { coherence, .. } => *coherence,
@@ -990,15 +1003,59 @@ pub fn score_bead_centered(data: &CartridgeData, bead_id: usize, core: &CrystalC
     score_core_noalloc(data, data.centered_vector(bead_id), core)
 }
 
+#[inline]
+fn raw_override_probability(ov: &[f32], bead_id: usize) -> f32 {
+    ov.get(bead_id)
+        .copied()
+        .filter(|v| !v.is_nan())
+        .unwrap_or(0.0)
+}
+
+#[inline]
+fn apply_lens_outer_scale(c: &Crystal, value: f32) -> f32 {
+    if c.from_lens {
+        let f = c.core.outer_scale;
+        if f.is_finite() && f > 0.0 {
+            value * f
+        } else {
+            value
+        }
+    } else {
+        value
+    }
+}
+
 pub fn score_crystal(c: &Crystal, data: &CartridgeData, bead_id: usize) -> f32 {
     if let Some(ov) = &c.override_scores {
-        return ov.get(bead_id).copied().unwrap_or(0.0);
+        return apply_lens_outer_scale(c, raw_override_probability(ov, bead_id));
     }
     score_bead_centered(data, bead_id, &c.core)
 }
 
 pub fn score_crystal_mode(c: &Crystal, data: &CartridgeData, bead_id: usize, mode: LawMode) -> f32 {
     score_crystal_prepared_all(c, data, bead_id, mode, None)
+}
+
+fn score_crystal_prepared_all_raw(
+    c: &Crystal,
+    data: &CartridgeData,
+    bead_id: usize,
+    mode: LawMode,
+    prepared: Option<&PreparedCenteredCore>,
+) -> f32 {
+    if let Some(ov) = &c.override_scores {
+        return raw_override_probability(ov, bead_id);
+    }
+    match mode {
+        LawMode::Glas => match prepared {
+            Some(p) => p.score(data.centered_vector(bead_id)),
+            None => score_bead_centered(data, bead_id, &c.core),
+        },
+        LawMode::Naive => match crystal_centroid(&c.core) {
+            Some(cen) => dot(data.vector(bead_id), &cen).max(0.0),
+            None => 0.0,
+        },
+    }
 }
 
 fn score_crystal_prepared_all(
@@ -1008,8 +1065,23 @@ fn score_crystal_prepared_all(
     mode: LawMode,
     prepared: Option<&PreparedCenteredCore>,
 ) -> f32 {
-    if let Some(ov) = &c.override_scores {
-        return ov.get(bead_id).copied().unwrap_or(0.0);
+    apply_lens_outer_scale(
+        c,
+        score_crystal_prepared_all_raw(c, data, bead_id, mode, prepared),
+    )
+}
+
+fn score_crystal_prepared_lens_raw(
+    c: &Crystal,
+    data: &CartridgeData,
+    bead_id: usize,
+    mode: LawMode,
+    prepared: Option<&PreparedCenteredCore>,
+) -> f32 {
+    if c.from_lens {
+        if let Some(ov) = &c.override_scores {
+            return raw_override_probability(ov, bead_id);
+        }
     }
     match mode {
         LawMode::Glas => match prepared {
@@ -1030,21 +1102,10 @@ fn score_crystal_prepared_lens(
     mode: LawMode,
     prepared: Option<&PreparedCenteredCore>,
 ) -> f32 {
-    if c.from_lens {
-        if let Some(ov) = &c.override_scores {
-            return ov.get(bead_id).copied().unwrap_or(0.0);
-        }
-    }
-    match mode {
-        LawMode::Glas => match prepared {
-            Some(p) => p.score(data.centered_vector(bead_id)),
-            None => score_bead_centered(data, bead_id, &c.core),
-        },
-        LawMode::Naive => match crystal_centroid(&c.core) {
-            Some(cen) => dot(data.vector(bead_id), &cen).max(0.0),
-            None => 0.0,
-        },
-    }
+    apply_lens_outer_scale(
+        c,
+        score_crystal_prepared_lens_raw(c, data, bead_id, mode, prepared),
+    )
 }
 
 fn core_references_doc(core: &CrystalCore, doc_key: &str) -> bool {
@@ -1125,7 +1186,12 @@ fn materialize_with_floor(
             continue;
         }
         let s = if let Some(ov) = override_scores {
-            ov.get(i).copied().unwrap_or(0.0)
+            let raw = raw_override_probability(ov, i);
+            if core.outer_scale.is_finite() && core.outer_scale > 0.0 {
+                raw * core.outer_scale
+            } else {
+                raw
+            }
         } else if mode == LawMode::Naive {
             match &naive_centroid {
                 Some(c) => dot(data.vector(i), c).max(0.0),
@@ -1645,8 +1711,8 @@ pub fn harmonic(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -
                 _ => continue,
             }
         }
-        let mut ra = score_crystal_prepared_all(a, data, i, mode, prep_a.as_ref());
-        let mut rb = score_crystal_prepared_all(b, data, i, mode, prep_b.as_ref());
+        let mut ra = score_crystal_prepared_all_raw(a, data, i, mode, prep_a.as_ref());
+        let mut rb = score_crystal_prepared_all_raw(b, data, i, mode, prep_b.as_ref());
         if mode == LawMode::Glas {
             let fa = if a.core.outer_scale.is_finite() && a.core.outer_scale > 0.0 {
                 a.core.outer_scale

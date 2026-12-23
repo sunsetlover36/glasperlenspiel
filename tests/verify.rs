@@ -5526,3 +5526,15 @@ fn tab_completion_only_offers_explicit_symbols() {
     assert!(matches.contains(&"plan9_late".to_string()));
     assert!(matches.contains(&"plan9_bell_labs".to_string()));
 }
+
+#[test]
+fn repl_clear_command_emits_terminal_clear_sequence() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let out = session.handle_line(":clear", false).unwrap();
+    assert_eq!(out, vec![glas::repl::CLEAR_SCREEN.to_string()]);
+    let cls = session.handle_line(":cls", false).unwrap();
+    assert_eq!(cls, vec![glas::repl::CLEAR_SCREEN.to_string()]);
+    let help = session.handle_line(":help", false).unwrap().join("\n");
+    assert!(help.contains(":clear"));
+}

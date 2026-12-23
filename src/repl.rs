@@ -1366,7 +1366,9 @@ impl Session {
                 "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                 "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--no-jev] [-y] [by <expr>]".into(),
                 "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
+                "     :clear (clear the terminal screen; alias :cls)".into(),
             ]),
+            ":clear" | ":cls" => Ok(vec![CLEAR_SCREEN.to_string()]),
             ":quit" | ":q" | ":exit" => {
                 self.quit = true;
                 Ok(vec![p.dim("bye")])
@@ -2069,6 +2071,8 @@ impl Session {
     }
 }
 
+pub const CLEAR_SCREEN: &str = "\x1b[2J\x1b[3J\x1b[H";
+
 pub fn run_repl(mut engine: Engine) -> Result<()> {
     crate::interrupt::install();
     engine.set_interrupt_flag(crate::interrupt::global_flag());
@@ -2137,7 +2141,12 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                     Ok(lines) => {
                         if !is_load {
                             for l in lines {
-                                println!("{}", l);
+                                if l == CLEAR_SCREEN {
+                                    print!("{}", l);
+                                    let _ = io::stdout().flush();
+                                } else {
+                                    println!("{}", l);
+                                }
                             }
                         }
                     }
@@ -2195,7 +2204,12 @@ pub fn run_play(file: &Path, engine: Engine, color: bool) -> Result<()> {
                         println!("{}> {}", format!("{:02}", start_line), trimmed);
                     }
                     for l in lines {
-                        println!("{}", l);
+                        if l == CLEAR_SCREEN {
+                            print!("{}", l);
+                            let _ = io::stdout().flush();
+                        } else {
+                            println!("{}", l);
+                        }
                     }
                 }
             }

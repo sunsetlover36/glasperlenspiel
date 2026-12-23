@@ -2720,16 +2720,47 @@ impl Engine {
                 .num_threads(8)
                 .build()
                 .map_err(|e| GlasError::msg(format!("failed to start Jev worker pool: {}", e)))?;
+            let total_missing = missing.len();
+            let show_progress = io::stderr().is_terminal() || total_missing > 20;
+            let progress_visible = AtomicBool::new(false);
+            let done = AtomicUsize::new(0);
+            let report_progress = |done_now: usize| {
+                if show_progress {
+                    progress_visible.store(true, Ordering::Relaxed);
+                    let mut err = io::stderr();
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2Kscoring lens {} [{}/{}]...",
+                        name, done_now, total_missing
+                    );
+                    let _ = err.flush();
+                }
+            };
+            // Network fetches are slow enough to warrant immediate feedback.
+            if show_progress {
+                report_progress(0);
+            }
+            let flag = self.interrupt.clone();
             let results: Result<Vec<(usize, f32)>> = pool.install(|| {
                 missing
                     .par_iter()
                     .map(|&id| {
+                        if flag.load(Ordering::Relaxed) {
+                            return Err(GlasError::msg("interrupted"));
+                        }
                         let b = data.bead(id);
                         let prob = client.score(&b.title, &b.full_text, &rubric_owned)?;
+                        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        report_progress(d);
                         Ok((id, prob))
                     })
                     .collect()
             });
+            if progress_visible.swap(false, Ordering::Relaxed) {
+                let mut err = io::stderr();
+                let _ = write!(err, "\r\x1b[2K");
+                let _ = err.flush();
+            }
             let results = results?;
             for (id, prob) in results {
                 score_map.insert(id, prob);
@@ -3796,6 +3827,24 @@ impl Engine {
         let scanned = members.len();
         let data = self.data().clone();
         let flag = self.interrupt.clone();
+        let start = Instant::now();
+        let show_progress = io::stderr().is_terminal() || scanned > 50;
+        let progress_visible = AtomicBool::new(false);
+        let done = AtomicUsize::new(0);
+        let report_progress = |done_now: usize| {
+            if show_progress && start.elapsed() >= Duration::from_millis(250) {
+                if !progress_visible.load(Ordering::Relaxed)
+                    || done_now == 1
+                    || done_now % 16 == 0
+                    || done_now == scanned
+                {
+                    progress_visible.store(true, Ordering::Relaxed);
+                    let mut err = io::stderr();
+                    let _ = write!(err, "\r\x1b[2Kchecking [{}/{}]...", done_now, scanned);
+                    let _ = err.flush();
+                }
+            }
+        };
         let results: Vec<(usize, EveryItem, bool)> = {
             let base = EvalCtx {
                 data: &data,
@@ -3841,10 +3890,17 @@ impl Engine {
                         alias_doc: cand.alias_doc.clone(),
                         value: cand.value.clone(),
                     };
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    report_progress(d);
                     Some((idx, item, holds))
                 })
                 .collect()
         };
+        if progress_visible.swap(false, Ordering::Relaxed) {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
         if flag.load(Ordering::Relaxed) {
             return Err(GlasError::msg("interrupted"));
         }

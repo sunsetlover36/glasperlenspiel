@@ -49,10 +49,10 @@ Compile a calibrated Typesafe Jev lens (`jev-latest`) once; its probabilities ar
 JEV_API_KEY=... glas lens craft --rubric "lived personal craft vs secondhand summary" \
   --top 300 [--seed-expr "Castalia"]
 # Also accepts TYPESAFE_API_KEY and JEV_MODEL (default jev-latest).
-# `:lens` evaluates 120 distinct documents by rubric affinity (or explicit
-# `@ <seed expr>`); output shows coverage (scored/total beads). Unscored beads
-# are reported as unknown in `A in lens`, never silently treated as matches.
-# Changing a lens's rubric or model invalidates its old cached `jev_scores`.
+# `:lens <name> [@ <seed expr>] = "<rubric>"` evaluates 120 distinct documents by
+# rubric affinity (or explicit seed); output shows coverage (scored/total beads).
+# Unscored beads are reported as unknown in `A in lens`, never silently treated
+# as matches. Changing a lens's rubric or model invalidates its old cached `jev_scores`.
 ```
 
 Play an example deterministically:
@@ -87,7 +87,7 @@ Meta-commands (they do not consume moves):
 | `:law [glas\|naive]` | Inspect or hot-swap the algebra law |
 | `:tree`, `:goto <n>`, `:back` | Inspect and branch the move tree chess-style |
 | `:symbols` | List cultivated personal symbols and Jev lenses |
-| `:lens <name> [@ <seed expr>] = <rubric>` | Score 120 distinct documents (rubric-guided or seeded) via Jev, cache `jev_scores`, print coverage and Position Card |
+| `:lens <name> [@ <seed expr>] = "<rubric>"` | Score 120 distinct documents (rubric-guided or seeded) via Jev, cache `jev_scores`, print coverage and Position Card |
 | `:save <file.glas>`, `:load <file.glas>` | Save/load the current line |
 | `:solve full` | Scan the full candidate pool instead of the coarse top-400 |
 

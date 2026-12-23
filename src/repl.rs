@@ -11,7 +11,162 @@ use crate::algebra::{
 };
 use crate::cartridge::CartridgeData;
 use crate::engine::{CheckMemberReport, Engine, EveryReport, RunResult, SolveReport, SymbolKind};
+use crate::parser::{self, Token};
 use crate::{GlasError, Result};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedLensCommand {
+    pub name: String,
+    pub seed_expr: Option<String>,
+    pub rubric: String,
+}
+
+fn glas_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn glas_number(value: f64) -> String {
+    let s = value.to_string();
+    if !s.contains('e') && !s.contains('E') {
+        return s;
+    }
+    let mut t = format!("{:.17}", value);
+    while t.contains('.') && t.ends_with('0') {
+        t.pop();
+    }
+    if t.ends_with('.') {
+        t.pop();
+    }
+    t
+}
+
+fn token_source(token: &Token) -> Option<String> {
+    Some(match token {
+        Token::Ident(name) => name.clone(),
+        Token::Str(value) => glas_quote(value),
+        Token::Number(n) => glas_number(*n),
+        Token::Plus => "+".into(),
+        Token::Minus => "-".into(),
+        Token::Star => "*".into(),
+        Token::Amp => "&".into(),
+        Token::Shuffle => ">>".into(),
+        Token::Colon => ":".into(),
+        Token::ColonColon => "::".into(),
+        Token::At => "@".into(),
+        Token::Question => "?".into(),
+        Token::QuestionOp => "?op".into(),
+        Token::Assign => "=".into(),
+        Token::Neq => "!=".into(),
+        Token::In => "in".into(),
+        Token::NotIn => "!in".into(),
+        Token::PlusEq => "+=".into(),
+        Token::MinusEq => "-=".into(),
+        Token::LParen => "(".into(),
+        Token::RParen => ")".into(),
+        Token::LBrace => "{".into(),
+        Token::RBrace => "}".into(),
+        Token::Semi => ";".into(),
+        Token::Newline => "\n".into(),
+        Token::Comma => ",".into(),
+        Token::DotDot => "..".into(),
+        Token::Underscore => "_".into(),
+        Token::WitnessRef(n) => format!("#{}", n),
+        Token::BeadRef(n) => format!("${}", n),
+        Token::EmptySet => "∅".into(),
+        Token::Eof => return None,
+    })
+}
+
+pub fn parse_lens_command(arg: &str) -> Result<ParsedLensCommand> {
+    let usage = || GlasError::msg("usage: :lens <name> [@ <seed expr>] = \"<rubric>\"");
+    let tokens = parser::lex(arg).map_err(|_| usage())?;
+    let mut idx = 0usize;
+    let name = match tokens.get(idx) {
+        Some(Token::Ident(name)) if !name.is_empty() => name.clone(),
+        _ => return Err(usage()),
+    };
+    idx += 1;
+    let mut seed_expr = None;
+    if matches!(tokens.get(idx), Some(Token::At)) {
+        idx += 1;
+        let start = idx;
+        while idx < tokens.len()
+            && !matches!(tokens.get(idx), Some(Token::Assign | Token::Eof))
+        {
+            idx += 1;
+        }
+        if start == idx {
+            return Err(usage());
+        }
+        let mut seed_src = String::new();
+        for (i, token) in tokens[start..idx].iter().enumerate() {
+            let Some(part) = token_source(token) else {
+                return Err(usage());
+            };
+            if i > 0
+                && !matches!(
+                    token,
+                    Token::RParen
+                        | Token::RBrace
+                        | Token::Comma
+                        | Token::DotDot
+                        | Token::Colon
+                        | Token::ColonColon
+                        | Token::Semi
+                )
+            {
+                let prev = &tokens[start + i - 1];
+                if !matches!(
+                    prev,
+                    Token::LParen
+                        | Token::LBrace
+                        | Token::At
+                        | Token::Question
+                        | Token::QuestionOp
+                ) {
+                    seed_src.push(' ');
+                }
+            }
+            seed_src.push_str(&part);
+        }
+        parser::parse_expr_str(&seed_src)
+            .map_err(|e| GlasError::msg(format!("invalid seed expression: {}", e)))?;
+        seed_expr = Some(seed_src);
+    }
+    if !matches!(tokens.get(idx), Some(Token::Assign)) {
+        return Err(usage());
+    }
+    idx += 1;
+    let rubric = match tokens.get(idx) {
+        Some(Token::Str(value)) => value.clone(),
+        _ => return Err(usage()),
+    };
+    idx += 1;
+    if idx + 1 != tokens.len() || !matches!(tokens.get(idx), Some(Token::Eof)) {
+        return Err(usage());
+    }
+    if rubric.trim().is_empty() {
+        return Err(usage());
+    }
+    Ok(ParsedLensCommand {
+        name,
+        seed_expr,
+        rubric,
+    })
+}
 
 struct Paint {
     color: bool,
@@ -813,33 +968,18 @@ impl Session {
             }
             ":load" => self.handle_load(arg, color),
             ":lens" => {
-                let Some((left, rubric)) = arg.split_once('=') else {
-                    return Err(GlasError::msg(
-                        "usage: :lens <name> [@ <seed expr>] = <rubric description>",
-                    ));
-                };
-                let (name, seed_expr) = match left.split_once('@') {
-                    Some((n, s)) => (n.trim(), Some(s.trim())),
-                    None => (left.trim(), None),
-                };
-                let rubric = rubric.trim();
-                let rubric = rubric
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .or_else(|| rubric.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-                    .unwrap_or(rubric);
-                if name.is_empty()
-                    || rubric.is_empty()
-                    || seed_expr.map(|s| s.is_empty()).unwrap_or(false)
-                {
-                    return Err(GlasError::msg(
-                        "usage: :lens <name> [@ <seed expr>] = <rubric description>",
-                    ));
-                }
-                let report = if let Some(seed) = seed_expr {
-                    self.engine.compile_lens(name, rubric, Some(seed), 120, false)?
+                let parsed = parse_lens_command(arg)?;
+                let report = if let Some(seed) = parsed.seed_expr.as_deref() {
+                    self.engine.compile_lens(
+                        &parsed.name,
+                        &parsed.rubric,
+                        Some(seed),
+                        120,
+                        false,
+                    )?
                 } else {
-                    self.engine.compile_lens_rubric(name, rubric, 120)?
+                    self.engine
+                        .compile_lens_rubric(&parsed.name, &parsed.rubric, 120)?
                 };
                 let mut out = vec![format!(
                     "lens {} compiled  [{} evaluated · {} cached · {} fetched · coverage {}/{} · {}]",
@@ -889,7 +1029,7 @@ impl Session {
                 "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
-                "     :lens <name> [@ <seed expr>] = <rubric> · :quit".into(),
+                "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :quit".into(),
             ]),
             ":quit" | ":q" | ":exit" => {
                 self.quit = true;

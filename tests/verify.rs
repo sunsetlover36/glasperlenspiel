@@ -3965,3 +3965,69 @@ fn patch04_rank_by_crystal_prefers_distinct_documents() {
         docs
     );
 }
+
+#[test]
+fn patch05_lens_requires_quoted_rubric_literal() {
+    let parsed = glas::repl::parse_lens_command(r#"indep = "radical independence""#).unwrap();
+    assert_eq!(parsed.name, "indep");
+    assert_eq!(parsed.seed_expr, None);
+    assert_eq!(parsed.rubric, "radical independence");
+
+    let parsed = glas::repl::parse_lens_command(
+        "indep @ me = \"escaped \\\"quote\\\"\"",
+    )
+    .unwrap();
+    assert_eq!(parsed.name, "indep");
+    assert_eq!(parsed.seed_expr.as_deref(), Some("me"));
+    assert_eq!(parsed.rubric, "escaped \"quote\"");
+
+    let err = glas::repl::parse_lens_command("indep = radical independence").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "usage: :lens <name> [@ <seed expr>] = \"<rubric>\""
+    );
+
+    let (_tmp, dir) = build_lens_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let model = jev::model_from_env();
+    for (lens, rubric) in [
+        ("indep", "radical independence"),
+        ("esc", "escaped \"quote\""),
+    ] {
+        for id in 0..data.len() {
+            engine.cartridge.set_jev_score(lens, id, 0.5).unwrap();
+        }
+        engine
+            .cartridge
+            .upsert_jev_lens(lens, rubric, &model, 1)
+            .unwrap();
+    }
+    drop(engine);
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let out = session
+        .handle_line(r#":lens indep = "radical independence""#, false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("lens indep compiled"), "{}", out);
+
+    session.handle_line("let me", false).unwrap();
+    session.handle_line("me += @\"Top Doc\"", false).unwrap();
+    let out = session
+        .handle_line(
+            ":lens esc @ me = \"escaped \\\"quote\\\"\"",
+            false,
+        )
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("lens esc compiled"), "{}", out);
+
+    let err = session
+        .handle_line(":lens indep = radical independence", false)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "usage: :lens <name> [@ <seed expr>] = \"<rubric>\""
+    );
+}

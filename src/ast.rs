@@ -1,0 +1,287 @@
+use std::fmt;
+
+use crate::{GlasError, Result};
+
+pub fn validate_scale_factor(factor: f64) -> Result<f32> {
+    if !factor.is_finite() || factor <= 0.0 || factor > f32::MAX as f64 {
+        return Err(GlasError::msg(format!(
+            "invalid scaling factor {}: factor must be finite, positive, and within f32 range",
+            factor
+        )));
+    }
+    let f = factor as f32;
+    if !f.is_finite() || f <= 0.0 {
+        return Err(GlasError::msg(format!(
+            "invalid scaling factor {}: factor must be finite and positive",
+            factor
+        )));
+    }
+    Ok(f)
+}
+
+pub fn checked_scale_product(a: f32, b: f32) -> Result<f32> {
+    if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        return Err(GlasError::msg(format!(
+            "invalid scaling product {} * {}: factors must be finite and positive",
+            a, b
+        )));
+    }
+    let p = a * b;
+    if !p.is_finite() || p <= 0.0 {
+        return Err(GlasError::msg(format!(
+            "scaling factor overflow: {} * {} is not representable",
+            a, b
+        )));
+    }
+    Ok(p)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    And,
+    Shuffle,
+    Rotor,
+    Desugar,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::And => "&",
+            BinOp::Shuffle => ">>",
+            BinOp::Rotor => ":",
+            BinOp::Desugar => "::",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Ident(String),
+    /// Arbitrary natural-language text literal `"..."`.
+    Str(String),
+    /// Explicit corpus document reference `@"..."`.
+    Doc(String),
+    Number(f64),
+    Underscore,
+    WitnessRef(usize),
+    BeadRef(usize),
+    EmptySet,
+    QuestionMark,
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Probe(Box<Expr>),
+    TimeFilter {
+        target: Box<Expr>,
+        lo: i32,
+        hi: i32,
+    },
+    /// Explicit scalar influence `X * 2.5` / `0.5 * X`.
+    Scale {
+        factor: f32,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Expr::Ident(s) => write!(f, "{}", s),
+            Expr::Str(s) => write!(f, "\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+            Expr::Doc(s) => write!(f, "@\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+            Expr::Number(n) => {
+                if n.fract() == 0.0 {
+                    write!(f, "{}", *n as i64)
+                } else {
+                    write!(f, "{}", n)
+                }
+            }
+            Expr::Underscore => write!(f, "_"),
+            Expr::WitnessRef(n) => write!(f, "#{}", n),
+            Expr::BeadRef(n) => write!(f, "${}", n),
+            Expr::EmptySet => write!(f, "∅"),
+            Expr::QuestionMark => write!(f, "?"),
+            Expr::Call { name, args } => {
+                write!(f, "{}(", name)?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
+            Expr::Probe(e) => write!(f, "(?{})", e),
+            Expr::TimeFilter { target, lo, hi } => {
+                if lo == hi {
+                    write!(f, "({} @ {})", target, lo)
+                } else {
+                    write!(f, "({} @ {}..{})", target, lo, hi)
+                }
+            }
+            Expr::Scale { factor, expr } => write!(f, "({} * {})", factor, expr),
+            Expr::Binary { op, lhs, rhs } => {
+                write!(f, "({} {} {})", lhs, op.symbol(), rhs)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolveKind {
+    Equation { lhs: Expr, rhs: Expr },
+    Existence { lhs: Expr },
+    OpSearch { a: Expr, b: Expr, c: Expr },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stmt {
+    Let {
+        name: String,
+        params: Vec<String>,
+        body: Expr,
+        is_live: bool,
+    },
+    LetStatic {
+        name: String,
+        expr: Expr,
+    },
+    /// `let a` — declare an empty PolesOnly symbol without wiping existing poles.
+    LetEmpty {
+        name: String,
+    },
+    Cultivate {
+        name: String,
+        sign: i8,
+        rhs: Expr,
+    },
+    Bridge {
+        a: Expr,
+        b: Expr,
+    },
+    Solve(SolveKind),
+    Expr(Expr),
+}
+
+pub fn contains_ident(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Ident(s) => s == name,
+        Expr::Call { args, .. } => args.iter().any(|a| contains_ident(a, name)),
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            contains_ident(e, name)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            contains_ident(lhs, name) || contains_ident(rhs, name)
+        }
+        _ => false,
+    }
+}
+
+/// Collect bare identifier names used in an expression (excluding call heads and `x`/`_`).
+pub fn collect_idents(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Ident(s) => {
+            if s != "x" && s != "_" && s != "links" && s != "~links" {
+                out.push(s.clone());
+            }
+        }
+        Expr::Call { name: _, args } => {
+            for a in args {
+                collect_idents(a, out);
+            }
+        }
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            collect_idents(e, out)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_idents(lhs, out);
+            collect_idents(rhs, out);
+        }
+        _ => {}
+    }
+}
+
+/// Collect explicit corpus document references (`@"..."`).
+pub fn collect_doc_refs(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Doc(s) => out.push(s.clone()),
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_doc_refs(a, out);
+            }
+        }
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            collect_doc_refs(e, out)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_doc_refs(lhs, out);
+            collect_doc_refs(rhs, out);
+        }
+        _ => {}
+    }
+}
+
+/// Collect arbitrary text literals (`"..."`).
+pub fn collect_text_literals(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Str(s) => out.push(s.clone()),
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_text_literals(a, out);
+            }
+        }
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            collect_text_literals(e, out)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_text_literals(lhs, out);
+            collect_text_literals(rhs, out);
+        }
+        _ => {}
+    }
+}
+
+/// Backwards-compatible helper: collect explicit document reference strings.
+pub fn collect_strings(expr: &Expr, out: &mut Vec<String>) {
+    collect_doc_refs(expr, out)
+}
+
+
+/// Convert plain string tokens in an old persisted `fn:` body to explicit
+/// corpus document references, preserving old semantics without embedding calls.
+pub fn legacy_strings_to_docs(expr: Expr) -> Expr {
+    match expr {
+        Expr::Str(s) => Expr::Doc(s),
+        Expr::Call { name, args } => Expr::Call {
+            name,
+            args: args.into_iter().map(legacy_strings_to_docs).collect(),
+        },
+        Expr::Probe(e) => Expr::Probe(Box::new(legacy_strings_to_docs(*e))),
+        Expr::TimeFilter { target, lo, hi } => Expr::TimeFilter {
+            target: Box::new(legacy_strings_to_docs(*target)),
+            lo,
+            hi,
+        },
+        Expr::Scale { factor, expr } => Expr::Scale {
+            factor,
+            expr: Box::new(legacy_strings_to_docs(*expr)),
+        },
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op,
+            lhs: Box::new(legacy_strings_to_docs(*lhs)),
+            rhs: Box::new(legacy_strings_to_docs(*rhs)),
+        },
+        other => other,
+    }
+}

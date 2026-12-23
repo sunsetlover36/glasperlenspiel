@@ -1,0 +1,49 @@
+# Game 0000 — The Invention of Invention
+# Replay:  glas play examples/0000_invention.glas --cartridge ./cartridges/canon
+# Seed:    OPENROUTER_API_KEY=... glas seed --out ./cartridges/canon
+
+# Seed concepts from the canon: @"..." is an explicit corpus document,
+# while "..." is arbitrary natural-language text embedded on demand.
+@"New Atlantis"
+@"Francis Bacon" + @"New Atlantis"
+
+# Arbitrary text is a first-class operand in the same algebra.
+"Knowledge" - "Information"
+("Programming" - "Employment") & "Play"
+
+# Static snapshots vs live 0-arg symbols.
+let atlantis = @"New Atlantis"
+let canon = @"Francis Bacon" + @"New Atlantis" + @"Salomon's House"
+let live_canon() = canon & @"The Glass Bead Game"
+let snap_canon = canon & @"The Glass Bead Game"
+
+# Time slices, directed refraction, graph links, probes, distant search.
+canon @ 1626
+canon >> @"The WELL"
+canon >> links
+canon >> ~links
+?canon
+
+# Silent bipolar cultivation: refine canon with a boundary witness,
+# then observe the live symbol move while the snapshot stays frozen.
+canon += #1
+live_canon()
+snap_canon
+canon >> ?
+
+# Directed transitions and structural midpoints.
+@"Augmenting Human Intellect" >> (@"The Glass Bead Game" : @"The WELL")
+bridge @"Solaris (novel)", @"TempleOS"
+
+# Real execution-based solve: fixed point and equation.
+let castalia = @"Castalia" + @"The Glass Bead Game"
+let fp(x) = x & castalia
+solve fp(x) = x
+solve x - @"Francis Bacon" + @"Hermann Hesse" = castalia
+solve @"New Atlantis" ?op @"Francis Bacon" = @"Salomon's House"
+
+# Other shapes to try interactively:
+#   solve (Bensalem >> x) >> Internet = @"The WELL"
+#   solve (@"Solaris (novel)" >> x) >> @"TempleOS" != ∅
+#   let soul_lost(x, m) = x - ((x >> m) >> x)
+#   A : B :: C : ?

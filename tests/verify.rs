@@ -1,0 +1,2817 @@
+use std::path::{Path, PathBuf};
+
+use glas::algebra::{
+    self, dot, materialize_core, normalize, Crystal, CrystalCore, LawMode, Outcome, Value,
+    WeightedVec, TAU_FLOOR,
+};
+use glas::cartridge::{Cartridge, NewBead, NewLink};
+use glas::engine::{Engine, RunResult};
+use glas::ingest;
+use glas::jev;
+use glas::parser::parse_expr_str;
+use glas::repl::Session;
+
+fn dim() -> usize {
+    8
+}
+
+fn unit(i: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; dim()];
+    v[i] = 1.0;
+    v
+}
+
+fn mixture(parts: &[(usize, f32)]) -> Vec<f32> {
+    let mut v = vec![0.0f32; dim()];
+    for (i, w) in parts {
+        v[*i] += *w;
+    }
+    normalize(&v)
+}
+
+fn add_doc(
+    items: &mut Vec<NewBead>,
+    doc_key: &str,
+    title: &str,
+    year: Option<i32>,
+    chunks: Vec<Vec<f32>>,
+) -> Vec<usize> {
+    let mut ids = Vec::new();
+    for (i, ch) in chunks.into_iter().enumerate() {
+        ids.push(items.len());
+        items.push(NewBead {
+            doc_key: doc_key.to_string(),
+            title: title.to_string(),
+            section: if i == 0 {
+                "Lead".to_string()
+            } else {
+                format!("Section {}", i + 1)
+            },
+            year,
+            source_url: format!("test://{}/{}", doc_key, i),
+            snippet: format!("{} excerpt {}", title, i + 1),
+            full_text: format!(
+                "{} passage {} with enough words to look like a real bead.",
+                title,
+                i + 1
+            ),
+            model: "test".to_string(),
+            vector: ch,
+        });
+    }
+    ids
+}
+
+fn build_general() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let e0 = unit(0);
+    let e1 = unit(1);
+    let e2 = unit(2);
+    let e3 = unit(3);
+    let e4 = unit(4);
+    let e6 = unit(6);
+    let e7 = unit(7);
+
+    add_doc(
+        &mut items,
+        "alpha_1",
+        "Alpha One",
+        Some(1900),
+        vec![e0.clone(), e0.clone(), e0.clone()],
+    );
+    let a2_mix = mixture(&[(0, 0.69), (1, 0.72)]);
+    add_doc(
+        &mut items,
+        "alpha_2",
+        "Alpha Two",
+        Some(1901),
+        vec![e0.clone(), a2_mix],
+    );
+    let b1_mix = mixture(&[(0, 0.72), (1, 0.69)]);
+    add_doc(
+        &mut items,
+        "beta_1",
+        "Beta One",
+        Some(1910),
+        vec![e1.clone(), b1_mix],
+    );
+    add_doc(
+        &mut items,
+        "beta_2",
+        "Beta Two",
+        Some(1911),
+        vec![e1.clone(), e1.clone()],
+    );
+    let bridge_ab = mixture(&[(0, 0.5), (1, 0.85)]);
+    let bridge_ab_ids = add_doc(
+        &mut items,
+        "bridge_ab",
+        "Bridge AB",
+        Some(1920),
+        vec![bridge_ab],
+    );
+    add_doc(
+        &mut items,
+        "gamma_1",
+        "Gamma One",
+        Some(1930),
+        vec![e2.clone(), e2.clone()],
+    );
+    add_doc(
+        &mut items,
+        "gamma_2",
+        "Gamma Two",
+        Some(1931),
+        vec![e2.clone(), e2.clone()],
+    );
+    add_doc(
+        &mut items,
+        "delta_1",
+        "Delta One",
+        Some(1940),
+        vec![e3.clone(), e3.clone()],
+    );
+    add_doc(
+        &mut items,
+        "delta_2",
+        "Delta Two",
+        Some(1941),
+        vec![e3.clone()],
+    );
+    let abc = mixture(&[(0, 1.0), (1, 1.0), (2, 1.0)]);
+    add_doc(
+        &mut items,
+        "bridge_abc_1",
+        "Bridge ABC One",
+        Some(1950),
+        vec![abc.clone()],
+    );
+    add_doc(
+        &mut items,
+        "bridge_abc_2",
+        "Bridge ABC Two",
+        Some(1951),
+        vec![abc.clone()],
+    );
+    let abcd = mixture(&[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)]);
+    add_doc(
+        &mut items,
+        "bridge_abcd_1",
+        "Bridge ABCD One",
+        Some(1960),
+        vec![abcd.clone()],
+    );
+    add_doc(
+        &mut items,
+        "bridge_abcd_2",
+        "Bridge ABCD Two",
+        Some(1961),
+        vec![abcd.clone()],
+    );
+    let abcda = mixture(&[(0, 2.0), (1, 1.0), (2, 1.0), (3, 1.0)]);
+    add_doc(
+        &mut items,
+        "bridge_abcda_1",
+        "Bridge ABCDA One",
+        Some(1962),
+        vec![abcda.clone()],
+    );
+    add_doc(
+        &mut items,
+        "bridge_abcda_2",
+        "Bridge ABCDA Two",
+        Some(1963),
+        vec![abcda.clone()],
+    );
+    add_doc(
+        &mut items,
+        "ortho_a1",
+        "Ortho A1",
+        Some(1970),
+        vec![e6.clone()],
+    );
+    add_doc(
+        &mut items,
+        "ortho_a2",
+        "Ortho A2",
+        Some(1971),
+        vec![e6.clone()],
+    );
+    add_doc(
+        &mut items,
+        "ortho_b1",
+        "Ortho B1",
+        Some(1972),
+        vec![e7.clone()],
+    );
+    add_doc(
+        &mut items,
+        "ortho_b2",
+        "Ortho B2",
+        Some(1973),
+        vec![e7.clone()],
+    );
+    add_doc(
+        &mut items,
+        "dup_doc",
+        "Duplicate Doc",
+        Some(1980),
+        vec![e4.clone(), e4.clone()],
+    );
+    let other = mixture(&[(4, 0.6), (5, 0.8)]);
+    add_doc(
+        &mut items,
+        "other_doc",
+        "Other Doc",
+        Some(1981),
+        vec![other],
+    );
+
+    // Wikilinks from alpha_1's lead bead to bridge_ab and to alpha_2's lead bead.
+    let alpha2_lead = items
+        .iter()
+        .position(|b| b.doc_key == "alpha_2")
+        .unwrap();
+    let links = vec![
+        NewLink {
+            from_id: 0,
+            to_id: bridge_ab_ids[0],
+            kind: "wikilink".to_string(),
+        },
+        NewLink {
+            from_id: 0,
+            to_id: alpha2_lead,
+            kind: "wikilink".to_string(),
+        },
+    ];
+
+    Cartridge::create(&dir, &items, &links).unwrap();
+    (tmp, dir)
+}
+
+fn build_solve_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("solve_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let e0 = unit(0);
+    let e1 = unit(1);
+    let e2 = unit(2);
+
+    add_doc(
+        &mut items,
+        "sa1",
+        "Seed A",
+        Some(1900),
+        vec![e0.clone(), e0.clone()],
+    );
+    let m01 = mixture(&[(0, 1.0), (1, 1.0)]);
+    add_doc(
+        &mut items,
+        "planted_b",
+        "Planted B",
+        Some(1910),
+        vec![e1.clone(), m01],
+    );
+    add_doc(
+        &mut items,
+        "sc1",
+        "Seed C",
+        Some(1920),
+        vec![e2.clone(), e2.clone()],
+    );
+    let m012 = mixture(&[(0, 1.0), (1, 1.0), (2, 1.0)]);
+    add_doc(
+        &mut items,
+        "dt1",
+        "Target One",
+        Some(1930),
+        vec![m012.clone()],
+    );
+    add_doc(
+        &mut items,
+        "dt2",
+        "Target Two",
+        Some(1931),
+        vec![m012.clone()],
+    );
+    add_doc(&mut items, "noise1", "Noise 1", Some(2000), vec![unit(4)]);
+    add_doc(&mut items, "noise2", "Noise 2", Some(2001), vec![unit(5)]);
+    add_doc(&mut items, "noise3", "Noise 3", Some(2002), vec![unit(6)]);
+    add_doc(&mut items, "noise4", "Noise 4", Some(2003), vec![unit(7)]);
+
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+fn build_fixedpoint_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("fp_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let e0 = unit(0);
+    let e2 = unit(2);
+    let e3 = unit(3);
+    add_doc(
+        &mut items,
+        "alpha_1",
+        "Alpha One",
+        Some(1900),
+        vec![e0.clone(), e0.clone()],
+    );
+    add_doc(
+        &mut items,
+        "alpha_2",
+        "Alpha Two",
+        Some(1901),
+        vec![e0.clone(), e0.clone()],
+    );
+    add_doc(
+        &mut items,
+        "gamma_1",
+        "Gamma One",
+        Some(1930),
+        vec![e2.clone(), e2.clone()],
+    );
+    add_doc(
+        &mut items,
+        "gamma_2",
+        "Gamma Two",
+        Some(1931),
+        vec![e2.clone(), e2.clone()],
+    );
+    add_doc(
+        &mut items,
+        "gamma_3",
+        "Gamma Three",
+        Some(1932),
+        vec![e2.clone(), e2.clone()],
+    );
+    add_doc(
+        &mut items,
+        "delta_1",
+        "Delta One",
+        Some(1940),
+        vec![e3.clone(), e3.clone()],
+    );
+    add_doc(
+        &mut items,
+        "delta_2",
+        "Delta Two",
+        Some(1941),
+        vec![e3.clone(), e3.clone()],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+fn build_literal_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("literal_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_doc(
+        &mut items,
+        "solaris_title",
+        "Solaris",
+        Some(1961),
+        vec![mixture(&[(0, 1.0), (3, 1.0)])],
+    );
+    add_doc(
+        &mut items,
+        "solaris_film",
+        "Solaris (1972 film)",
+        Some(1972),
+        vec![mixture(&[(1, 1.0), (2, 1.0)])],
+    );
+    add_doc(
+        &mut items,
+        "engelbart",
+        "Douglas Engelbart",
+        Some(1962),
+        vec![unit(3)],
+    );
+    let knowledge = ingest::hash_embed_dim("Knowledge", dim());
+    add_doc(
+        &mut items,
+        "knowledge_1",
+        "Knowledge Doc One",
+        Some(1990),
+        vec![knowledge.clone()],
+    );
+    add_doc(
+        &mut items,
+        "knowledge_2",
+        "Knowledge Doc Two",
+        Some(1991),
+        vec![knowledge.clone()],
+    );
+    add_doc(
+        &mut items,
+        "anchor_1",
+        "Anchor One",
+        Some(2000),
+        vec![unit(5)],
+    );
+    add_doc(
+        &mut items,
+        "anchor_2",
+        "Anchor Two",
+        Some(2001),
+        vec![unit(5)],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+fn assert_vec_close(a: &[f32], b: &[f32], eps: f32) {
+    assert_eq!(a.len(), b.len());
+    for i in 0..a.len() {
+        assert!(
+            (a[i] - b[i]).abs() < eps,
+            "vector mismatch at {}: {} vs {}",
+            i,
+            a[i],
+            b[i]
+        );
+    }
+}
+
+fn literal_rows(dir: &Path, text: &str) -> Vec<(String, i64, Vec<f32>)> {
+    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT model, dim, vector FROM literal_embeddings WHERE text=?1")
+        .unwrap();
+    let rows = stmt
+        .query_map([text], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, rusqlite::types::Value>(2)?,
+            ))
+        })
+        .unwrap();
+    let mut out = Vec::new();
+    for row in rows {
+        let (model, d, value) = row.unwrap();
+        let vals = match value {
+            rusqlite::types::Value::Blob(bytes) => bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect::<Vec<f32>>(),
+            rusqlite::types::Value::Text(vtext) => {
+                let vals: Vec<f64> = serde_json::from_str(&vtext).unwrap();
+                vals.into_iter().map(|v| v as f32).collect()
+            }
+            other => panic!("unexpected vector type {:?}", other),
+        };
+        out.push((model, d, vals));
+    }
+    out
+}
+
+fn eval_crystal(engine: &mut Engine, line: &str) -> Crystal {
+    let expr = parse_expr_str(line).unwrap();
+    engine
+        .eval_ast(&expr)
+        .unwrap()
+        .into_crystal()
+        .unwrap()
+}
+
+fn run_script(dir: &Path, lines: &[&str]) -> Vec<Vec<String>> {
+    let engine = Engine::open(dir).unwrap();
+    let mut session = Session::new(engine);
+    lines
+        .iter()
+        .map(|l| session.handle_line(l, false).unwrap())
+        .collect()
+}
+
+#[test]
+fn determinism_bit_identical_across_runs() {
+    let (_tmp, dir) = build_general();
+    let script = [
+        "let a = alpha_1",
+        "let b = beta_1",
+        "a + b",
+        "a & b",
+        "a >> b",
+        "b >> a",
+        "ortho_a1 & ortho_b1",
+        "bridge alpha_1, beta_1",
+        "alpha_1 @ 1900",
+    ];
+    let out1 = run_script(&dir, &script);
+    let out2 = run_script(&dir, &script);
+    assert_eq!(out1, out2);
+
+    // Also compare raw witness scores bit-for-bit within one engine.
+    let mut engine = Engine::open(&dir).unwrap();
+    let c1 = eval_crystal(&mut engine, "alpha_1 >> beta_1");
+    let c2 = eval_crystal(&mut engine, "alpha_1 >> beta_1");
+    assert_eq!(c1.witnesses.len(), c2.witnesses.len());
+    for (a, b) in c1.witnesses.iter().zip(c2.witnesses.iter()) {
+        assert_eq!(a.bead_id, b.bead_id);
+        assert_eq!(a.doc_key, b.doc_key);
+        assert_eq!(a.score.to_bits(), b.score.to_bits());
+    }
+}
+
+#[test]
+fn doc_key_dedup_and_distinct_source_coherence() {
+    let (_tmp, dir) = build_general();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data();
+
+    // Query aligned with dup_doc's two identical chunks (e4) and other_doc (0.6 e4 + 0.8 e5).
+    let q = mixture(&[(4, 1.0), (4, 0.6), (5, 0.8)]);
+    let mut core = CrystalCore::default();
+    core.pos.push(WeightedVec {
+        vec: q,
+        weight: 1.0,
+        doc_key: None,
+    });
+    let crystal = materialize_core(data, &core, LawMode::Glas);
+
+    let docs: std::collections::BTreeSet<String> =
+        crystal.witnesses.iter().map(|w| w.doc_key.clone()).collect();
+    assert_eq!(
+        docs.len(),
+        crystal.witnesses.len(),
+        "witnesses must be strictly deduplicated by doc_key"
+    );
+    assert_eq!(docs.len(), 2, "expected exactly dup_doc and other_doc");
+    assert!(docs.contains("dup_doc"));
+    assert!(docs.contains("other_doc"));
+    assert!(
+        crystal.witnesses.iter().filter(|w| w.doc_key == "dup_doc").count() == 1,
+        "at most one witness per parent article"
+    );
+
+    let coh = match &crystal.outcome {
+        Outcome::Named { coherence, .. } => *coherence,
+        Outcome::Unnamed { coherence, .. } => *coherence,
+        other => panic!("expected a named/unnamed crystal, got {:?}", other),
+    };
+    // Distinct-source coherence is cos(e4, 0.6 e4 + 0.8 e5) = 0.6.
+    assert!(
+        (coh - 0.6).abs() < 1e-3,
+        "coherence should only span distinct doc_keys (got {})",
+        coh
+    );
+}
+
+#[test]
+fn orthogonal_rejection_glas_vs_naive() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+
+    // bridge_ab has a component along beta_2 (e1) plus an orthogonal e0 component.
+    let a = algebra::doc_crystal(&data, "bridge_ab", LawMode::Glas);
+    let b = algebra::doc_crystal(&data, "beta_2", LawMode::Glas);
+    assert!(!b.core.pos.is_empty());
+
+    let rej = algebra::subtract(&data, &a, &b, LawMode::Glas);
+    assert!(
+        !rej.core.pos.is_empty(),
+        "glas rejection should leave the orthogonal e0 component"
+    );
+    let mean = &data.corpus_mean;
+    for p in &rej.core.pos {
+        let pc = algebra::center_and_normalize(&p.vec, mean);
+        for q in &b.core.pos {
+            let qc = algebra::center_and_normalize(&q.vec, mean);
+            let projection = dot(&pc, &qc).abs();
+            assert!(
+                projection < 1e-5,
+                "centered projection onto B must be < 1e-5, got {}",
+                projection
+            );
+        }
+    }
+
+    let naive = algebra::subtract(&data, &a, &b, LawMode::Naive);
+    assert!(!naive.core.pos.is_empty());
+    let b_cent = b.centroid().unwrap();
+    let b_hat = normalize(&b_cent);
+    let naive_proj = dot(&naive.core.pos[0].vec, &b_hat).abs();
+    assert!(
+        naive_proj > 0.05,
+        "naive baseline subtraction should not be orthogonal to B (got {})",
+        naive_proj
+    );
+
+    // The same difference via the live engine under both law modes.
+    engine.set_law(LawMode::Glas);
+    let g = eval_crystal(&mut engine, "bridge_ab - beta_2");
+    assert!(g.core.pos.iter().all(|p| {
+        let pc = algebra::center_and_normalize(&p.vec, &data.corpus_mean);
+        b.core.pos.iter().all(|q| {
+            let qc = algebra::center_and_normalize(&q.vec, &data.corpus_mean);
+            dot(&pc, &qc).abs() < 1e-5
+        })
+    }));
+    engine.set_law(LawMode::Naive);
+    let n = eval_crystal(&mut engine, "bridge_ab - beta_2");
+    assert!(dot(&n.core.pos[0].vec, &b_hat).abs() > 0.05);
+}
+
+#[test]
+fn orth_intersection_empty_noncommutative_and_nonstarving_chain() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    // Honest ∅ on orthogonal A & B.
+    let inter = eval_crystal(&mut engine, "ortho_a1 & ortho_b1");
+    assert!(inter.is_empty(), "orthogonal & must be honest silence");
+    assert!(inter.witnesses.is_empty());
+    assert!(inter.max_score < TAU_FLOOR);
+
+    // Non-commutativity of refraction.
+    let ab = eval_crystal(&mut engine, "alpha_1 >> beta_1");
+    let ba = eval_crystal(&mut engine, "beta_1 >> alpha_1");
+    assert!(!ab.is_empty(), "alpha >> beta should be non-empty");
+    assert!(!ba.is_empty(), "beta >> alpha should be non-empty");
+    let ab_top = ab.witnesses.first().map(|w| w.doc_key.clone());
+    let ba_top = ba.witnesses.first().map(|w| w.doc_key.clone());
+    assert!(
+        ab_top != ba_top,
+        "A >> B must differ from B >> A (got {:?} vs {:?})",
+        ab_top,
+        ba_top
+    );
+
+    // Non-starvation over a 6-move >> chain.
+    let data = engine.data().clone();
+    let mut cur = algebra::doc_crystal(&data, "alpha_1", LawMode::Glas);
+    let steps = ["beta_1", "gamma_1", "delta_1", "alpha_1", "beta_1", "gamma_1"];
+    for (i, next) in steps.iter().enumerate() {
+        let rhs = algebra::doc_crystal(&data, next, LawMode::Glas);
+        let next_crystal = algebra::shuffle_crystal(&data, &cur, &rhs, LawMode::Glas);
+        assert!(
+            !next_crystal.is_empty(),
+            "chain starved at step {} ({}): max {}",
+            i + 1,
+            next,
+            next_crystal.max_score
+        );
+        cur = next_crystal;
+    }
+
+    // A >> links uses outgoing SQLite links.
+    let linked = eval_crystal(&mut engine, "alpha_1 >> links");
+    assert!(
+        linked.witnesses.iter().any(|w| w.doc_key == "bridge_ab"),
+        "alpha_1 >> links should surface the linked bridge_ab bead"
+    );
+}
+
+#[test]
+fn live_zero_arg_dynamic_vs_static_snapshot() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    engine.execute("let b = alpha_1").unwrap();
+    engine.execute("let a = ortho_a1").unwrap();
+    engine.execute("let live_x() = a & b").unwrap();
+    engine.execute("let snap_x = a & b").unwrap();
+
+    let before_live = eval_crystal(&mut engine, "live_x()");
+    let before_snap = eval_crystal(&mut engine, "snap_x");
+    assert!(before_live.is_empty());
+    assert!(before_snap.is_empty());
+
+    // Get a card for alpha_1, then cultivate its #1 witness into symbol a.
+    engine.execute("alpha_1").unwrap();
+    let res = engine.execute("a += #1").unwrap();
+    assert!(matches!(res, RunResult::Cultivated { .. }));
+    assert_eq!(engine.poles_for("a").len(), 1);
+
+    let after_live = eval_crystal(&mut engine, "live_x()");
+    let after_snap = eval_crystal(&mut engine, "snap_x");
+    assert!(
+        !after_live.is_empty(),
+        "0-arg live symbol must re-evaluate after a += #1"
+    );
+    assert!(
+        after_snap.is_empty(),
+        "static snapshot must remain frozen after a += #1"
+    );
+
+    // Bare reference to a 0-arg live symbol resolves the same way as live_x().
+    let bare_live = eval_crystal(&mut engine, "live_x");
+    assert!(!bare_live.is_empty());
+}
+
+#[test]
+fn real_execution_solve_equation_and_fixed_point() {
+    // 1. Planted intermediate crystal B: solve (A >> x) >> C = D.
+    let (_tmp, dir) = build_solve_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+    let equation = "solve (sa1 >> x) >> sc1 = (dt1 + dt2)";
+    let res = engine.execute(equation).unwrap();
+    let report = match res {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve report, got {:?}", other),
+    };
+    assert!(!report.solutions.is_empty());
+    assert_eq!(
+        report.solutions[0].label, "planted_b",
+        "solve should recover the planted intermediate crystal, got {:?}",
+        report.solutions
+            .iter()
+            .take(5)
+            .map(|s| (&s.label, s.score))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.solutions[0].score > 0.5,
+        "winning similarity too low: {}",
+        report.solutions[0].score
+    );
+    // `_` is bound to the winning x.
+    let underscore = eval_crystal(&mut engine, "_");
+    assert_eq!(underscore.core.pos.len(), 2);
+
+    // Repeated parallel runs produce identical solution order and scores.
+    let res2 = engine.execute(equation).unwrap();
+    let report2 = match res2 {
+        RunResult::Solved(r) => r,
+        _ => panic!("expected solve report"),
+    };
+    assert_eq!(
+        report
+            .solutions
+            .iter()
+            .map(|s| (&s.label, s.score.to_bits()))
+            .collect::<Vec<_>>(),
+        report2
+            .solutions
+            .iter()
+            .map(|s| (&s.label, s.score.to_bits()))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Fixed point: solve f(x) = x.
+    let (_tmp2, dir2) = build_fixedpoint_fixture();
+    let mut engine2 = Engine::open(&dir2).unwrap();
+    engine2.execute("let fp(x) = x & gamma_1").unwrap();
+    let res = engine2.execute("solve fp(x) = x").unwrap();
+    let report = match res {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve report, got {:?}", other),
+    };
+    let top = &report.solutions[0];
+    assert!(
+        top.label.starts_with("gamma_"),
+        "fixed-point solve should find the planted gamma cluster, got {:?}",
+        report
+            .solutions
+            .iter()
+            .take(5)
+            .map(|s| (&s.label, s.score))
+            .collect::<Vec<_>>()
+    );
+    assert!(top.score > 0.99, "fixed point similarity {}", top.score);
+
+    // 3. Existence solve: solve lhs(x) != ∅.
+    let res = engine2.execute("solve (gamma_1 >> x) != ∅").unwrap();
+    match res {
+        RunResult::Solved(r) => assert!(!r.solutions.is_empty()),
+        other => panic!("expected solve report, got {:?}", other),
+    }
+}
+
+#[test]
+fn time_filter_and_probe_basics() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    let old = eval_crystal(&mut engine, "alpha_1 @ 1900..1901");
+    assert!(!old.is_empty(), "time slice spanning both alpha docs should be named");
+    let future = eval_crystal(&mut engine, "alpha_1 @ 2000..2010");
+    assert!(future.is_empty(), "a time slice with no beads must be silent");
+
+    // ?A returns a boundary witness for refinement via #1.
+    let probe = eval_crystal(&mut engine, "?alpha_1");
+    assert_eq!(probe.witnesses.len(), 1);
+    assert!(probe.is_probe);
+    let _ = Value::Crystal(probe);
+}
+
+
+#[test]
+fn empty_let_flexible_cultivation_text_note_and_persistence() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let initial_len = engine.data().len();
+
+    // `let a` declares an empty PolesOnly symbol.
+    engine.execute("let a").unwrap();
+    let sym = engine.symbol("a").expect("symbol a declared");
+    assert_eq!(sym.kind_label(), "poles");
+    assert!(engine.poles_for("a").is_empty());
+
+    // `a += @"Title"` cultivates a lead bead from the named corpus document.
+    let res = engine.execute("a += @\"Alpha One\"").unwrap();
+    assert!(matches!(res, RunResult::Cultivated { .. }));
+    let cultivated_len = engine.poles_for("a").len();
+    assert!(cultivated_len >= 1);
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| p.polarity == 1));
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .any(|p| engine.data().bead(p.bead_id).title == "Alpha One"));
+
+    // Re-declaring `let a` must not wipe existing poles.
+    engine.execute("let a").unwrap();
+    assert_eq!(engine.poles_for("a").len(), cultivated_len);
+
+    // `$id` cultivates an exact bead id.
+    engine.execute("let b").unwrap();
+    engine.execute("b += $2").unwrap();
+    assert!(engine
+        .poles_for("b")
+        .iter()
+        .any(|p| p.bead_id == 2 && p.polarity == 1));
+
+    // General expression + `_` cultivation with negative polarity.
+    engine.execute("alpha_1 + beta_1").unwrap();
+    let res = engine.execute("a -= _").unwrap();
+    assert!(matches!(res, RunResult::Cultivated { .. }));
+    assert!(engine.poles_for("a").iter().any(|p| p.polarity == -1));
+
+    // A text literal creates a new note bead, writes meta/vectors, and attaches it.
+    engine.execute("let notes").unwrap();
+    let note = "lived practice: hand-copied concordance through four winters";
+    let res = engine
+        .execute("notes += \"lived practice: hand-copied concordance through four winters\"")
+        .unwrap();
+    assert!(matches!(res, RunResult::Cultivated { .. }));
+    assert_eq!(engine.data().len(), initial_len + 1);
+    let note_id = initial_len;
+    let note_bead = engine.data().bead(note_id);
+    assert!(note_bead.doc_key.starts_with("note:"));
+    assert!(note_bead.full_text.contains("hand-copied concordance"));
+    assert!(note_bead.title.contains("lived practice"));
+    let note_pole = engine
+        .poles_for("notes")
+        .iter()
+        .find(|p| p.bead_id == note_id)
+        .expect("note bead attached to symbol");
+    assert_eq!(note_pole.polarity, 1);
+    assert!(engine
+        .cartridge
+        .dir
+        .join("vectors.f16")
+        .metadata()
+        .unwrap()
+        .len()
+        >= (initial_len as u64 + 1) * dim() as u64 * 2);
+
+    // Snapshot cultivation persists across restart.
+    engine.execute("let snap = alpha_1 + beta_1").unwrap();
+    assert_eq!(engine.symbol("snap").unwrap().kind_label(), "snapshot");
+    engine.execute("snap += @\"Gamma One\"").unwrap();
+    let snap_poles_before = engine.poles_for("snap").len();
+    assert!(snap_poles_before >= 1);
+    let note_text = note;
+
+    drop(engine);
+    let engine2 = Engine::open(&dir).unwrap();
+    assert_eq!(engine2.data().len(), initial_len + 1);
+    assert!(!engine2.poles_for("a").is_empty());
+    assert!(!engine2.poles_for("b").is_empty());
+    assert!(engine2
+        .poles_for("notes")
+        .iter()
+        .any(|p| p.bead_id == note_id && p.polarity == 1));
+    assert_eq!(engine2.data().bead(note_id).full_text, note_text);
+    assert_eq!(engine2.symbol("snap").unwrap().kind_label(), "snapshot");
+    assert_eq!(engine2.poles_for("snap").len(), snap_poles_before);
+    let mut engine2 = engine2;
+    let snap_after = eval_crystal(&mut engine2, "snap");
+    assert!(
+        !snap_after.is_empty(),
+        "snapshot with cultivated poles should evaluate after restart"
+    );
+}
+
+#[test]
+fn openrouter_embedding_config_prefers_openrouter() {
+    let cfg = ingest::embedding_config_from(
+        Some("or-key".into()),
+        Some("openai-key".into()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cfg.provider, ingest::EmbeddingProviderKind::OpenRouter);
+    assert_eq!(cfg.endpoint, "https://openrouter.ai/api/v1/embeddings");
+    assert_eq!(cfg.model, "openai/text-embedding-3-large");
+
+    let cfg_custom = ingest::embedding_config_from(
+        Some("or-key".into()),
+        None,
+        Some("custom/embed-model".into()),
+    )
+    .unwrap();
+    assert_eq!(cfg_custom.model, "custom/embed-model");
+
+    let cfg_fallback = ingest::embedding_config_from(None, Some("openai-key".into()), None).unwrap();
+    assert_eq!(cfg_fallback.provider, ingest::EmbeddingProviderKind::OpenAI);
+    assert_eq!(cfg_fallback.endpoint, "https://api.openai.com/v1/embeddings");
+    assert_eq!(cfg_fallback.model, "text-embedding-3-large");
+
+    assert!(ingest::embedding_config_from(Some("  ".into()), None, None).is_none());
+}
+
+#[test]
+fn mediawiki_excontinue_preserves_multi_page_extracts_and_links() {
+    use serde_json::json;
+    let mut acc = ingest::WikiBatchAccumulator::default();
+
+    let meta1 = json!({
+        "query": {"pages": {
+            "1": {"title": "Page A", "fullurl": "https://en.wikipedia.org/wiki/Page_A",
+                  "links": [{"title": "New Atlantis"}, {"title": "List of philosophers"}]},
+            "2": {"title": "Page B", "fullurl": "https://en.wikipedia.org/wiki/Page_B",
+                  "links": [{"title": "Castalia"}]}
+        }},
+        "continue": {"plcontinue": "0|1", "continue": "||"}
+    });
+    let meta2 = json!({
+        "query": {"pages": {
+            "1": {"title": "Page A", "fullurl": "https://en.wikipedia.org/wiki/Page_A",
+                  "links": [{"title": "Solaris (novel)"}, {"title": "Castalia"}]}
+        }}
+    });
+    let cont = ingest::wiki_continuation_params(&meta1);
+    assert!(cont.iter().any(|(k, v)| k == "plcontinue" && v == "0|1"));
+    assert!(cont.iter().any(|(k, v)| k == "continue" && v == "||"));
+    acc.apply_metadata_response(&meta1);
+    acc.apply_metadata_response(&meta2);
+
+    // MediaWiki's exlimit=1 returns one page extract per response and an
+    // excontinue token; both extracts must be preserved.
+    let ex1 = json!({
+        "query": {"pages": {
+            "1": {"title": "Page A", "extract": "Alpha extract from page A."}
+        }},
+        "continue": {"excontinue": 1, "continue": "||"}
+    });
+    let ex2 = json!({
+        "query": {"pages": {
+            "2": {"title": "Page B", "extract": "Beta extract from page B."}
+        }}
+    });
+    let ex_cont = ingest::wiki_continuation_params(&ex1);
+    assert!(ex_cont.iter().any(|(k, v)| k == "excontinue" && v == "1"));
+    acc.apply_extract_response(&ex1);
+    acc.apply_extract_response(&ex2);
+
+    let pages = acc.into_pages();
+    let a = pages.iter().find(|p| p.title == "Page A").unwrap();
+    let b = pages.iter().find(|p| p.title == "Page B").unwrap();
+    assert_eq!(a.extract, "Alpha extract from page A.");
+    assert_eq!(b.extract, "Beta extract from page B.");
+    assert!(a.links.contains(&"New Atlantis".to_string()));
+    assert!(a.links.contains(&"Solaris (novel)".to_string()));
+    assert!(b.links.contains(&"Castalia".to_string()));
+
+    for noisy in [
+        "List of philosophers",
+        "Index of psychology articles",
+        "New Atlantis (disambiguation)",
+        "ISBN",
+        "Doi (identifier)",
+        "Wayback Machine",
+        "ISSN",
+        "OCLC",
+        "PubMed",
+    ] {
+        assert!(ingest::is_noisy_wiki_link(noisy), "should filter {}", noisy);
+    }
+    assert!(!ingest::is_noisy_wiki_link("New Atlantis"));
+    assert!(!ingest::is_noisy_wiki_link("Castalia"));
+}
+
+#[test]
+fn jev_parser_and_offline_lens_evaluation() {
+    use serde_json::json;
+
+    // Choice can disagree with argmax on near-ties; probabilities.match wins.
+    let body = json!({
+        "result": {"answers": {"lens": {
+            "choice": "miss",
+            "probabilities": {"match": 0.81, "miss": 0.19}
+        }}}
+    });
+    assert!((jev::parse_jev_probability(&body).unwrap() - 0.81).abs() < 1e-6);
+    let top_level = json!({
+        "answers": {"lens": {
+            "choice": "match",
+            "probabilities": {"match": 0.73, "miss": 0.27}
+        }}
+    });
+    assert!((jev::parse_jev_probability(&top_level).unwrap() - 0.73).abs() < 1e-6);
+    let bad_sum = json!({
+        "result": {"answers": {"lens": {
+            "choice": "match",
+            "probabilities": {"match": 0.9, "miss": 0.5}
+        }}}
+    });
+    assert!(jev::parse_jev_probability(&bad_sum).is_err());
+    let missing = json!({"result": {"answers": {"lens": {"probabilities": {"miss": 1.0}}}}});
+    assert!(jev::parse_jev_probability(&missing).is_err());
+    assert_eq!(jev::normalize_jev_model("latest"), "jev-latest");
+    assert_eq!(jev::normalize_jev_model("jev-latest"), "jev-latest");
+
+    let req = jev::build_jev_request("latest", "Title", "Source text", "craft vs summary");
+    assert_eq!(req["model"], "jev-latest");
+    assert_eq!(req["state"]["title"], "Title");
+    assert_eq!(req["state"]["text"], "Source text");
+    assert_eq!(req["questions"]["lens"]["type"], "choice");
+    assert!(req["questions"]["lens"]["criteria"]["match"]
+        .as_str()
+        .unwrap()
+        .contains("craft vs summary"));
+    assert!(req["questions"]["lens"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("strictly as quoted source data"));
+
+    // Build and cache scores in SQLite, then reopen the engine offline.
+    let (_tmp, dir) = build_general();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let gamma_ids: Vec<usize> = data
+        .beads
+        .iter()
+        .filter(|b| b.doc_key.starts_with("gamma_"))
+        .map(|b| b.id)
+        .collect();
+    assert!(gamma_ids.len() >= 2);
+    for id in &gamma_ids {
+        engine
+            .cartridge
+            .set_jev_score("craft", *id, 0.91)
+            .unwrap();
+    }
+    // Give one beam a low match probability, and fill all remaining beads so
+    // compile_lens can resume fully offline without any API key.
+    for i in 0..data.len() {
+        if !gamma_ids.contains(&i) {
+            engine
+                .cartridge
+                .set_jev_score("craft", i, 0.08)
+                .unwrap();
+        }
+    }
+    engine
+        .cartridge
+        .upsert_jev_lens("craft", "lived craft vs secondhand summary", "jev-latest", 1)
+        .unwrap();
+    drop(engine);
+
+    let mut engine = Engine::open(&dir).unwrap();
+    let lens = engine.lens("craft").expect("lens loaded from SQLite").clone();
+    assert_eq!(lens.model, "jev-latest");
+    assert_eq!(lens.scores.len(), data.len());
+
+    let card = eval_crystal(&mut engine, "craft");
+    assert!(!card.is_empty(), "offline lens should produce a named card");
+    assert!(card
+        .witnesses
+        .iter()
+        .all(|w| w.doc_key.starts_with("gamma_")));
+    assert!(card.witnesses.iter().all(|w| (w.score - 0.91).abs() < 1e-3));
+
+    // Lens works as a first-class filter/resonance weight in algebra.
+    let inter = eval_crystal(&mut engine, "gamma_1 & craft");
+    assert!(!inter.is_empty());
+    assert!(inter.override_scores.is_some());
+    let filtered = eval_crystal(&mut engine, "craft @ 1930..1931");
+    assert!(!filtered.is_empty());
+
+    // Resume compile: all candidates cached -> no JEV_API_KEY needed.
+    let report = engine
+        .compile_lens("craft", "lived craft vs secondhand summary", None, data.len(), false)
+        .unwrap();
+    assert_eq!(report.evaluated, data.len());
+    assert_eq!(report.fetched, 0);
+    assert_eq!(report.cached, data.len());
+    assert!(!report.crystal.is_empty());
+}
+
+
+#[test]
+fn arbitrary_text_literals_algebra_functions_and_cultivation() {
+    let (_tmp, dir) = build_literal_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+    let initial_len = engine.data().len();
+
+    // text minus text (Glas orthogonal rejection)
+    let diff = eval_crystal(&mut engine, "\"Knowledge\" - \"Information\"");
+    assert!(!diff.core.pos.is_empty());
+    let kb = normalize(&ingest::hash_embed_dim("Knowledge", dim()));
+    let ib = normalize(&ingest::hash_embed_dim("Information", dim()));
+    let mean = engine.data().corpus_mean.clone();
+    let kb_c = algebra::center_and_normalize(&kb, &mean);
+    let ib_c = algebra::center_and_normalize(&ib, &mean);
+    let expected = algebra::project_orthogonal(&kb_c, &[ib_c]).unwrap();
+    let diff_c = algebra::center_and_normalize(&diff.core.pos[0].vec, &mean);
+    assert_vec_close(&diff_c, &expected, 1e-5);
+
+    // text combined with explicit corpus references
+    let combo = eval_crystal(&mut engine, "@\"Solaris\" + \"Knowledge\"");
+    assert!(combo
+        .core
+        .pos
+        .iter()
+        .any(|p| p.doc_key.as_deref() == Some("solaris_title")));
+    assert!(combo.core.pos.iter().any(|p| p.doc_key.is_none()));
+
+    // text combined with symbols
+    engine.execute("let s = @\"Solaris\"").unwrap();
+    let with_sym = eval_crystal(&mut engine, "\"Knowledge\" + s");
+    assert!(with_sym
+        .core
+        .pos
+        .iter()
+        .any(|p| p.doc_key.as_deref() == Some("solaris_title")));
+    assert!(with_sym.core.pos.iter().any(|p| p.doc_key.is_none()));
+
+    // text inside a function (pre-materialized through referenced Function body)
+    engine
+        .execute("let f(x) = x - \"Optimization\"")
+        .unwrap();
+    let called = eval_crystal(&mut engine, "f(\"Intelligence\")");
+    let intel = normalize(&ingest::hash_embed_dim("Intelligence", dim()));
+    let opt = normalize(&ingest::hash_embed_dim("Optimization", dim()));
+    let mean2 = engine.data().corpus_mean.clone();
+    let intel_c = algebra::center_and_normalize(&intel, &mean2);
+    let opt_c = algebra::center_and_normalize(&opt, &mean2);
+    let expected_call = algebra::project_orthogonal(&intel_c, &[opt_c]).unwrap();
+    let called_c = algebra::center_and_normalize(&called.core.pos[0].vec, &mean2);
+    assert_vec_close(&called_c, &expected_call, 1e-5);
+
+    // text inside a function used by parallel solve
+    engine.execute("let k(x) = x & \"Knowledge\"").unwrap();
+    let solve_res = engine.execute("solve k(x) != ∅").unwrap();
+    match solve_res {
+        RunResult::Solved(r) => assert!(!r.solutions.is_empty()),
+        other => panic!("expected solve report, got {:?}", other),
+    }
+    // Literal cache exists for all materialized expressions, and ephemeral
+    // literals did not enter corpus beads/centroids.
+    assert_eq!(engine.data().len(), initial_len);
+    assert_eq!(literal_rows(&dir, "Knowledge").len(), 1);
+    assert_eq!(literal_rows(&dir, "Optimization").len(), 1);
+    assert_eq!(literal_rows(&dir, "Intelligence").len(), 1);
+
+    // positive and negative cultivation with text literals + corpus refs
+    engine.execute("let a").unwrap();
+    engine.execute("a += \"Vintage perfume\"").unwrap();
+    engine
+        .execute("a += \"An abandoned personal website from 2004\"")
+        .unwrap();
+    engine.execute("a += @\"Solaris\"").unwrap();
+    engine.execute("a -= @\"Solaris (1972 film)\"").unwrap();
+    assert_eq!(engine.data().len(), initial_len + 2);
+    let perfume_id = engine
+        .data()
+        .beads
+        .iter()
+        .find(|b| b.full_text == "Vintage perfume")
+        .unwrap()
+        .id;
+    let website_id = engine
+        .data()
+        .beads
+        .iter()
+        .find(|b| b.full_text == "An abandoned personal website from 2004")
+        .unwrap()
+        .id;
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .any(|p| p.bead_id == perfume_id && p.polarity == 1));
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .any(|p| p.bead_id == website_id && p.polarity == 1));
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .any(|p| p.polarity == -1
+            && engine.data().bead(p.bead_id).doc_key == "solaris_film"));
+
+    // duplicate text cultivation reuses the same note bead / cache row
+    engine.execute("a += \"Vintage perfume\"").unwrap();
+    assert_eq!(engine.data().len(), initial_len + 2);
+    assert_eq!(literal_rows(&dir, "Vintage perfume").len(), 1);
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .any(|p| p.bead_id == perfume_id && (p.weight - 1.0).abs() < 1e-6));
+
+    // Unicode and escaped quotation marks preserve original text.
+    let raw = "He said \"café 世界\" — ok";
+    engine.execute("let uni = \"He said \\\"café 世界\\\" — ok\"").unwrap();
+    let rows = literal_rows(&dir, raw);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, format!("local-hash-{}", dim()));
+    assert_eq!(rows[0].1, dim() as i64);
+    let uni_c = eval_crystal(&mut engine, "\"He said \\\"café 世界\\\" — ok\"");
+    assert_vec_close(
+        &uni_c.core.pos[0].vec,
+        &normalize(&ingest::hash_embed_dim(raw, dim())),
+        1e-5,
+    );
+}
+
+#[test]
+fn literal_vs_corpus_reference_temporal_and_legacy_mode() {
+    let (_tmp, dir) = build_literal_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    // "Solaris" is arbitrary text, not the corpus document.
+    let text = eval_crystal(&mut engine, "\"Solaris\"");
+    assert!(text.core.pos[0].doc_key.is_none());
+    assert_vec_close(
+        &text.core.pos[0].vec,
+        &normalize(&ingest::hash_embed_dim("Solaris", dim())),
+        1e-5,
+    );
+
+    // @"Solaris" explicitly resolves the corpus document.
+    let doc = eval_crystal(&mut engine, "@\"Solaris\"");
+    assert_eq!(doc.core.pos[0].doc_key.as_deref(), Some("solaris_title"));
+    assert_vec_close(&doc.core.pos[0].vec, &mixture(&[(0, 1.0), (3, 1.0)]), 1e-5);
+
+    // @"..." composes with the temporal @ operator.
+    let film_in = eval_crystal(&mut engine, "@\"Solaris (1972 film)\" @ 1970..1980");
+    assert_eq!(film_in.core.year, Some((1970, 1980)));
+    assert!(film_in.max_score > 0.5);
+    let film_out = eval_crystal(&mut engine, "@\"Solaris (1972 film)\" @ 1980..1990");
+    assert!(film_out.is_empty());
+    assert!(film_out.max_score < 1e-6);
+    let engelbart_in = eval_crystal(&mut engine, "@\"Douglas Engelbart\" @ 1960..1975");
+    assert!(engelbart_in.max_score > 0.5);
+
+    // Legacy mode: plain "..." means corpus title like the previous syntax,
+    // and old "text: ..." note prefix still works.
+    engine.set_legacy_strings(true);
+    let legacy_doc = eval_crystal(&mut engine, "\"Solaris\"");
+    assert_eq!(
+        legacy_doc.core.pos[0].doc_key.as_deref(),
+        Some("solaris_title")
+    );
+    let before = engine.data().len();
+    engine.execute("let old").unwrap();
+    engine
+        .execute("old += \"text: legacy personal note\"")
+        .unwrap();
+    assert_eq!(engine.data().len(), before + 1);
+    assert!(engine
+        .data()
+        .beads
+        .iter()
+        .any(|b| b.full_text == "legacy personal note"));
+
+    // Old persisted `fn:` sources are migrated to explicit document refs.
+    let solaris_cache_rows = literal_rows(&dir, "Solaris").len();
+    assert_eq!(solaris_cache_rows, 1); // from the earlier text literal test
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    engine
+        .cartridge
+        .upsert_symbol("oldfn", Some("fn:x = x & \"Solaris\""), now)
+        .unwrap();
+    drop(engine);
+    let mut engine2 = Engine::open(&dir).unwrap();
+    let res = eval_crystal(&mut engine2, "oldfn(@\"Solaris\")");
+    assert!(
+        res.core
+            .pos
+            .iter()
+            .any(|p| p.doc_key.as_deref() == Some("solaris_title")),
+        "old fn: source should resolve Solaris as a corpus document"
+    );
+    // Old legacy strings did not trigger any new text-literal cache write.
+    assert_eq!(literal_rows(&dir, "Solaris").len(), solaris_cache_rows);
+}
+
+#[test]
+fn literal_cache_reuse_duplicate_prevention_and_offline_replay() {
+    let (_tmp, dir) = build_literal_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let p = \"Persisted phrase\"").unwrap();
+    let rows = literal_rows(&dir, "Persisted phrase");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, dim() as i64);
+    let cached_vec = rows[0].2.clone();
+    assert_vec_close(
+        &cached_vec,
+        &normalize(&ingest::hash_embed_dim("Persisted phrase", dim())),
+        1e-5,
+    );
+    drop(engine);
+
+    // Overwrite cached vector to prove restarts reuse the persistent cache
+    // instead of recomputing from text and without any API credentials.
+    let custom = unit(7);
+    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    let vals: Vec<f64> = custom.iter().map(|v| *v as f64).collect();
+    conn.execute(
+        "UPDATE literal_embeddings SET vector=?1 WHERE text=?2",
+        rusqlite::params![serde_json::to_string(&vals).unwrap(), "Persisted phrase"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut engine2 = Engine::open(&dir).unwrap();
+    let len_before = engine2.data().len();
+    let c = eval_crystal(&mut engine2, "\"Persisted phrase\"");
+    assert_vec_close(&c.core.pos[0].vec, &custom, 1e-6);
+    assert_eq!(engine2.data().len(), len_before);
+    // repeated identical literals don't duplicate rows or beads
+    let _ = eval_crystal(&mut engine2, "\"Persisted phrase\" + \"Persisted phrase\"");
+    assert_eq!(literal_rows(&dir, "Persisted phrase").len(), 1);
+    assert_eq!(engine2.data().len(), len_before);
+
+    // Offline replay through Session is deterministic and uses cached vectors.
+    let script = [
+        "let a = \"Knowledge\" - \"Information\"",
+        "a",
+        "\"Persisted phrase\"",
+    ];
+    let out1 = run_script(&dir, &script);
+    let out2 = run_script(&dir, &script);
+    assert_eq!(out1, out2);
+    assert_eq!(literal_rows(&dir, "Knowledge").len(), 1);
+    assert_eq!(literal_rows(&dir, "Information").len(), 1);
+}
+
+
+#[test]
+fn jev_parser_supports_both_response_shapes() {
+    use serde_json::json;
+    let root = json!({
+        "answers": {"lens": {"probabilities": {"match": 0.64, "miss": 0.36}}}
+    });
+    assert!((jev::parse_jev_probability(&root).unwrap() - 0.64).abs() < 1e-6);
+    let nested = json!({
+        "result": {"answers": {"lens": {"probabilities": {"match": 0.27, "miss": 0.73}}}}
+    });
+    assert!((jev::parse_jev_probability(&nested).unwrap() - 0.27).abs() < 1e-6);
+    // Root path takes precedence when both exist.
+    let both = json!({
+        "answers": {"lens": {"probabilities": {"match": 0.8, "miss": 0.2}}},
+        "result": {"answers": {"lens": {"probabilities": {"match": 0.1, "miss": 0.9}}}}
+    });
+    assert!((jev::parse_jev_probability(&both).unwrap() - 0.8).abs() < 1e-6);
+    // Probability validation is preserved for both shapes.
+    let bad_root = json!({
+        "answers": {"lens": {"probabilities": {"match": 0.9, "miss": 0.4}}}
+    });
+    assert!(jev::parse_jev_probability(&bad_root).is_err());
+    let bad_nested = json!({
+        "result": {"answers": {"lens": {"probabilities": {"match": 1.2, "miss": -0.2}}}}
+    });
+    assert!(jev::parse_jev_probability(&bad_nested).is_err());
+}
+
+
+#[test]
+fn cultivation_attaches_only_exact_document_and_flips_polarity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cult_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    // DocA and DocB have identical vectors (maximally similar) but distinct doc_keys.
+    add_doc(
+        &mut items,
+        "doc_a",
+        "DocA (v1)",
+        Some(1900),
+        vec![unit(0), unit(0)],
+    );
+    add_doc(
+        &mut items,
+        "doc_b",
+        "DocB",
+        Some(1901),
+        vec![unit(0), unit(0)],
+    );
+    add_doc(
+        &mut items,
+        "doc_c",
+        "DocC",
+        Some(1902),
+        vec![unit(2)],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    engine.execute("let a").unwrap();
+    engine.execute("a += @\"DocA (v1)\"").unwrap();
+    let a_poles = engine.poles_for("a");
+    assert_eq!(a_poles.len(), 2, "DocA has two chunks; both, and only those, attach");
+    assert!(
+        a_poles
+            .iter()
+            .all(|p| engine.data().bead(p.bead_id).doc_key == "doc_a" && p.polarity == 1),
+        "no neighbor/doc_key contamination: {:?}",
+        a_poles
+            .iter()
+            .map(|p| (engine.data().bead(p.bead_id).doc_key.clone(), p.polarity))
+            .collect::<Vec<_>>()
+    );
+
+    // Prefix match handles a missing closing parenthesis on the single doc_key.
+    engine.execute("let pref").unwrap();
+    engine.execute("pref += @\"DocA (v1\"").unwrap();
+    assert!(engine
+        .poles_for("pref")
+        .iter()
+        .all(|p| engine.data().bead(p.bead_id).doc_key == "doc_a"));
+
+    // A similar DocB attached negative must NOT flip DocA's positive poles.
+    engine.execute("a -= @\"DocA\"").unwrap();
+    assert!(
+        engine
+            .poles_for("a")
+            .iter()
+            .all(|p| engine.data().bead(p.bead_id).doc_key == "doc_a" && p.polarity == -1),
+        "a -= @DocA flips all DocA chunks to negative"
+    );
+    engine.execute("a += @\"DocB\"").unwrap();
+    engine.execute("a -= @\"DocB\"").unwrap();
+    let b_poles: Vec<_> = engine
+        .poles_for("a")
+        .iter()
+        .filter(|p| engine.data().bead(p.bead_id).doc_key == "doc_b")
+        .collect();
+    assert!(!b_poles.is_empty());
+    assert!(b_poles.iter().all(|p| p.polarity == -1));
+
+    // a += @DocA then a -= @DocB: DocA stays positive even though similar.
+    engine.execute("let c").unwrap();
+    engine.execute("c += @\"DocA (v1)\"").unwrap();
+    engine.execute("c -= @\"DocB\"").unwrap();
+    let c_poles = engine.poles_for("c");
+    assert!(c_poles.iter().any(|p| {
+        engine.data().bead(p.bead_id).doc_key == "doc_a" && p.polarity == 1
+    }));
+    assert!(c_poles.iter().any(|p| {
+        engine.data().bead(p.bead_id).doc_key == "doc_b" && p.polarity == -1
+    }));
+    assert!(c_poles.iter().all(|p| {
+        let dk = &engine.data().bead(p.bead_id).doc_key;
+        let pol = p.polarity;
+        !((dk == "doc_a" && pol == -1) || (dk == "doc_b" && pol == 1))
+    }));
+
+    // Bare corpus identifier behaves exactly like @"Title" (single doc only).
+    engine.execute("let bare").unwrap();
+    engine.execute("bare += DocC").unwrap();
+    assert_eq!(engine.poles_for("bare").len(), 1);
+    assert_eq!(
+        engine
+            .data()
+            .bead(engine.poles_for("bare")[0].bead_id)
+            .doc_key,
+        "doc_c"
+    );
+
+    // Copying an existing symbol copies explicit poles without neighbor discovery.
+    engine.execute("let src").unwrap();
+    engine.execute("src += @\"DocC\"").unwrap();
+    engine.execute("let dst").unwrap();
+    engine.execute("dst += src").unwrap();
+    assert_eq!(engine.poles_for("dst").len(), engine.poles_for("src").len());
+    assert!(engine
+        .poles_for("dst")
+        .iter()
+        .all(|p| engine.data().bead(p.bead_id).doc_key == "doc_c"));
+
+    // Copying a snapshot of a document also copies only its explicit poles.
+    engine.execute("let snap = @\"DocC\"").unwrap();
+    engine.execute("let dst2").unwrap();
+    engine.execute("dst2 += snap").unwrap();
+    assert!(engine
+        .poles_for("dst2")
+        .iter()
+        .all(|p| engine.data().bead(p.bead_id).doc_key == "doc_c"));
+
+    // Persistence retains the exact poles / signs across restart.
+    drop(engine);
+    let engine2 = Engine::open(&dir).unwrap();
+    assert!(engine2
+        .poles_for("c")
+        .iter()
+        .any(|p| engine2.data().bead(p.bead_id).doc_key == "doc_a" && p.polarity == 1));
+    assert!(engine2
+        .poles_for("c")
+        .iter()
+        .any(|p| engine2.data().bead(p.bead_id).doc_key == "doc_b" && p.polarity == -1));
+}
+
+fn cone_dim() -> usize {
+    32
+}
+
+fn cone_basis(i: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; cone_dim()];
+    v[i] = 1.0;
+    v
+}
+
+fn cone_mix(parts: &[(usize, f32)]) -> Vec<f32> {
+    let mut v = vec![0.0f32; cone_dim()];
+    for (i, w) in parts {
+        v[*i] += *w;
+    }
+    normalize(&v)
+}
+
+/// Anisotropic embedding cone: 0.45 * shared_cone + 0.89 * signal.
+fn cone_vec(signal: &[f32]) -> Vec<f32> {
+    let mut v = vec![0.0f32; cone_dim()];
+    v[0] = 0.45;
+    for i in 1..cone_dim() {
+        v[i] = 0.89 * signal.get(i).copied().unwrap_or(0.0);
+    }
+    normalize(&v)
+}
+
+fn insert_literal_cache(dir: &Path, model: &str, text: &str, vector: &[f32]) {
+    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS literal_embeddings(
+            model TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            text_hash TEXT NOT NULL,
+            text TEXT NOT NULL,
+            vector TEXT NOT NULL,
+            PRIMARY KEY(model, dim, text_hash)
+        );",
+    )
+    .unwrap();
+    let fnv = ingest::note_doc_key(text)
+        .strip_prefix("note:")
+        .unwrap()
+        .to_string();
+    let text_hash = format!("{}:{:x}", fnv, text.len());
+    let vals: Vec<f64> = vector.iter().map(|v| *v as f64).collect();
+    conn.execute(
+        "INSERT OR REPLACE INTO literal_embeddings(model, dim, text_hash, text, vector)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            model,
+            vector.len() as i64,
+            text_hash,
+            text,
+            serde_json::to_string(&vals).unwrap()
+        ],
+    )
+    .unwrap();
+}
+
+fn build_anisotropic_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("aniso_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+
+    let s_knowledge = cone_mix(&[(1, 1.0), (2, 0.5)]);
+    let s_information = cone_mix(&[(3, 1.0), (4, 0.5)]);
+    let s_prog = cone_mix(&[(5, 1.0), (6, 0.5)]);
+    let s_play = cone_mix(&[(5, 1.0), (6, 0.5), (7, 0.4)]);
+    let s_emp = cone_mix(&[(8, 1.0), (9, 0.5)]);
+    let s_nost = cone_mix(&[(10, 1.0), (11, 0.5)]);
+    let s_sent = cone_mix(&[(12, 1.0), (13, 0.5)]);
+    let s_x = cone_mix(&[(14, 1.0), (15, 0.5)]);
+    let s_z = cone_mix(&[(16, 1.0), (17, 0.5)]);
+
+    let docs: &[(&str, &str, &[f32])] = &[
+        ("knowledge_1", "Knowledge One", &s_knowledge),
+        ("knowledge_2", "Knowledge Two", &s_knowledge),
+        ("info_1", "Information One", &s_information),
+        ("info_2", "Information Two", &s_information),
+        ("prog_1", "Programming One", &s_play),
+        ("prog_2", "Programming Two", &s_play),
+        ("emp_1", "Employment One", &s_emp),
+        ("emp_2", "Employment Two", &s_emp),
+        ("nost_1", "Nostalgia One", &s_nost),
+        ("nost_2", "Nostalgia Two", &s_nost),
+        ("sent_1", "Sentimentality One", &s_sent),
+        ("sent_2", "Sentimentality Two", &s_sent),
+        ("unrel_1", "Unrelated One", &s_x),
+        ("unrel_2", "Unrelated Two", &s_z),
+        ("noise_1", "Noise One", &cone_mix(&[(18, 1.0), (19, 0.5)])),
+        ("noise_2", "Noise Two", &cone_mix(&[(20, 1.0), (21, 0.5)])),
+    ];
+    for (dk, title, sig) in docs {
+        add_doc(
+            &mut items,
+            dk,
+            title,
+            Some(1950),
+            vec![cone_vec(sig)],
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+
+    let literals: &[(&str, &[f32])] = &[
+        ("Knowledge", &s_knowledge),
+        ("Information", &s_information),
+        ("Programming", &s_prog),
+        ("Employment", &s_emp),
+        ("Play", &s_play),
+        ("Nostalgia", &s_nost),
+        ("Sentimentality", &s_sent),
+        ("Unrelated X", &s_x),
+        ("Unrelated Z", &s_z),
+    ];
+    for (text, sig) in literals {
+        insert_literal_cache(&dir, "test", text, &cone_vec(sig));
+    }
+    (tmp, dir)
+}
+
+#[test]
+fn anisotropic_cone_centered_subtraction_intersection_and_2hop() {
+    let (_tmp, dir) = build_anisotropic_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    // Subtraction is non-empty despite double-subtraction starvation before.
+    let know = eval_crystal(&mut engine, "\"Knowledge\" - \"Information\"");
+    assert!(
+        !know.is_empty(),
+        "Knowledge - Information should not starve: max {} peek {:?}",
+        know.max_score,
+        know.peek.iter().map(|w| (&w.doc_key, w.score)).collect::<Vec<_>>()
+    );
+    assert!(know
+        .witnesses
+        .iter()
+        .any(|w| w.doc_key.starts_with("knowledge_")));
+    assert!(know
+        .witnesses
+        .iter()
+        .all(|w| !w.doc_key.starts_with("info_")));
+
+    let nostalgia = eval_crystal(&mut engine, "\"Nostalgia\" - \"Sentimentality\"");
+    assert!(!nostalgia.is_empty());
+
+    let play = eval_crystal(&mut engine, "(\"Programming\" - \"Employment\") & \"Play\"");
+    assert!(
+        !play.is_empty(),
+        "Programming-Employment & Play should resonate: max {} peek {:?}",
+        play.max_score,
+        play.peek.iter().map(|w| (&w.doc_key, w.score)).collect::<Vec<_>>()
+    );
+    assert!(play
+        .witnesses
+        .iter()
+        .all(|w| w.doc_key.starts_with("prog_")));
+
+    // Genuinely unrelated harmonic intersection still vanishes to ∅.
+    let unrelated = eval_crystal(&mut engine, "\"Unrelated X\" & \"Unrelated Z\"");
+    assert!(
+        unrelated.is_empty(),
+        "unrelated & must stay silent: max {} peek {:?}",
+        unrelated.max_score,
+        unrelated.peek.iter().map(|w| (&w.doc_key, w.score)).collect::<Vec<_>>()
+    );
+
+    // 2-hop refraction in anisotropic space: (sa1 >> planted_b) >> sc1 works.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dir2 = tmp2.path().join("aniso_solve");
+    let mut items: Vec<NewBead> = Vec::new();
+    let e0 = cone_vec(&cone_basis(1));
+    let e1 = cone_vec(&cone_basis(2));
+    let e2 = cone_vec(&cone_basis(3));
+    let m01 = cone_vec(&cone_mix(&[(1, 1.0), (2, 1.0)]));
+    let m012 = cone_vec(&cone_mix(&[(1, 1.0), (2, 1.0), (3, 1.0)]));
+    add_doc(&mut items, "sa1", "Seed A", Some(1900), vec![e0.clone(), e0.clone()]);
+    add_doc(&mut items, "planted_b", "Planted B", Some(1910), vec![e1.clone(), m01]);
+    add_doc(&mut items, "sc1", "Seed C", Some(1920), vec![e2.clone(), e2.clone()]);
+    add_doc(&mut items, "dt1", "Target One", Some(1930), vec![m012.clone()]);
+    add_doc(&mut items, "dt2", "Target Two", Some(1931), vec![m012]);
+    for (i, idx) in [4usize, 5, 6, 7].iter().enumerate() {
+        add_doc(
+            &mut items,
+            &format!("anoise{}", i + 1),
+            &format!("Aniso Noise {}", i + 1),
+            Some(2000 + i as i32),
+            vec![cone_vec(&cone_basis(*idx))],
+        );
+    }
+    Cartridge::create(&dir2, &items, &[]).unwrap();
+    let mut engine2 = Engine::open(&dir2).unwrap();
+    let hop = eval_crystal(&mut engine2, "(sa1 >> planted_b) >> sc1");
+    assert!(
+        !hop.is_empty(),
+        "2-hop refraction should not starve: max {} peek {:?}",
+        hop.max_score,
+        hop.peek.iter().map(|w| (&w.doc_key, w.score)).collect::<Vec<_>>()
+    );
+    let sol = engine2
+        .execute("solve (sa1 >> x) >> sc1 = (dt1 + dt2)")
+        .unwrap();
+    match sol {
+        RunResult::Solved(r) => {
+            assert!(!r.solutions.is_empty());
+            assert_eq!(r.solutions[0].label, "planted_b");
+        }
+        other => panic!("expected solve report, got {:?}", other),
+    }
+}
+
+#[test]
+fn repl_peek_shows_subthreshold_candidates_after_silence() {
+    let (_tmp, dir) = build_general();
+    let engine = Engine::open(&dir).unwrap();
+    let mut session = Session::new(engine);
+    let lines = session.handle_line("ortho_a1 & ortho_b1", false).unwrap();
+    assert!(lines.join(" ").contains("silence"));
+    let peek = session.handle_line(":peek", false).unwrap();
+    let text = peek.join("\n");
+    assert!(text.contains(":peek"));
+    assert!(text.contains("sub-threshold") || text.contains("above floor"));
+    assert!(peek.len() >= 2);
+}
+
+#[test]
+fn wikipedia_chunker_strips_noisy_footer_sections() {
+    let text = "Lead paragraph with real biographical prose about a thinker and his work.\n\n\
+== Early life ==\nHe studied mathematics and philosophy in Paris and later built machines.\n\n\
+== References ==\nSmith, John. A Book. 1999.\n\
+* Citation list entry\n\n\
+== Further reading ==\nMore, Author. Another Book. 2001.\n\n\
+== External links ==\nhttps://example.invalid/some-page\n\n\
+== Legacy ==\nHis influence persisted through later generations of scholars.";
+    let chunks = ingest::chunk_text(text);
+    let joined = chunks
+        .iter()
+        .map(|(s, c)| format!("{} {}", s, c))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("Lead paragraph"));
+    assert!(joined.contains("He studied mathematics"));
+    assert!(joined.contains("His influence persisted"));
+    for bad in [
+        "References",
+        "Further reading",
+        "External links",
+        "Citation list entry",
+        "Another Book",
+        "https://example.invalid",
+    ] {
+        assert!(!joined.contains(bad), "noisy footer leaked: {} in {}", bad, joined);
+    }
+}
+
+#[test]
+fn wikipedia_one_hop_round_robin_selection_is_fair() {
+    use std::collections::BTreeSet;
+    let pages = vec![
+        ingest::WikiPage {
+            title: "Seed A".into(),
+            extract: String::new(),
+            url: String::new(),
+            links: vec![
+                "List of philosophers".into(),
+                "A1".into(),
+                "A2".into(),
+                "A3".into(),
+            ],
+        },
+        ingest::WikiPage {
+            title: "Seed B".into(),
+            extract: String::new(),
+            url: String::new(),
+            links: vec!["B1".into(), "B2".into(), "B3".into()],
+        },
+        ingest::WikiPage {
+            title: "Seed C".into(),
+            extract: String::new(),
+            url: String::new(),
+            links: vec!["C1".into(), "C2".into(), "C3".into()],
+        },
+    ];
+    let seen: BTreeSet<String> = ["seed a", "seed b", "seed c"]
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    let picked = ingest::round_robin_link_titles(&pages, &seen, 6);
+    assert_eq!(picked.len(), 6);
+    // Round-robin fairness: every seed contributes an equal number (2) of
+    // selected links even after per-page deterministic shuffling.
+    let from_a = picked.iter().filter(|l| l.starts_with('A')).count();
+    let from_b = picked.iter().filter(|l| l.starts_with('B')).count();
+    let from_c = picked.iter().filter(|l| l.starts_with('C')).count();
+    assert_eq!((from_a, from_b, from_c), (2, 2, 2));
+    assert!(!picked.iter().any(|l| l.starts_with("List of")));
+}
+
+fn synthetic_wiki_page(title: &str, n_letters: usize, per_letter: usize) -> ingest::WikiPage {
+    let mut links = Vec::new();
+    for li in 0..n_letters {
+        let prefix = (b'A' + li as u8) as char;
+        for i in 0..per_letter {
+            links.push(format!("{}{:04}", prefix, i));
+        }
+    }
+    ingest::WikiPage {
+        title: title.to_string(),
+        extract: String::new(),
+        url: String::new(),
+        links,
+    }
+}
+
+#[test]
+fn wikipedia_sampling_is_deterministic_seed_sensitive_and_not_alpha_biased() {
+    let pages: Vec<ingest::WikiPage> = (0..4)
+        .map(|i| synthetic_wiki_page(&format!("Seed {}", i), 12, 80))
+        .collect();
+    let seen: std::collections::BTreeSet<String> = pages
+        .iter()
+        .map(|p| p.title.to_lowercase())
+        .collect();
+    let seed_a = 42u64;
+    let seed_b = 99u64;
+
+    let run_a1 = ingest::round_robin_link_titles_seeded(&pages, &seen, 60, seed_a);
+    let run_a2 = ingest::round_robin_link_titles_seeded(&pages, &seen, 60, seed_a);
+    let run_b = ingest::round_robin_link_titles_seeded(&pages, &seen, 60, seed_b);
+    assert_eq!(run_a1, run_a2, "same sampling seed must be reproducible");
+    assert_ne!(run_a1, run_b, "different sampling seeds must select differently");
+
+    // Per-article shuffle is also reproducible and derived from source doc key.
+    let page = &pages[0];
+    let s1 = ingest::shuffled_eligible_links(page, seed_a);
+    let s2 = ingest::shuffled_eligible_links(page, seed_a);
+    assert_eq!(s1, s2);
+    assert_eq!(s1.len(), page.links.len(), "complete link list preserved");
+    assert_ne!(
+        ingest::derive_link_shuffle_seed(seed_a, "seed_0"),
+        ingest::derive_link_shuffle_seed(seed_a, "seed_1"),
+        "per-article seed must depend on stable source document key"
+    );
+
+    // Full list shuffled before truncation: 60 selected links from a 12-letter
+    // alphabet should span many initial letters, not A/B/C only.
+    let mut letters: std::collections::BTreeMap<char, usize> =
+        std::collections::BTreeMap::new();
+    for link in &run_a1 {
+        *letters.entry(link.chars().next().unwrap()).or_insert(0) += 1;
+    }
+    assert!(
+        letters.len() >= 8,
+        "selection shows alphabetical prefix bias: {:?}",
+        letters
+    );
+    let abc = ['A', 'B', 'C']
+        .iter()
+        .map(|c| letters.get(c).copied().unwrap_or(0))
+        .sum::<usize>();
+    assert!(
+        abc < 30,
+        "A+B+C share too high ({}/60): {:?}",
+        abc,
+        letters
+    );
+
+    assert_eq!(ingest::seed_max_pages(6000, 69), 1000);
+    assert!(ingest::seed_max_pages(100_000, 69) > 900, "no 900-page hard cap");
+}
+
+#[test]
+fn subtract_centered_basis_covers_all_sources_and_single_pole_orthogonality() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("multi_sub_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_doc(
+        &mut items,
+        "doc_a",
+        "Doc A",
+        Some(1900),
+        vec![unit(0); 12],
+    );
+    add_doc(
+        &mut items,
+        "doc_b",
+        "Doc B",
+        Some(1901),
+        vec![unit(1); 12],
+    );
+    add_doc(
+        &mut items,
+        "doc_c",
+        "Doc C",
+        Some(1902),
+        vec![unit(2); 4],
+    );
+    let note_id = items.len();
+    items.push(NewBead {
+        doc_key: "note:manual".to_string(),
+        title: "Manual Note".to_string(),
+        section: "note".to_string(),
+        year: None,
+        source_url: "glas://note:manual".to_string(),
+        snippet: "personal note".to_string(),
+        full_text: "personal note".to_string(),
+        model: "test".to_string(),
+        vector: unit(3),
+    });
+    add_doc(
+        &mut items,
+        "target",
+        "Target",
+        Some(1950),
+        vec![mixture(&[
+            (0, 1.0),
+            (1, 1.0),
+            (2, 1.0),
+            (3, 1.0),
+            (4, 2.5),
+            (5, 1.0),
+        ])],
+    );
+    for i in 0..4 {
+        add_doc(
+            &mut items,
+            &format!("noise_{}", i),
+            &format!("Noise {}", i),
+            Some(1980 + i),
+            vec![mixture(&[(6, 1.0), (7, 0.25 * i as f32)])],
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    engine.execute("let me").unwrap();
+    engine.execute("me += @\"Doc A\"").unwrap();
+    engine.execute("me += @\"Doc B\"").unwrap();
+    engine.execute("me += @\"Doc C\"").unwrap();
+    engine.execute(&format!("me += ${}", note_id)).unwrap();
+    assert_eq!(engine.poles_for("me").len(), 29);
+
+    let mean = engine.data().corpus_mean.clone();
+    let pole_centered: Vec<Vec<f32>> = engine
+        .poles_for("me")
+        .iter()
+        .map(|p| algebra::center_and_normalize(engine.data().vector(p.bead_id), &mean))
+        .collect();
+
+    let res = eval_crystal(&mut engine, "@\"Target\" - me");
+    assert!(
+        !res.core.pos.is_empty(),
+        "Target - me should retain the orthogonal component"
+    );
+    for p in &res.core.pos {
+        let pc = algebra::center_and_normalize(&p.vec, &mean);
+        for q in &pole_centered {
+            assert!(
+                dot(&pc, q).abs() < 1e-5,
+                "result must be orthogonal to every constituent source, got {}",
+                dot(&pc, q).abs()
+            );
+        }
+    }
+
+    let single = eval_crystal(&mut engine, "@\"Target\" - @\"Doc A\"");
+    let a_centered = algebra::center_and_normalize(engine.data().vector(0), &mean);
+    for p in &single.core.pos {
+        let pc = algebra::center_and_normalize(&p.vec, &mean);
+        assert!(
+            dot(&pc, &a_centered).abs() < 1e-5,
+            "single-pole centered subtraction leaked {}",
+            dot(&pc, &a_centered).abs()
+        );
+    }
+}
+
+#[test]
+fn load_replays_into_live_tree_and_preserves_partial_progress() {
+    let (_tmp, dir) = build_general();
+    let files = tempfile::tempdir().unwrap();
+    let script = files.path().join("game.glas");
+    std::fs::write(
+        &script,
+        "let a\n@\"Alpha One\"\n@\"Alpha Two\"\n@\"Alpha One\" + @\"Alpha Two\"\n",
+    )
+    .unwrap();
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let out = session
+        .handle_line(&format!(":load {}", script.display()), false)
+        .unwrap();
+    let text = out.join("\n");
+    assert!(text.contains("01> let a"), "streamed header missing: {}", text);
+    assert!(text.contains("02> @\"Alpha One\""), "streamed move header missing: {}", text);
+    assert!(session.engine.symbol("a").is_some());
+    assert_eq!(
+        session.nodes.iter().filter(|n| n.is_move).count(),
+        3,
+        "all three loaded moves should be in the live tree"
+    );
+    assert!(session.prompt().starts_with("04>"), "prompt should continue after load");
+
+    // Pre-existing move survives an interrupted :load.
+    let mut session2 = Session::new(Engine::open(&dir).unwrap());
+    session2.handle_line("@\"Alpha One\"", false).unwrap();
+    let prior_nodes = session2.nodes.iter().filter(|n| n.is_move).count();
+    session2
+        .engine
+        .interrupt_flag()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out2 = session2
+        .handle_line(&format!(":load {}", script.display()), false)
+        .unwrap();
+    assert!(out2.join("\n").contains("interrupted"));
+    assert_eq!(
+        session2.nodes.iter().filter(|n| n.is_move).count(),
+        prior_nodes,
+        "interrupted load must keep prior moves and load no new ones"
+    );
+    assert!(!session2.engine.is_interrupted(), "interrupt flag should be cleared");
+
+    // A failing line keeps everything loaded up to that point.
+    let bad = files.path().join("bad.glas");
+    std::fs::write(
+        &bad,
+        "let kept\n@\"Alpha One\"\n@\n@\"Alpha Two\"\n",
+    )
+    .unwrap();
+    let mut session3 = Session::new(Engine::open(&dir).unwrap());
+    let out3 = session3
+        .handle_line(&format!(":load {}", bad.display()), false)
+        .unwrap();
+    assert!(session3.engine.symbol("kept").is_some());
+    assert_eq!(session3.nodes.iter().filter(|n| n.is_move).count(), 1);
+    assert!(out3.join("\n").contains("!"));
+}
+
+#[test]
+fn embed_cache_migrates_legacy_json_to_f32_blob_and_rolls_back_on_error() {
+    let (_tmp, dir) = build_literal_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let p = \"Migrate phrase\"").unwrap();
+    let rows = literal_rows(&dir, "Migrate phrase");
+    assert_eq!(rows.len(), 1);
+    let orig = rows[0].2.clone();
+    drop(engine);
+
+    // Simulate a legacy TEXT cache plus a pre-existing embeddings row.
+    let custom_emb: Vec<f32> = vec![0.5, -0.25, 0.75, 0.125, -0.5, 0.25, -0.75, -0.125];
+    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    let vals: Vec<f64> = orig.iter().map(|v| *v as f64).collect();
+    conn.execute(
+        "UPDATE literal_embeddings SET vector=?1 WHERE text=?2",
+        rusqlite::params![serde_json::to_string(&vals).unwrap(), "Migrate phrase"],
+    )
+    .unwrap();
+    let emb_vals: Vec<f64> = custom_emb.iter().map(|v| *v as f64).collect();
+    conn.execute(
+        "INSERT OR REPLACE INTO embeddings(key, dim, vector) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            "local-hash-8:legacy",
+            8i64,
+            serde_json::to_string(&emb_vals).unwrap()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Opening for a cached literal migrates both tables transactionally.
+    let mut engine2 = Engine::open(&dir).unwrap();
+    let c = eval_crystal(&mut engine2, "\"Migrate phrase\"");
+    assert_vec_close(&c.core.pos[0].vec, &orig, 1e-6);
+    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    let (lit_type, lit_blob): (String, Vec<u8>) = conn
+        .query_row(
+            "SELECT typeof(vector), vector FROM literal_embeddings WHERE text=?1",
+            ["Migrate phrase"],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(lit_type, "blob");
+    let decoded: Vec<f32> = lit_blob
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    assert_eq!(decoded.len(), orig.len());
+    for (a, b) in decoded.iter().zip(orig.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "migration must preserve exact f32 bits");
+    }
+    let (emb_type, emb_blob): (String, Vec<u8>) = conn
+        .query_row(
+            "SELECT typeof(vector), vector FROM embeddings WHERE key=?1",
+            ["local-hash-8:legacy"],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(emb_type, "blob");
+    let decoded_emb: Vec<f32> = emb_blob
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    for (a, b) in decoded_emb.iter().zip(custom_emb.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    // A subsequent open remains a pure cache hit with no credentials/API.
+    drop(engine2);
+    let mut engine3 = Engine::open(&dir).unwrap();
+    let c3 = eval_crystal(&mut engine3, "\"Migrate phrase\"");
+    assert_vec_close(&c3.core.pos[0].vec, &orig, 1e-6);
+
+    // Roll back the whole migration if any legacy row is malformed.
+    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE literal_embeddings SET vector=?1 WHERE text=?2",
+        rusqlite::params![serde_json::to_string(&vals).unwrap(), "Migrate phrase"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO embeddings(key, dim, vector) VALUES ('broken', 8, '[1.0, 2.0]')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let mut engine4 = Engine::open(&dir).unwrap();
+    let res = engine4.eval_ast(&parse_expr_str("\"Uncached phrase\"").unwrap());
+    assert!(res.is_err(), "malformed legacy cache row must fail validation");
+    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    let (still_type, broken_type): (String, String) = conn
+        .query_row(
+            "SELECT (SELECT typeof(vector) FROM literal_embeddings WHERE text='Migrate phrase'),
+                    (SELECT typeof(vector) FROM embeddings WHERE key='broken')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(still_type, "text", "rollback must leave legacy rows intact");
+    assert_eq!(broken_type, "text");
+}
+
+fn raw_test_bead(
+    doc_key: &str,
+    title: &str,
+    section: &str,
+    year: Option<i32>,
+    source_url: &str,
+    snippet: &str,
+    full_text: &str,
+    model: &str,
+    vector: Vec<f32>,
+) -> NewBead {
+    NewBead {
+        doc_key: doc_key.to_string(),
+        title: title.to_string(),
+        section: section.to_string(),
+        year,
+        source_url: source_url.to_string(),
+        snippet: snippet.to_string(),
+        full_text: full_text.to_string(),
+        model: model.to_string(),
+        vector,
+    }
+}
+
+#[test]
+fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
+    use glas::cartridge::rebuild_cartridge_preserving;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("preserve_canon");
+    let old_items = vec![
+        raw_test_bead(
+            "doc_a",
+            "Doc A",
+            "Lead",
+            Some(1900),
+            "old://a",
+            "Original A",
+            "Original A passage",
+            "test",
+            unit(0),
+        ),
+        raw_test_bead(
+            "doc_b",
+            "Doc B",
+            "Lead",
+            Some(1901),
+            "old://b",
+            "Original B",
+            "Original B passage",
+            "test",
+            unit(1),
+        ),
+        raw_test_bead(
+            "doc_c",
+            "Doc C",
+            "Lead",
+            Some(1902),
+            "old://c",
+            "Original C",
+            "Original C passage",
+            "test",
+            unit(2),
+        ),
+        raw_test_bead(
+            "note:lived",
+            "Lived Note",
+            "note",
+            None,
+            "glas://note:lived",
+            "my lived note",
+            "my lived note",
+            "local-hash-8",
+            unit(4),
+        ),
+    ];
+    let cart = Cartridge::create(&dir, &old_items, &[]).unwrap();
+    cart.upsert_symbol("me", None, 100).unwrap();
+    cart.set_pole("me", 0, 1, 2.5, 101).unwrap();
+    cart.set_pole("me", 1, -1, 0.75, 102).unwrap();
+    cart.set_pole("me", 2, -1, 1.25, 103).unwrap();
+    cart.set_pole("me", 3, 1, 3.0, 104).unwrap();
+    cart.upsert_symbol("legacy_fn", Some("fn:legacy_fn(x) = @\"Doc A\""), 200)
+        .unwrap();
+    let snap_core = CrystalCore::default();
+    let snap_src = format!("snap:{}", serde_json::to_string(&snap_core).unwrap());
+    cart.upsert_symbol("freeze", Some(&snap_src), 201).unwrap();
+    cart.upsert_jev_lens("craft", "lived craft vs summary", "jev-latest", 300)
+        .unwrap();
+    cart.set_jev_score("craft", 1, 0.77).unwrap();
+    cart.set_jev_score("craft", 3, 0.91).unwrap();
+    drop(cart);
+
+    // New corpus: B moved/reused id 0, A edited (must not absorb old A),
+    // C removed, note removed.
+    let new_items = vec![
+        raw_test_bead(
+            "doc_b",
+            "Doc B",
+            "Lead",
+            Some(1901),
+            "old://b",
+            "Original B",
+            "Original B passage",
+            "test",
+            unit(1),
+        ),
+        raw_test_bead(
+            "doc_a",
+            "Doc A",
+            "Lead",
+            Some(1900),
+            "old://a",
+            "Edited A",
+            "Edited A passage",
+            "test",
+            unit(5),
+        ),
+        raw_test_bead(
+            "doc_d",
+            "Doc D",
+            "Lead",
+            Some(1999),
+            "old://d",
+            "New D",
+            "Fresh D passage",
+            "test",
+            unit(6),
+        ),
+    ];
+    let rebuilt = rebuild_cartridge_preserving(&dir, &new_items, &[]).unwrap();
+    assert_eq!(rebuilt.data.len(), 6, "3 new + 3 preserved personal beads");
+    let engine = Engine::open(&dir).unwrap();
+    let poles = engine.poles_for("me");
+    assert_eq!(poles.len(), 4);
+    let by_full = |text: &str| -> usize {
+        engine
+            .data()
+            .beads
+            .iter()
+            .find(|b| b.full_text == text)
+            .expect(text)
+            .id
+    };
+    let old_a_id = by_full("Original A passage");
+    let old_b_id = by_full("Original B passage");
+    let old_c_id = by_full("Original C passage");
+    let note_id = by_full("my lived note");
+    let edited_a_id = by_full("Edited A passage");
+    assert_ne!(old_a_id, edited_a_id);
+    let find_pole = |id: usize| poles.iter().find(|p| p.bead_id == id).cloned();
+    assert_eq!(find_pole(old_a_id).unwrap().polarity, 1);
+    assert!((find_pole(old_a_id).unwrap().weight - 2.5).abs() < 1e-6);
+    assert_eq!(find_pole(old_b_id).unwrap().polarity, -1);
+    assert_eq!(find_pole(old_c_id).unwrap().polarity, -1);
+    assert_eq!(find_pole(note_id).unwrap().polarity, 1);
+    assert!(find_pole(edited_a_id).is_none(), "old pole must not bind edited A");
+    assert_vec_close(engine.data().vector(old_a_id), &unit(0), 1e-2);
+    assert_vec_close(engine.data().vector(note_id), &unit(4), 1e-2);
+
+    let lens = engine.lens("craft").unwrap();
+    assert_eq!(lens.rubric, "lived craft vs summary");
+    assert_eq!(lens.model, "jev-latest");
+    assert!((lens.scores[old_b_id] - 0.77).abs() < 1e-6);
+    assert!((lens.scores[note_id] - 0.91).abs() < 1e-6);
+    assert_eq!(lens.scores[edited_a_id], 0.0, "old lens score must not bind edited A");
+    assert_eq!(
+        engine.symbol("legacy_fn").unwrap().source.as_deref(),
+        Some("fn:legacy_fn(x) = @\"Doc A\"")
+    );
+    assert_eq!(
+        engine.symbol("freeze").unwrap().source.as_deref(),
+        Some(snap_src.as_str())
+    );
+
+    // Backup remains recoverable and contains the pre-reseed material.
+    let backups = std::fs::read_dir(dir.join("seed_backups"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.join("meta.sqlite").exists())
+        .collect::<Vec<_>>();
+    assert!(!backups.is_empty());
+    let backup_cart = Cartridge::open(&backups[0]).unwrap();
+    assert_eq!(backup_cart.data.len(), 4);
+    assert!(backup_cart
+        .data
+        .beads
+        .iter()
+        .any(|b| b.full_text == "Original A passage"));
+
+    // Repeated reseed preserves once and does not duplicate personal beads.
+    let rebuilt2 = rebuild_cartridge_preserving(&dir, &new_items, &[]).unwrap();
+    assert_eq!(rebuilt2.data.len(), 6);
+    for text in [
+        "Original A passage",
+        "Original C passage",
+        "my lived note",
+        "Edited A passage",
+    ] {
+        assert_eq!(
+            rebuilt2.data.beads.iter().filter(|b| b.full_text == text).count(),
+            1,
+            "repeated reseed duplicated {}",
+            text
+        );
+    }
+    drop(rebuilt2);
+    let engine2 = Engine::open(&dir).unwrap();
+    assert_eq!(engine2.poles_for("me").len(), 4);
+    let lens2 = engine2.lens("craft").unwrap();
+    assert!((lens2.scores[old_b_id] - 0.77).abs() < 1e-6);
+
+    // Interrupted rebuild leaves the live cartridge usable and unchanged.
+    let before_len = engine2.data().len();
+    let before_a = engine2
+        .data()
+        .beads
+        .iter()
+        .find(|b| b.full_text == "Original A passage")
+        .unwrap()
+        .id;
+    drop(engine2);
+    glas::interrupt::global_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+    let interrupted = rebuild_cartridge_preserving(&dir, &new_items, &[]);
+    glas::interrupt::global_flag().store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(interrupted.is_err());
+    let live = Cartridge::open(&dir).unwrap();
+    assert_eq!(live.data.len(), before_len);
+    assert_eq!(
+        live.data
+            .beads
+            .iter()
+            .find(|b| b.full_text == "Original A passage")
+            .unwrap()
+            .id,
+        before_a
+    );
+}
+
+fn pole_tuples(e: &Engine, sym: &str) -> Vec<(usize, i8, i64)> {
+    e.poles_for(sym)
+        .iter()
+        .map(|p| (p.bead_id, p.polarity, (p.weight * 1e6).round() as i64))
+        .collect()
+}
+
+fn card_signature(c: &Crystal) -> (String, i64, i64, Vec<(String, i64)>) {
+    let (kind, fit, coh) = match &c.outcome {
+        Outcome::Named { fit, coherence, .. } => ("named", *fit, *coherence),
+        Outcome::Unnamed { fit, coherence } => ("unnamed", *fit, *coherence),
+        Outcome::Empty { max_score } => ("empty", *max_score, 0.0),
+    };
+    (
+        kind.to_string(),
+        (fit * 1e6).round() as i64,
+        (coh * 1e6).round() as i64,
+        c.witnesses
+            .iter()
+            .map(|w| (w.doc_key.clone(), (w.score * 1e6).round() as i64))
+            .collect(),
+    )
+}
+
+#[test]
+fn integrity_replay_scope_declarations_and_persistent_state() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let me").unwrap();
+    engine.execute("me += @\"Alpha One\" * 2.5").unwrap();
+    let alpha_ids = engine.data().doc_bead_ids("alpha_1");
+    assert!(!alpha_ids.is_empty());
+    assert!(engine
+        .poles_for("me")
+        .iter()
+        .all(|p| alpha_ids.contains(&p.bead_id) && (p.weight - 2.5).abs() < 1e-6));
+
+    // Bare `let` preserves an existing symbol including weights and snapshot definition.
+    engine.execute("let me").unwrap();
+    assert!(engine
+        .poles_for("me")
+        .iter()
+        .all(|p| (p.weight - 2.5).abs() < 1e-6));
+    engine.execute("let frozen = @\"Alpha Two\"").unwrap();
+    let frozen_source = engine.symbol("frozen").unwrap().source.clone();
+    engine.execute("let frozen").unwrap();
+    assert_eq!(engine.symbol("frozen").unwrap().source, frozen_source);
+    let persistent_poles_before = pole_tuples(&engine, "me");
+    drop(engine);
+
+    let script = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        script.path(),
+        "let me\nme += @\"Alpha One\"\nme += @\"Alpha One\"\nme\n",
+    )
+    .unwrap();
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session
+        .handle_line(&format!(":load {}", script.path().display()), false)
+        .unwrap();
+    let first_card = card_signature(&eval_crystal(&mut session.engine, "me"));
+    assert!(first_card.1 <= 1_000_000, "fit must be bounded: {:?}", first_card);
+    assert_eq!(pole_tuples(&session.engine, "me"), persistent_poles_before);
+
+    // Replaying the same script from the same baseline must not feed the
+    // previous replay mutations back in.
+    session
+        .handle_line(&format!(":load {}", script.path().display()), false)
+        .unwrap();
+    let second_card = card_signature(&eval_crystal(&mut session.engine, "me"));
+    assert_eq!(first_card, second_card);
+
+    // Persistent DB is unchanged by replay.
+    let persisted = Engine::open(&dir).unwrap();
+    assert_eq!(pole_tuples(&persisted, "me"), persistent_poles_before);
+    assert_eq!(
+        persisted.cartridge.load_symbols().unwrap().len(),
+        2,
+        "only `me` and `frozen` should be persisted"
+    );
+
+    // Conflicting replay assignment stays in the overlay.
+    let conflict = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(conflict.path(), "let me = @\"Alpha Two\"\nme\n").unwrap();
+    session
+        .handle_line(&format!(":load {}", conflict.path().display()), false)
+        .unwrap();
+    assert_eq!(
+        session.engine.symbol("me").map(|s| s.kind_label()),
+        Some("snapshot")
+    );
+    let persisted2 = Engine::open(&dir).unwrap();
+    assert_eq!(pole_tuples(&persisted2, "me"), persistent_poles_before);
+    assert!(persisted2
+        .cartridge
+        .load_symbols()
+        .unwrap()
+        .iter()
+        .any(|s| s.name == "me" && s.expr_source.is_none()));
+
+    // Interrupted replay stops cleanly and leaves persistent data untouched.
+    let interrupt_script = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(interrupt_script.path(), "let me\nme += @\"Alpha Two\"\n").unwrap();
+    session
+        .engine
+        .interrupt_flag()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = session
+        .handle_line(
+            &format!(":load {}", interrupt_script.path().display()),
+            false,
+        )
+        .unwrap();
+    assert!(out.join("\n").contains("interrupted"));
+    assert_eq!(pole_tuples(&Engine::open(&dir).unwrap(), "me"), persistent_poles_before);
+}
+
+#[test]
+fn integrity_idempotent_weights_explicit_scale_and_validation() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let alpha_ids = engine.data().doc_bead_ids("alpha_1");
+    let alpha_count = alpha_ids.len();
+    engine.execute("let a").unwrap();
+    engine.execute("a += @\"Alpha One\"").unwrap();
+    assert_eq!(engine.poles_for("a").len(), alpha_count);
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| p.polarity == 1 && (p.weight - 1.0).abs() < 1e-6));
+
+    // Repeat unweighted attachment is a no-op.
+    engine.execute("a += @\"Alpha One\"").unwrap();
+    assert_eq!(engine.poles_for("a").len(), alpha_count);
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| (p.weight - 1.0).abs() < 1e-6));
+
+    // Explicit weight assigns, unweighted repeat preserves it, *1 resets it.
+    engine.execute("a += @\"Alpha One\" * 2.5").unwrap();
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| alpha_ids.contains(&p.bead_id) && (p.weight - 2.5).abs() < 1e-6));
+    engine.execute("a += @\"Alpha One\"").unwrap();
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| (p.weight - 2.5).abs() < 1e-6));
+    engine.execute("a += @\"Alpha One\" * 1").unwrap();
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| (p.weight - 1.0).abs() < 1e-6));
+
+    // Polarity switch flips every chunk of the document; both scalar orders work.
+    engine.execute("a -= @\"Alpha One\" * 1.5").unwrap();
+    assert_eq!(engine.poles_for("a").len(), alpha_count);
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| p.polarity == -1 && (p.weight - 1.5).abs() < 1e-6));
+    engine.execute("a += 0.5 * @\"Alpha One\"").unwrap();
+    assert_eq!(engine.poles_for("a").len(), alpha_count);
+    assert!(engine
+        .poles_for("a")
+        .iter()
+        .all(|p| p.polarity == 1 && (p.weight - 0.5).abs() < 1e-6));
+
+    // Invalid factors and overflow are rejected before mutation.
+    let before = pole_tuples(&engine, "a");
+    let huge = format!("1{}", "0".repeat(40));
+    for bad in [
+        "a += @\"Alpha One\" * 0".to_string(),
+        "a += @\"Alpha One\" * -2".to_string(),
+        format!("a += @\"Alpha One\" * {}", huge),
+        format!("a += @\"Alpha One\" * {} * {}", huge, huge),
+        "a += @\"Alpha One\" * @\"Beta One\"".to_string(),
+    ] {
+        assert!(engine.execute(&bad).is_err(), "expected error for {}", bad);
+        assert_eq!(pole_tuples(&engine, "a"), before);
+    }
+
+    // Nested/function/parenthesized scaling.
+    let c1 = eval_crystal(&mut engine, "@\"Alpha One\" * 2.5");
+    let c2 = eval_crystal(&mut engine, "2.5 * @\"Alpha One\"");
+    assert!((c1.core.outer_scale - 2.5).abs() < 1e-6);
+    assert!((c2.core.outer_scale - 2.5).abs() < 1e-6);
+    assert!(c1.fit() <= 1.0 && c2.fit() <= 1.0);
+    engine.execute("let f(x) = x * 2").unwrap();
+    let fcalled = eval_crystal(&mut engine, "f(@\"Alpha One\")");
+    assert!((fcalled.core.outer_scale - 2.0).abs() < 1e-6);
+    engine.execute("let g = 2 * (@\"Alpha One\" + @\"Beta One\")").unwrap();
+    let g = eval_crystal(&mut engine, "g");
+    assert!((g.core.outer_scale - 2.0).abs() < 1e-6);
+    assert_eq!(g.core.sum_operands.len(), 2);
+
+    engine.execute("let b").unwrap();
+    engine
+        .execute("b += (@\"Alpha One\" + @\"Beta One\") * 2.5")
+        .unwrap();
+    assert!(engine
+        .poles_for("b")
+        .iter()
+        .any(|p| (p.weight - 2.5).abs() < 1e-6 && p.weight <= 2.5));
+    assert_eq!(pole_tuples(&engine, "a"), before);
+    let expected = before.clone();
+    drop(engine);
+    let reopened = Engine::open(&dir).unwrap();
+    assert_eq!(pole_tuples(&reopened, "a"), expected);
+}
+
+#[test]
+fn integrity_bounded_balanced_addition_source_balance_and_partie() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    let ab = eval_crystal(&mut engine, "@\"Alpha One\" + @\"Beta Two\"");
+    let ba = eval_crystal(&mut engine, "@\"Beta Two\" + @\"Alpha One\"");
+    assert!(ab.fit() <= 1.0 && ba.fit() <= 1.0);
+    assert_eq!(card_signature(&ab), card_signature(&ba));
+
+    let a2b = eval_crystal(&mut engine, "2 * @\"Alpha One\" + @\"Beta Two\"");
+    let ab2 = eval_crystal(&mut engine, "@\"Alpha One\" + 2 * @\"Beta Two\"");
+    assert!(a2b.fit() <= 1.0 && ab2.fit() <= 1.0);
+    assert_ne!(
+        a2b.witnesses.first().map(|w| w.doc_key.clone()),
+        ab2.witnesses.first().map(|w| w.doc_key.clone()),
+        "2*A + B should favor A while A + 2*B favors B (or explicit factors differ in score/core)"
+    );
+
+    let doubled = eval_crystal(&mut engine, "2 * @\"Alpha One\" + 2 * @\"Beta Two\"");
+    let globally = eval_crystal(&mut engine, "2 * (@\"Alpha One\" + @\"Beta Two\")");
+    assert_eq!(card_signature(&ab), card_signature(&doubled));
+    assert_eq!(card_signature(&ab), card_signature(&globally));
+
+    // Legacy-weight 10+10+4+1 style symbol remains bounded and sum-sensitive.
+    engine.execute("let me").unwrap();
+    engine.execute("me += @\"Alpha One\" * 2").unwrap();
+    engine.execute("me += @\"Beta One\" * 2").unwrap();
+    engine.execute("me += @\"Gamma One\" * 2").unwrap();
+    engine.execute("me += @\"Delta Two\" * 2").unwrap();
+    let me = eval_crystal(&mut engine, "me");
+    assert!(me.fit() <= 1.0 && me.max_score <= 1.0);
+    let faith = eval_crystal(&mut engine, "me + @\"Alpha Two\"");
+    let chaos = eval_crystal(&mut engine, "me + @\"Beta Two\"");
+    let hesse = eval_crystal(&mut engine, "me + @\"Delta One\"");
+    for c in [&faith, &chaos, &hesse] {
+        assert!(c.fit().is_finite() && c.fit() <= 1.0);
+        assert!(c.max_score.is_finite() && c.max_score <= 1.0);
+    }
+    assert_ne!(card_signature(&faith), card_signature(&chaos));
+
+    // Repeated identical chunks from one source must not multiply influence.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dir2 = tmp2.path().join("balance");
+    let mut items = Vec::new();
+    add_doc(
+        &mut items,
+        "multi10",
+        "Multi Ten",
+        Some(2000),
+        vec![mixture(&[(0, 1.0)]); 10],
+    );
+    add_doc(
+        &mut items,
+        "multi1",
+        "Multi One",
+        Some(2001),
+        vec![mixture(&[(0, 1.0)])],
+    );
+    add_doc(
+        &mut items,
+        "other",
+        "Other",
+        Some(2002),
+        vec![mixture(&[(1, 1.0)]); 2],
+    );
+    for i in 2..8 {
+        add_doc(
+            &mut items,
+            &format!("fill_{}", i),
+            &format!("Fill {}", i),
+            Some(2010 + i as i32),
+            vec![unit(i)],
+        );
+    }
+    Cartridge::create(&dir2, &items, &[]).unwrap();
+    let mut e2 = Engine::open(&dir2).unwrap();
+    let ten = eval_crystal(&mut e2, "@\"Multi Ten\" + @\"Other\"");
+    let one = eval_crystal(&mut e2, "@\"Multi One\" + @\"Other\"");
+    assert_eq!(card_signature(&ten).1, card_signature(&one).1);
+    assert_eq!(card_signature(&ten).2, card_signature(&one).2);
+    let s10 = algebra::core_summary_centered(e2.data(), &ten.core).unwrap();
+    let s1 = algebra::core_summary_centered(e2.data(), &one.core).unwrap();
+    assert!((dot(&s10, &s1) - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn integrity_core_similarity_alias_dedup_and_solve_sensitivity() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    // Baseline scanned count for an equation whose constant document is excluded.
+    let baseline_scanned = match engine.execute("solve x = @\"Beta Two\"").unwrap() {
+        RunResult::Solved(r) => r.scanned,
+        other => panic!("expected solve, got {:?}", other),
+    };
+
+    // Exact whole-document alias is preferred symbol-side and consumes one slot.
+    engine.execute("let w = @\"Alpha One\"").unwrap();
+    let solved = match engine.execute("solve x = @\"Alpha One\"").unwrap() {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(solved.solutions[0].label, "w");
+    assert_eq!(solved.solutions[0].alias_doc.as_deref(), Some("alpha_1"));
+    let alias_scanned = match engine.execute("solve x = @\"Beta Two\"").unwrap() {
+        RunResult::Solved(r) => r.scanned,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(
+        alias_scanned, baseline_scanned,
+        "exact alias must replace rather than add a solve slot"
+    );
+
+    // Differently weighted non-alias symbol remains distinguishable.
+    engine.execute("let w2 = @\"Alpha One\" * 2").unwrap();
+    let weighted_scanned = match engine.execute("solve x = @\"Beta Two\"").unwrap() {
+        RunResult::Solved(r) => r.scanned,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(weighted_scanned, baseline_scanned + 1);
+    assert!(engine.symbol("w").is_some() && engine.symbol("w2").is_some());
+
+    // Core-aware similarity: zeta (name sorts last) has a core weighted toward
+    // Alpha One, while alpha balances Alpha One and Gamma One. Their visible
+    // witness cards can coincide, yet core evidence must rank zeta above alpha.
+    drop(engine);
+    let mut e3 = Engine::open(&dir).unwrap();
+    e3.execute("let alpha = @\"Alpha One\" + @\"Gamma One\"").unwrap();
+    e3.execute("let zeta = @\"Alpha One\" * 2 + @\"Gamma One\"").unwrap();
+    e3.execute("let target = @\"Alpha One\" * 2 + @\"Gamma One\"").unwrap();
+    let ca = eval_crystal(&mut e3, "alpha");
+    let cz = eval_crystal(&mut e3, "zeta");
+    let ct = eval_crystal(&mut e3, "target");
+    let sim_a = algebra::crystal_similarity(e3.data(), &ca, &ct);
+    let sim_z = algebra::crystal_similarity(e3.data(), &cz, &ct);
+    assert!(sim_z > sim_a, "core evidence should favor zeta: {} vs {}", sim_z, sim_a);
+    let report = match e3.execute("solve x = target").unwrap() {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(report.solutions[0].label, "zeta");
+    assert!(report.solutions[0].score > sim_a - 1e-6);
+
+    // Symmetry and exact-tie determinism: two twin documents with the same
+    // vector and different doc_key produce exactly equal solve scores.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dir2 = tmp2.path().join("twin");
+    let mut items = Vec::new();
+    add_doc(
+        &mut items,
+        "twin_a",
+        "Twin A",
+        Some(2000),
+        vec![mixture(&[(0, 1.0), (1, 1.0)])],
+    );
+    add_doc(
+        &mut items,
+        "twin_z",
+        "Twin Z",
+        Some(2001),
+        vec![mixture(&[(0, 1.0), (1, 1.0)])],
+    );
+    add_doc(
+        &mut items,
+        "query",
+        "Query",
+        Some(2002),
+        vec![mixture(&[(0, 1.0), (1, 1.0)])],
+    );
+    for i in 2..8 {
+        add_doc(
+            &mut items,
+            &format!("bg_{}", i),
+            &format!("BG {}", i),
+            Some(2010 + i as i32),
+            vec![unit(i)],
+        );
+    }
+    Cartridge::create(&dir2, &items, &[]).unwrap();
+    let mut e4 = Engine::open(&dir2).unwrap();
+    let rep = match e4.execute("solve x = @\"Query\"").unwrap() {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    let sa = rep.solutions.iter().find(|s| s.label == "twin_a");
+    let sz = rep.solutions.iter().find(|s| s.label == "twin_z");
+    if let (Some(a), Some(z)) = (sa, sz) {
+        assert_eq!(a.score.to_bits(), z.score.to_bits(), "twin docs should tie exactly");
+    }
+    let q = eval_crystal(&mut e4, "@\"Query\"");
+    let a = eval_crystal(&mut e4, "@\"Twin A\"");
+    let z = eval_crystal(&mut e4, "@\"Twin Z\"");
+    assert_eq!(
+        algebra::crystal_similarity(e4.data(), &a, &q).to_bits(),
+        algebra::crystal_similarity(e4.data(), &z, &q).to_bits()
+    );
+}

@@ -1,0 +1,1191 @@
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+
+use rustyline::error::ReadlineError;
+use rustyline::DefaultEditor;
+
+use crate::algebra::{
+    Crystal, LawMode, Outcome, ScoredBead, Value, COHERENCE_MIN, TAU_FLOOR,
+};
+use crate::cartridge::CartridgeData;
+use crate::engine::{Engine, RunResult, SolveReport, SymbolKind};
+use crate::{GlasError, Result};
+
+struct Paint {
+    color: bool,
+}
+
+impl Paint {
+    fn bold(&self, s: &str) -> String {
+        if self.color {
+            format!("\x1b[1m{}\x1b[0m", s)
+        } else {
+            s.to_string()
+        }
+    }
+    fn dim(&self, s: &str) -> String {
+        if self.color {
+            format!("\x1b[2m{}\x1b[0m", s)
+        } else {
+            s.to_string()
+        }
+    }
+}
+
+fn is_legacy_pragma(line: &str) -> bool {
+    matches!(
+        line.trim(),
+        "#! legacy-strings" | "# glas: legacy-strings" | "# legacy-strings"
+    )
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if cur.is_empty() {
+            cur.push_str(word);
+        } else if cur.len() + 1 + word.len() <= width {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(cur);
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn weight_label(w: f32) -> String {
+    if (w - 1.0).abs() < 1e-6 {
+        "w=1".to_string()
+    } else {
+        format!("w={}", w)
+    }
+}
+
+fn crystal_label(c: &Crystal) -> String {
+    match &c.outcome {
+        Outcome::Named { title, .. } => title.clone(),
+        Outcome::Unnamed { .. } => "unnamed".to_string(),
+        Outcome::Empty { .. } => "silence".to_string(),
+    }
+}
+
+pub fn render_value_lines(
+    value: &Value,
+    _data: &CartridgeData,
+    law: LawMode,
+    color: bool,
+) -> Vec<String> {
+    let p = Paint { color };
+    let mut lines = Vec::new();
+    match value {
+        Value::Crystal(c) => {
+            let header = if c.is_probe {
+                format!(
+                    "? boundary probe  [fit {:.2} · {}{}]",
+                    c.max_score,
+                    law.name(),
+                    if c.witnesses.is_empty() {
+                        " · none"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                match &c.outcome {
+                    Outcome::Named {
+                        title,
+                        fit,
+                        coherence,
+                    } => format!(
+                        "● {}  [fit {:.2} · coh {:.2} · {}]",
+                        title,
+                        fit,
+                        coherence,
+                        law.name()
+                    ),
+                    Outcome::Unnamed { fit, coherence } => format!(
+                        "◇ [unnamed crystal · fit {:.2} · coh {:.2} · {}]",
+                        fit,
+                        coherence,
+                        law.name()
+                    ),
+                    Outcome::Empty { max_score } => {
+                        if *max_score < TAU_FLOOR {
+                            format!(
+                                "∅ [silence · max {:.2} < {:.2} · {}]",
+                                max_score,
+                                TAU_FLOOR,
+                                law.name()
+                            )
+                        } else {
+                            format!(
+                                "∅ [silence · max {:.2} · coh < {:.2} · {}]",
+                                max_score,
+                                COHERENCE_MIN,
+                                law.name()
+                            )
+                        }
+                    }
+                }
+            };
+            lines.push(p.bold(&header));
+            // Up to 4 distinct-source witnesses (already doc_key-deduplicated).
+            for (i, w) in c.witnesses.iter().take(4).enumerate() {
+                let title = truncate(&w.title, 42);
+                let year = w
+                    .year
+                    .map(|y| format!(" ({})", y))
+                    .unwrap_or_default();
+                let snippet = truncate(&w.snippet, 64);
+                let line = format!(
+                    "  #{}  {}{}   {:.2}  \"{}\"",
+                    i + 1,
+                    title,
+                    year,
+                    w.score,
+                    snippet
+                );
+                lines.push(p.dim(&line));
+            }
+        }
+        Value::Rotor(r) => {
+            let header = format!(
+                "⟳ rotor  {} → {}  [{}]",
+                crystal_label(&r.from),
+                crystal_label(&r.to),
+                law.name()
+            );
+            lines.push(p.bold(&header));
+            for (i, w) in r.to.witnesses.iter().take(4).enumerate() {
+                let title = truncate(&w.title, 42);
+                let year = w
+                    .year
+                    .map(|y| format!(" ({})", y))
+                    .unwrap_or_default();
+                let snippet = truncate(&w.snippet, 64);
+                let line = format!(
+                    "  #{}  {}{}   {:.2}  \"{}\"",
+                    i + 1,
+                    title,
+                    year,
+                    w.score,
+                    snippet
+                );
+                lines.push(p.dim(&line));
+            }
+        }
+    }
+    lines
+}
+
+pub fn render_solve_lines(
+    report: &SolveReport,
+    _data: &CartridgeData,
+    law: LawMode,
+    color: bool,
+) -> Vec<String> {
+    let p = Paint { color };
+    let mut lines = Vec::new();
+    let eq = truncate(&report.equation, 72);
+    lines.push(p.bold(&format!(
+        "solve · {}  {}  [scanned {} · {}]",
+        report.kind,
+        eq,
+        report.scanned,
+        law.name()
+    )));
+    let label = if report.kind == "op-search" { "op" } else { "x" };
+    for (i, sol) in report.solutions.iter().take(4).enumerate() {
+        let title = match &sol.value {
+            Value::Crystal(c) => c
+                .witnesses
+                .first()
+                .map(|w| format!("  \"{}\"", truncate(&w.title, 40)))
+                .unwrap_or_default(),
+            Value::Rotor(r) => format!("  → {}", crystal_label(&r.to)),
+        };
+        let alias = sol
+            .alias_doc
+            .as_ref()
+            .map(|d| format!("  [@\"{}\"]", d))
+            .unwrap_or_default();
+        lines.push(p.dim(&format!(
+            "  #{}  {} = {}   {:.2}{}{}",
+            i + 1,
+            label,
+            sol.label,
+            sol.score,
+            alias,
+            title
+        )));
+    }
+    if let Some(win) = report.solutions.first() {
+        lines.push(p.dim(&format!(
+            "  _ = {}  (winning {})",
+            win.label, label
+        )));
+    }
+    lines
+}
+
+#[derive(Clone)]
+pub struct Node {
+    pub id: usize,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub line: String,
+    pub output: Vec<String>,
+    pub value: Option<Value>,
+    pub witnesses: Vec<ScoredBead>,
+    pub law: LawMode,
+    pub is_move: bool,
+}
+
+pub struct Session {
+    pub engine: Engine,
+    pub nodes: Vec<Node>,
+    pub current: usize,
+    pub quit: bool,
+}
+
+impl Session {
+    pub fn new(engine: Engine) -> Self {
+        let law = engine.law;
+        let root = Node {
+            id: 0,
+            parent: None,
+            children: Vec::new(),
+            line: "<root>".to_string(),
+            output: Vec::new(),
+            value: None,
+            witnesses: Vec::new(),
+            law,
+            is_move: false,
+        };
+        Session {
+            engine,
+            nodes: vec![root],
+            current: 0,
+            quit: false,
+        }
+    }
+
+    fn node_depth(&self, id: usize) -> usize {
+        let mut d = 0usize;
+        let mut cur = id;
+        while let Some(parent) = self.nodes[cur].parent {
+            d += 1;
+            cur = parent;
+        }
+        d
+    }
+
+    fn path_to_current(&self) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut cur = self.current;
+        loop {
+            path.push(cur);
+            match self.nodes[cur].parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    pub fn prompt(&self) -> String {
+        let path = self.path_to_current();
+        let moves = path
+            .iter()
+            .filter(|id| self.nodes[**id].is_move)
+            .count();
+        let next = moves + 1;
+        let mut letter = String::new();
+        let cur = &self.nodes[self.current];
+        if let Some(parent_id) = cur.parent {
+            let parent = &self.nodes[parent_id];
+            if let Some(pos) = parent.children.iter().position(|id| *id == self.current) {
+                if pos > 0 {
+                    letter.push((b'a' + pos as u8) as char);
+                }
+            }
+        }
+        format!("{:02}{}> ", next, letter)
+    }
+
+    fn push_node(
+        &mut self,
+        line: &str,
+        output: Vec<String>,
+        value: Option<Value>,
+        witnesses: Vec<ScoredBead>,
+        is_move: bool,
+    ) -> usize {
+        let parent = self.current;
+        let id = self.nodes.len();
+        let law = self.engine.law;
+        self.nodes[parent].children.push(id);
+        self.nodes.push(Node {
+            id,
+            parent: Some(parent),
+            children: Vec::new(),
+            line: line.to_string(),
+            output,
+            value,
+            witnesses,
+            law,
+            is_move,
+        });
+        self.current = id;
+        id
+    }
+
+    pub fn handle_line(&mut self, line: &str, color: bool) -> Result<Vec<String>> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Ok(Vec::new());
+        }
+        if trimmed.starts_with(':') {
+            return self.handle_command(trimmed, color);
+        }
+        let res = self.engine.execute(trimmed)?;
+        let witnesses = self.engine.last_witnesses().to_vec();
+        let law = self.engine.law;
+        match &res {
+            RunResult::Value(v) => {
+                let lines = render_value_lines(v, self.engine.data(), law, color);
+                self.push_node(trimmed, lines.clone(), Some(v.clone()), witnesses, true);
+                Ok(lines)
+            }
+            RunResult::Solved(report) => {
+                let lines = render_solve_lines(report, self.engine.data(), law, color);
+                self.push_node(
+                    trimmed,
+                    lines.clone(),
+                    Some(report.winner.clone()),
+                    witnesses,
+                    true,
+                );
+                Ok(lines)
+            }
+            RunResult::Defined { detail, .. } => {
+                let p = Paint { color };
+                let lines = vec![p.dim(&format!("✓ {}", detail))];
+                self.push_node(trimmed, lines.clone(), None, Vec::new(), false);
+                Ok(lines)
+            }
+            RunResult::Cultivated { detail, .. } => {
+                let p = Paint { color };
+                let lines = vec![p.dim(&format!("  {}", detail))];
+                self.push_node(trimmed, lines.clone(), None, Vec::new(), false);
+                Ok(lines)
+            }
+            RunResult::Empty => Ok(Vec::new()),
+        }
+    }
+
+    fn handle_command(&mut self, line: &str, color: bool) -> Result<Vec<String>> {
+        let p = Paint { color };
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("").trim();
+        match cmd {
+            ":legacy" => {
+                if arg.is_empty() {
+                    return Ok(vec![format!(
+                        "legacy string mode: {}",
+                        if self.engine.legacy_strings() { "on" } else { "off" }
+                    )]);
+                }
+                match arg.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => {
+                        self.engine.set_legacy_strings(true);
+                        Ok(vec!["legacy string mode → on (plain \"...\" = corpus title)".into()])
+                    }
+                    "off" | "false" | "0" => {
+                        self.engine.set_legacy_strings(false);
+                        Ok(vec!["legacy string mode → off (plain \"...\" = arbitrary text)".into()])
+                    }
+                    _ => Err(GlasError::msg("usage: :legacy [on|off]")),
+                }
+            }
+            ":law" => {
+                if arg.is_empty() {
+                    return Ok(vec![format!("law mode: {}", self.engine.law.name())]);
+                }
+                let law = LawMode::parse(arg).ok_or_else(|| {
+                    GlasError::msg(format!("unknown law '{}' (use glas or naive)", arg))
+                })?;
+                self.engine.set_law(law);
+                Ok(vec![format!("law mode → {}", law.name())])
+            }
+            ":open" => {
+                let n: usize = arg.parse().map_err(|_| {
+                    GlasError::msg("usage: :open <1..4>  (current position card witness)")
+                })?;
+                self.render_open_witness(n, color)
+            }
+            ":peek" => {
+                let peek = self.engine.last_peek().to_vec();
+                if peek.is_empty() {
+                    return Err(GlasError::msg(
+                        ":peek: no scored candidates for the last move yet",
+                    ));
+                }
+                let mut out = vec![p.bold(&format!(
+                    ":peek  top {} candidate(s)  [floor {:.2}]",
+                    peek.len().min(3),
+                    TAU_FLOOR
+                ))];
+                for (i, w) in peek.iter().take(3).enumerate() {
+                    let mark = if w.score >= TAU_FLOOR {
+                        "above floor"
+                    } else {
+                        "sub-threshold"
+                    };
+                    let year = w
+                        .year
+                        .map(|y| format!(" ({})", y))
+                        .unwrap_or_default();
+                    let line = format!(
+                        "  ~{}  {}{}   {:.3}  [{}]  \"{}\"",
+                        i + 1,
+                        truncate(&w.title, 42),
+                        year,
+                        w.score,
+                        mark,
+                        truncate(&w.snippet, 64)
+                    );
+                    out.push(p.dim(&line));
+                }
+                Ok(out)
+            }
+            ":unfold" => self.handle_unfold(arg, color),
+            ":symbols" => self.render_symbols(color),
+            ":tree" => Ok(self.render_tree(color)),
+            ":goto" => {
+                let id: usize = arg
+                    .parse()
+                    .map_err(|_| GlasError::msg("usage: :goto <node number>"))?;
+                if id >= self.nodes.len() {
+                    return Err(GlasError::msg(format!(
+                        "no tree node {} (nodes 0..{})",
+                        id,
+                        self.nodes.len().saturating_sub(1)
+                    )));
+                }
+                self.current = id;
+                let node = self.nodes[id].clone();
+                self.engine.set_law(node.law);
+                self.engine.restore_last(node.value.clone(), node.witnesses.clone());
+                let mut out = vec![format!("goto #{}  {}", id, node.line)];
+                out.extend(node.output.clone());
+                Ok(out)
+            }
+            ":back" => {
+                let cur = self.nodes[self.current].clone();
+                match cur.parent {
+                    None => Ok(vec![p.dim("already at the root")]),
+                    Some(parent) => {
+                        self.current = parent;
+                        let node = self.nodes[parent].clone();
+                        self.engine.set_law(node.law);
+                        self.engine.restore_last(node.value.clone(), node.witnesses.clone());
+                        Ok(vec![format!("← back to #{}  {}", parent, node.line)])
+                    }
+                }
+            }
+            ":save" => {
+                if arg.is_empty() {
+                    return Err(GlasError::msg("usage: :save <path.glas>"));
+                }
+                let path = Path::new(arg);
+                let mut lines = Vec::new();
+                let mut last_law: Option<LawMode> = None;
+                for id in self.path_to_current() {
+                    let node = &self.nodes[id];
+                    if node.id == 0 {
+                        continue;
+                    }
+                    if !node.is_move {
+                        // Definitions and pole cultivation replay before moves.
+                        lines.push(node.line.clone());
+                        continue;
+                    }
+                    if last_law != Some(node.law) {
+                        lines.push(format!(":law {}", node.law.name()));
+                        last_law = Some(node.law);
+                    }
+                    lines.push(node.line.clone());
+                }
+                if self.engine.legacy_strings() {
+                    lines.insert(0, "#! legacy-strings".to_string());
+                }
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(path, lines.join("\n") + "\n")?;
+                Ok(vec![format!(
+                    "saved {} move(s) to {}",
+                    lines.iter().filter(|l| !l.starts_with(':')).count(),
+                    path.display()
+                )])
+            }
+            ":load" => self.handle_load(arg, color),
+            ":lens" => {
+                let Some((name, rubric)) = arg.split_once('=') else {
+                    return Err(GlasError::msg(
+                        "usage: :lens <name> = <rubric description>",
+                    ));
+                };
+                let name = name.trim();
+                let rubric = rubric.trim();
+                let rubric = rubric
+                    .strip_prefix('"')
+                    .and_then(|r| r.strip_suffix('"'))
+                    .or_else(|| rubric.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+                    .unwrap_or(rubric);
+                if name.is_empty() || rubric.is_empty() {
+                    return Err(GlasError::msg(
+                        "usage: :lens <name> = <rubric description>",
+                    ));
+                }
+                let report = self.engine.compile_lens(name, rubric, None, 60, true)?;
+                let mut out = vec![format!(
+                    "lens {} compiled  [{} evaluated · {} cached · {} fetched · {}]",
+                    report.name,
+                    report.evaluated,
+                    report.cached,
+                    report.fetched,
+                    report.model
+                )];
+                let card = render_value_lines(
+                    &Value::Crystal(report.crystal.clone()),
+                    self.engine.data(),
+                    self.engine.law,
+                    color,
+                );
+                out.extend(card);
+                Ok(out)
+            }
+            ":solve" => {
+                if arg == "full" {
+                    self.engine.solve_full = true;
+                    Ok(vec!["solve pool → full scan".to_string()])
+                } else if arg == "default" || arg.is_empty() {
+                    self.engine.solve_full = false;
+                    Ok(vec![format!(
+                        "solve pool → {}",
+                        if self.engine.solve_full {
+                            "full scan"
+                        } else {
+                            "top-400 coarse"
+                        }
+                    )])
+                } else {
+                    Err(GlasError::msg("usage: :solve full | :solve default"))
+                }
+            }
+            ":help" | ":?" => Ok(vec![
+                "moves: A + B | A - B | A & B | A >> B | A : B | A >> links | A >> ~links".into(),
+                "       A @ 1960..1980 | @\"Title\" | \"arbitrary text\" | ?A | A >> ?".into(),
+                "       let x = ... | let live() = ... | f(x) = ... | let a | a += #1 | a -= _".into(),
+                "       a += @\"Title\" | a += \"personal note\" | a += X * 2.5 | bridge A, B | solve ...".into(),
+                "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
+                "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
+                "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
+                "     :lens <name> = <rubric> · :quit".into(),
+            ]),
+            ":quit" | ":q" | ":exit" => {
+                self.quit = true;
+                Ok(vec![p.dim("bye")])
+            }
+            other => Err(GlasError::msg(format!(
+                "unknown meta-command '{}' (try :help)",
+                other
+            ))),
+        }
+    }
+
+    fn handle_load(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
+        if arg.is_empty() {
+            return Err(GlasError::msg("usage: :load <path.glas>"));
+        }
+        let path = Path::new(arg);
+        let text = fs::read_to_string(path).map_err(|e| {
+            GlasError::msg(format!("failed to read {}: {}", path.display(), e))
+        })?;
+        if text.lines().any(is_legacy_pragma) {
+            self.engine.set_legacy_strings(true);
+        }
+        let p = Paint { color };
+        let snapshot = self.engine.snapshot_working_state();
+        self.engine.begin_replay_scope()?;
+        let mut streamed: Vec<String> = Vec::new();
+        let mut executed = 0usize;
+        let mut stopped: Option<String> = None;
+        for raw in text.lines() {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if self.engine.is_interrupted() || crate::interrupt::is_interrupted() {
+                stopped = Some("interrupted".to_string());
+                break;
+            }
+            let header = p.dim(&format!("{:02}> {}", executed + 1, t));
+            println!("{}", header);
+            let _ = io::stdout().flush();
+            streamed.push(header);
+            match self.handle_line(t, color) {
+                Ok(lines) => {
+                    for l in lines {
+                        println!("{}", l);
+                        let _ = io::stdout().flush();
+                        streamed.push(l);
+                    }
+                    executed += 1;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let line = if msg == "interrupted" {
+                        p.dim("interrupted")
+                    } else {
+                        format!("! {}", msg)
+                    };
+                    println!("{}", line);
+                    let _ = io::stdout().flush();
+                    streamed.push(line);
+                    self.engine.clear_interrupt();
+                    crate::interrupt::clear();
+                    stopped = Some(msg);
+                    break;
+                }
+            }
+            if self.quit {
+                break;
+            }
+        }
+        if stopped.is_some() && executed == 0 {
+            self.engine.restore_working_state(snapshot);
+        }
+        if let Some(reason) = &stopped {
+            if reason == "interrupted"
+                && !streamed
+                    .last()
+                    .map(|s| s.contains("interrupted"))
+                    .unwrap_or(false)
+            {
+                let line = p.dim("interrupted");
+                println!("{}", line);
+                let _ = io::stdout().flush();
+                streamed.push(line);
+            }
+            self.engine.clear_interrupt();
+            crate::interrupt::clear();
+        }
+        let summary = p.dim(&format!(
+            "replayed {} line(s) from {}{} · session scope (non-persistent; use :save)",
+            executed,
+            path.display(),
+            if stopped.is_some() { " (stopped)" } else { "" }
+        ));
+        println!("{}", summary);
+        let _ = io::stdout().flush();
+        streamed.push(summary);
+        Ok(streamed)
+    }
+
+    fn render_open_witness(&self, n: usize, color: bool) -> Result<Vec<String>> {
+        let p = Paint { color };
+        let witnesses = self.engine.last_witnesses();
+        if n == 0 || n > witnesses.len() {
+            return Err(GlasError::msg(format!(
+                ":open {}: current card has {} witness(es)",
+                n,
+                witnesses.len()
+            )));
+        }
+        let sb = &witnesses[n - 1];
+        let data = self.engine.data();
+        let b = data.bead(sb.bead_id);
+        let mut out = vec![p.bold(&format!(
+            "#{}  {}  [{}]",
+            n, b.title, b.doc_key
+        ))];
+        let year = b
+            .year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        out.push(format!(
+            "  {} · {} · score {:.2} · year {}",
+            b.section, b.source_url, sb.score, year
+        ));
+        out.push(format!("  snippet: {}", b.snippet));
+        out.push(p.dim("  full passage:"));
+        for l in wrap_text(&b.full_text, 100) {
+            out.push(format!("    {}", l));
+        }
+        let outs: Vec<String> = data
+            .out_links(sb.bead_id)
+            .iter()
+            .map(|l| format!("{} ({})", data.bead(l.to_id).title, l.kind))
+            .collect();
+        let ins: Vec<String> = data
+            .in_links(sb.bead_id)
+            .iter()
+            .map(|l| format!("{} ({})", data.bead(l.from_id).title, l.kind))
+            .collect();
+        out.push(format!(
+            "  → links: {}",
+            if outs.is_empty() {
+                "(none)".to_string()
+            } else {
+                outs.join(", ")
+            }
+        ));
+        out.push(format!(
+            "  ← ~links: {}",
+            if ins.is_empty() {
+                "(none)".to_string()
+            } else {
+                ins.join(", ")
+            }
+        ));
+        let mut poles = Vec::new();
+        for name in self.engine.symbol_names() {
+            for pole in self.engine.poles_for(&name) {
+                if pole.bead_id == sb.bead_id {
+                    poles.push(format!(
+                        "{}{} {}",
+                        name,
+                        if pole.polarity > 0 { "+" } else { "-" },
+                        weight_label(pole.weight)
+                    ));
+                }
+            }
+        }
+        out.push(format!(
+            "  poles: {}",
+            if poles.is_empty() {
+                "(none)".to_string()
+            } else {
+                poles.join(", ")
+            }
+        ));
+        Ok(out)
+    }
+
+    fn handle_unfold(&self, arg: &str, color: bool) -> Result<Vec<String>> {
+        let arg = arg.trim();
+        let arg = arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(arg);
+        if arg.is_empty() {
+            return Err(GlasError::msg(
+                "usage: :unfold <symbol|#witness|title>",
+            ));
+        }
+        let p = Paint { color };
+        let witness_idx = if let Some(rest) = arg.strip_prefix('#') {
+            rest.parse::<usize>().ok()
+        } else {
+            arg.parse::<usize>().ok()
+        };
+        if let Some(n) = witness_idx {
+            if n >= 1 && n <= self.engine.last_witnesses().len() {
+                return self.render_open_witness(n, color);
+            }
+        }
+        if let Some(sym) = self.engine.symbol(arg) {
+            let mut out = vec![p.bold(&format!(
+                "symbol {}  [{}]",
+                sym.name,
+                sym.kind_label()
+            ))];
+            match &sym.source {
+                Some(s) if s.starts_with("fn2:") || s.starts_with("fn:") => {
+                    let rest = s
+                        .strip_prefix("fn2:")
+                        .or_else(|| s.strip_prefix("fn:"))
+                        .unwrap_or(s);
+                    out.push(format!("  definition: {}", rest));
+                    if matches!(&sym.kind, SymbolKind::Function { live: true, .. }) {
+                        out.push(p.dim(
+                            "  live: re-evaluated on every use (dynamic 0-arg symbol)",
+                        ));
+                    }
+                }
+                Some(s) if s.starts_with("snap:") => {
+                    out.push(p.dim("  frozen snapshot: does not change with later pole edits"));
+                }
+                _ => {}
+            }
+            if let SymbolKind::Snapshot(core) = &sym.kind {
+                out.push(format!(
+                    "  frozen pos vectors: {} · neg vectors: {}",
+                    core.pos.len(),
+                    core.neg.len()
+                ));
+            }
+            let poles = self.engine.poles_for(arg);
+            if poles.is_empty() {
+                out.push(format!("  poles: (none)"));
+            } else {
+                out.push(format!("  poles ({}):", poles.len()));
+                let data = self.engine.data();
+                for pole in poles {
+                    if pole.bead_id < data.len() {
+                        let b = data.bead(pole.bead_id);
+                        let year = b
+                            .year
+                            .map(|y| format!(" ({})", y))
+                            .unwrap_or_default();
+                        out.push(format!(
+                            "    {} #{} {} {}  {}",
+                            if pole.polarity > 0 { "+" } else { "-" },
+                            pole.bead_id,
+                            b.title,
+                            year,
+                            weight_label(pole.weight)
+                        ));
+                        if !b.full_text.is_empty() {
+                            out.push(format!("       \"{}\"", truncate(&b.full_text, 110)));
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        if let Some(lens) = self.engine.lens(arg) {
+            let n = self.engine.data().len();
+            let scored = lens.scores.iter().filter(|s| **s > 0.0).count();
+            let mut out = vec![p.bold(&format!(
+                "lens {}  [{} · {}/{} scored]",
+                lens.name, lens.model, scored, n
+            ))];
+            out.push(format!("  rubric: {}", lens.rubric));
+            if let Some(crystal) = self.engine.lens_crystal(arg) {
+                out.extend(render_value_lines(
+                    &Value::Crystal(crystal),
+                    self.engine.data(),
+                    self.engine.law,
+                    color,
+                ));
+            }
+            return Ok(out);
+        }
+        if let Some(dk) = self.engine.data().resolve_title(arg) {
+            return self.render_doc_unfold(&dk, color);
+        }
+        Err(GlasError::msg(format!(
+            "nothing named '{}' to unfold (not a symbol, lens, witness, or title)",
+            arg
+        )))
+    }
+
+    fn render_doc_unfold(&self, doc_key: &str, color: bool) -> Result<Vec<String>> {
+        let p = Paint { color };
+        let data = self.engine.data();
+        let ids = data.doc_bead_ids(doc_key);
+        if ids.is_empty() {
+            return Err(GlasError::msg(format!("document '{}' has no beads", doc_key)));
+        }
+        let first = data.bead(ids[0]);
+        let mut out = vec![p.bold(&format!(
+            "{}  [{}]  · {} passage(s)",
+            first.title,
+            doc_key,
+            ids.len()
+        ))];
+        if let Some(c) = data.centroids.get(doc_key) {
+            let _ = c;
+        }
+        let year = first
+            .year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        out.push(format!(
+            "  year {} · source: {}",
+            year, first.source_url
+        ));
+        for (i, id) in ids.iter().take(8).enumerate() {
+            let b = data.bead(*id);
+            out.push(p.dim(&format!(
+                "  ── passage {} / {}  {}",
+                i + 1,
+                ids.len(),
+                b.section
+            )));
+            for l in wrap_text(&b.full_text, 100) {
+                out.push(format!("    {}", l));
+            }
+        }
+        if ids.len() > 8 {
+            out.push(p.dim(&format!("  … {} more passages", ids.len() - 8)));
+        }
+        let mut outs = Vec::new();
+        let mut ins = Vec::new();
+        for id in &ids {
+            for l in data.out_links(*id) {
+                outs.push(format!("{} ({})", data.bead(l.to_id).title, l.kind));
+            }
+            for l in data.in_links(*id) {
+                ins.push(format!("{} ({})", data.bead(l.from_id).title, l.kind));
+            }
+        }
+        outs.sort();
+        outs.dedup();
+        ins.sort();
+        ins.dedup();
+        out.push(format!(
+            "  → links: {}",
+            if outs.is_empty() {
+                "(none)".to_string()
+            } else {
+                outs.join(", ")
+            }
+        ));
+        out.push(format!(
+            "  ← ~links: {}",
+            if ins.is_empty() {
+                "(none)".to_string()
+            } else {
+                ins.join(", ")
+            }
+        ));
+        let mut poles = Vec::new();
+        for name in self.engine.symbol_names() {
+            for pole in self.engine.poles_for(&name) {
+                if ids.contains(&pole.bead_id) {
+                    poles.push(format!(
+                        "{}{} {}",
+                        name,
+                        if pole.polarity > 0 { "+" } else { "-" },
+                        weight_label(pole.weight)
+                    ));
+                }
+            }
+        }
+        out.push(format!(
+            "  poles: {}",
+            if poles.is_empty() {
+                "(none)".to_string()
+            } else {
+                poles.join(", ")
+            }
+        ));
+        Ok(out)
+    }
+
+    fn render_symbols(&self, color: bool) -> Result<Vec<String>> {
+        let p = Paint { color };
+        let names = self.engine.symbol_names();
+        let lens_names = self.engine.lens_names();
+        if names.is_empty() && lens_names.is_empty() {
+            return Ok(vec![p.dim("no symbols cultivated yet")]);
+        }
+        let mut out = vec![p.bold(&format!(
+            "symbols ({}) · lenses ({})",
+            names.len(),
+            lens_names.len()
+        ))];
+        for name in names {
+            if let Some(sym) = self.engine.symbol(&name) {
+                let poles = self.engine.poles_for(&name);
+                let pos = poles.iter().filter(|p| p.polarity > 0).count();
+                let neg = poles.iter().filter(|p| p.polarity < 0).count();
+                let detail = sym
+                    .source
+                    .as_deref()
+                    .map(|s| {
+                        if let Some(rest) = s
+                            .strip_prefix("fn2:")
+                            .or_else(|| s.strip_prefix("fn:"))
+                        {
+                            rest.to_string()
+                        } else if s.starts_with("snap:") {
+                            "frozen snapshot".to_string()
+                        } else {
+                            s.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "(bead poles only)".to_string());
+                out.push(format!(
+                    "  {:<16} {:<8} +{}/-{}  {}",
+                    name,
+                    sym.kind_label(),
+                    pos,
+                    neg,
+                    truncate(&detail, 60)
+                ));
+            }
+        }
+        for name in lens_names {
+            if let Some(lens) = self.engine.lens(&name) {
+                let scored = lens.scores.iter().filter(|s| **s > 0.0).count();
+                out.push(format!(
+                    "  {:<16} {:<8} {}/{} scored  {}",
+                    name,
+                    "lens",
+                    scored,
+                    self.engine.data().len(),
+                    truncate(&lens.rubric, 60)
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn render_tree(&self, color: bool) -> Vec<String> {
+        let p = Paint { color };
+        let mut out = vec![p.bold("move tree")];
+        for node in self.nodes.iter().skip(1) {
+            let depth = self.node_depth(node.id);
+            let indent = "  ".repeat(depth);
+            let mark = if node.id == self.current { "*" } else { " " };
+            let kind = if node.is_move { " " } else { "·" };
+            let mut variant = String::new();
+            if let Some(parent_id) = node.parent {
+                let parent = &self.nodes[parent_id];
+                if let Some(pos) = parent.children.iter().position(|id| *id == node.id) {
+                    if pos > 0 {
+                        variant.push((b'a' + pos as u8) as char);
+                    }
+                }
+            }
+            out.push(format!(
+                "{}{} #{:<3} {}{} {}",
+                mark,
+                kind,
+                node.id,
+                indent,
+                variant,
+                truncate(&node.line, 68)
+            ));
+        }
+        out
+    }
+}
+
+pub fn run_repl(engine: Engine) -> Result<()> {
+    let mut session = Session::new(engine);
+    crate::interrupt::install();
+    let color = io::stdout().is_terminal() && env::var("NO_COLOR").is_err();
+    let mut rl = DefaultEditor::new()
+        .map_err(|e| GlasError::msg(format!("failed to start line editor: {}", e)))?;
+    println!(
+        "glas — Glasperlenspiel {} cartridge: {} bead(s) · :help for moves",
+        session.engine.law.name(),
+        session.engine.data().len()
+    );
+    loop {
+        let prompt = session.prompt();
+        match rl.readline(&prompt) {
+            Ok(line) => {
+                if !line.trim().is_empty() {
+                    let _ = rl.add_history_entry(line.as_str());
+                }
+                session.engine.clear_interrupt();
+                crate::interrupt::clear();
+                let trimmed = line.trim();
+                let is_load = trimmed == ":load" || trimmed.starts_with(":load ");
+                match session.handle_line(&line, color) {
+                    Ok(lines) => {
+                        if !is_load {
+                            for l in lines {
+                                println!("{}", l);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg == "interrupted" {
+                            println!("interrupted");
+                        } else {
+                            println!("! {}", msg);
+                        }
+                        session.engine.clear_interrupt();
+                        crate::interrupt::clear();
+                    }
+                }
+                if session.quit {
+                    break;
+                }
+            }
+            Err(ReadlineError::Interrupted) => {
+                session.engine.clear_interrupt();
+                crate::interrupt::clear();
+                continue;
+            }
+            Err(ReadlineError::Eof) => break,
+            Err(e) => {
+                println!("! input error: {}", e);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run_play(file: &Path, engine: Engine, color: bool) -> Result<()> {
+    let text = fs::read_to_string(file).map_err(|e| {
+        GlasError::msg(format!("failed to read {}: {}", file.display(), e))
+    })?;
+    let mut engine = engine;
+    if text.lines().any(is_legacy_pragma) {
+        engine.set_legacy_strings(true);
+    }
+    engine.begin_replay_scope()?;
+    let mut session = Session::new(engine);
+    for (lineno, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        match session.handle_line(trimmed, color) {
+            Ok(lines) => {
+                if trimmed.starts_with(':') || !lines.is_empty() {
+                    if trimmed.starts_with(':') {
+                        println!("{}> {}", format!("{:02}", lineno + 1), trimmed);
+                    }
+                    for l in lines {
+                        println!("{}", l);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{}:{}: {}", file.display(), lineno + 1, e);
+                return Err(e);
+            }
+        }
+        if session.quit {
+            break;
+        }
+    }
+    Ok(())
+}

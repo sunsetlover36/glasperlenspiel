@@ -1,0 +1,26 @@
+# Build artifacts and local binaries
+/target/
+/glas
+
+# Live cartridges, caches, and local databases
+/cartridges/
+*.sqlite
+*.sqlite-*
+*.f16
+*.db
+
+# Local scratch, logs, backups
+.DS_Store
+*.log
+*.bak
+*.orig
+
+# Personal prompt and dialogue files (not source)
+*.txt
+*.md
+!README.md
+!SPEC.md
+prompts/
+glas-integrity-patch.md
+/0001.glas
+/0002.glas

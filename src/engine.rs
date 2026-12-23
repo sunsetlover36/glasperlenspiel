@@ -1,0 +1,2629 @@
+use std::collections::{BTreeSet, HashMap};
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rayon::prelude::*;
+
+use crate::algebra::{
+    self, Crystal, CrystalCore, LawMode, Outcome, Rotor, ScoredBead, Value, WeightedVec,
+};
+use crate::ast::{self, BinOp, Expr, SolveKind, Stmt};
+use crate::cartridge::{Cartridge, CartridgeData, NewBead, PoleRow};
+use crate::ingest::{self, LiteralEmbedding};
+use crate::jev;
+use crate::parser;
+use crate::{GlasError, Result};
+
+#[derive(Clone, Debug)]
+pub enum SymbolKind {
+    PolesOnly,
+    Snapshot(CrystalCore),
+    Function {
+        params: Vec<String>,
+        body: Expr,
+        live: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct SymbolDef {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LensDef {
+    pub name: String,
+    pub rubric: String,
+    pub model: String,
+    pub scores: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LensCompileReport {
+    pub name: String,
+    pub model: String,
+    pub evaluated: usize,
+    pub cached: usize,
+    pub fetched: usize,
+    pub crystal: Crystal,
+}
+
+impl SymbolDef {
+    pub fn kind_label(&self) -> &'static str {
+        match &self.kind {
+            SymbolKind::PolesOnly => "poles",
+            SymbolKind::Snapshot(_) => "snapshot",
+            SymbolKind::Function { live: true, .. } => "live()",
+            SymbolKind::Function { .. } => "fn",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SolveSolution {
+    pub label: String,
+    pub score: f32,
+    pub value: Value,
+    /// When a user symbol is an exact alias of a whole corpus document, this
+    /// carries the underlying doc_key without consuming a second solve slot.
+    pub alias_doc: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SolveReport {
+    pub kind: String,
+    pub equation: String,
+    pub solutions: Vec<SolveSolution>,
+    pub winner: Value,
+    pub scanned: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum RunResult {
+    Value(Value),
+    Defined { name: String, detail: String },
+    Cultivated { name: String, detail: String },
+    Solved(SolveReport),
+    Empty,
+}
+
+#[derive(Clone)]
+struct EvalCtx<'a> {
+    data: &'a CartridgeData,
+    law: LawMode,
+    symbols: &'a HashMap<String, SymbolDef>,
+    poles: &'a HashMap<String, Vec<PoleRow>>,
+    lenses: &'a HashMap<String, LensDef>,
+    literals: &'a HashMap<String, LiteralEmbedding>,
+    legacy_strings: bool,
+    last: Option<&'a Value>,
+    last_witnesses: &'a [ScoredBead],
+    const_docs: Option<&'a HashMap<String, Crystal>>,
+    locals: HashMap<String, Value>,
+    call_depth: usize,
+}
+
+#[derive(Clone)]
+struct Candidate {
+    label: String,
+    value: Value,
+    alias_doc: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct EngineStateSnapshot {
+    symbols: HashMap<String, SymbolDef>,
+    poles: HashMap<String, Vec<PoleRow>>,
+    lenses: HashMap<String, LensDef>,
+    literals: HashMap<String, LiteralEmbedding>,
+    last: Option<Value>,
+    last_witnesses: Vec<ScoredBead>,
+    overlay_active: bool,
+    overlay_data: Option<CartridgeData>,
+}
+
+pub struct Engine {
+    pub cartridge: Cartridge,
+    pub law: LawMode,
+    pub solve_full: bool,
+    symbols: HashMap<String, SymbolDef>,
+    poles: HashMap<String, Vec<PoleRow>>,
+    lenses: HashMap<String, LensDef>,
+    literals: HashMap<String, LiteralEmbedding>,
+    legacy_strings: bool,
+    last: Option<Value>,
+    last_witnesses: Vec<ScoredBead>,
+    interrupt: Arc<AtomicBool>,
+    overlay_active: bool,
+    overlay_data: Option<CartridgeData>,
+    pub move_count: usize,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+struct PreparedDocCentroid {
+    doc_key: String,
+    centered: Vec<f32>,
+    lead_id: usize,
+}
+
+fn prepare_doc_centroids(data: &CartridgeData) -> Vec<PreparedDocCentroid> {
+    let mean = &data.corpus_mean;
+    let mut out = Vec::with_capacity(data.centroid_order.len());
+    for dk in &data.centroid_order {
+        if let Some(doc) = data.centroids.get(dk) {
+            if let Some(&lead_id) = doc.bead_ids.first() {
+                let centered = algebra::center_and_normalize(&doc.vector, mean);
+                out.push(PreparedDocCentroid {
+                    doc_key: dk.clone(),
+                    centered,
+                    lead_id,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Fast lightweight candidate for `solve`: builds the exact doc core but
+/// derives witnesses from precomputed doc centroids rather than a full
+/// O(N * poles * dim) materialization per candidate.
+fn lightweight_doc_crystal(
+    data: &CartridgeData,
+    doc_key: &str,
+    docs: &[PreparedDocCentroid],
+) -> Crystal {
+    let core = algebra::doc_core(data, doc_key);
+    let dim = data.dim;
+    let cand_centered = docs
+        .iter()
+        .find(|d| d.doc_key == doc_key)
+        .map(|d| d.centered.clone())
+        .unwrap_or_else(|| match algebra::crystal_pos_centroid(&core) {
+            Some(v) => algebra::center_and_normalize(&v, &data.corpus_mean),
+            None => vec![0.0f32; dim],
+        });
+    let mut scored: Vec<(f32, usize)> = docs
+        .iter()
+        .map(|d| (algebra::dot(&cand_centered, &d.centered).max(0.0), d.lead_id))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let max_score = scored.first().map(|(s, _)| *s).unwrap_or(0.0);
+    let mut witnesses: Vec<ScoredBead> = Vec::new();
+    let mut seen_docs = std::collections::HashSet::new();
+    for (s, id) in scored {
+        if s < algebra::TAU_FLOOR {
+            break;
+        }
+        let b = data.bead(id);
+        if seen_docs.insert(b.doc_key.clone()) {
+            witnesses.push(ScoredBead {
+                bead_id: id,
+                doc_key: b.doc_key.clone(),
+                title: b.title.clone(),
+                year: b.year,
+                section: b.section.clone(),
+                score: s,
+                snippet: b.snippet.clone(),
+            });
+            if witnesses.len() >= algebra::WITNESS_LIMIT {
+                break;
+            }
+        }
+    }
+    let coh_n = witnesses.len().min(5);
+    let mut coherence = 0.0f32;
+    if coh_n >= 2 {
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for a in 0..coh_n {
+            for b in (a + 1)..coh_n {
+                sum += algebra::dot(data.vector(witnesses[a].bead_id), data.vector(witnesses[b].bead_id));
+                cnt += 1;
+            }
+        }
+        coherence = sum / cnt as f32;
+    }
+    let n_distinct = witnesses.len();
+    let outcome = if n_distinct == 0 || max_score < algebra::TAU_FLOOR {
+        Outcome::Empty { max_score }
+    } else if max_score >= algebra::TAU_NAMED
+        && n_distinct >= 2
+        && coherence >= algebra::COHERENCE_MIN
+    {
+        Outcome::Named {
+            title: witnesses
+                .first()
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| "crystal".to_string()),
+            fit: max_score,
+            coherence,
+        }
+    } else if n_distinct >= 2 && coherence >= algebra::COHERENCE_MIN {
+        Outcome::Unnamed {
+            fit: max_score,
+            coherence,
+        }
+    } else {
+        Outcome::Empty { max_score }
+    };
+    if matches!(outcome, Outcome::Empty { .. }) {
+        witnesses.clear();
+    }
+    let peek = witnesses.clone();
+    Crystal {
+        core,
+        witnesses,
+        outcome,
+        max_score,
+        override_scores: None,
+        peek,
+        is_probe: false,
+        from_lens: false,
+    }
+}
+
+fn collect_const_docs_walk(
+    symbols: &HashMap<String, SymbolDef>,
+    expr: &Expr,
+    doc_titles: &mut BTreeSet<String>,
+    idents: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Doc(s) => {
+            doc_titles.insert(s.clone());
+        }
+        Expr::Ident(name) => {
+            idents.insert(name.clone());
+            if let Some(SymbolDef {
+                kind: SymbolKind::Function { body, .. },
+                ..
+            }) = symbols.get(name)
+            {
+                if visited.insert(name.clone()) {
+                    collect_const_docs_walk(symbols, body, doc_titles, idents, visited);
+                }
+            }
+        }
+        Expr::Call { name, args } => {
+            for a in args {
+                collect_const_docs_walk(symbols, a, doc_titles, idents, visited);
+            }
+            if let Some(SymbolDef {
+                kind: SymbolKind::Function { body, .. },
+                ..
+            }) = symbols.get(name)
+            {
+                if visited.insert(name.clone()) {
+                    collect_const_docs_walk(symbols, body, doc_titles, idents, visited);
+                }
+            }
+        }
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            collect_const_docs_walk(symbols, e, doc_titles, idents, visited);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_const_docs_walk(symbols, lhs, doc_titles, idents, visited);
+            collect_const_docs_walk(symbols, rhs, doc_titles, idents, visited);
+        }
+        _ => {}
+    }
+}
+
+impl Engine {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let cartridge = Cartridge::open(dir)?;
+        Engine::new(cartridge)
+    }
+
+    fn load_persistent_state(
+        cartridge: &Cartridge,
+    ) -> Result<(
+        HashMap<String, SymbolDef>,
+        HashMap<String, Vec<PoleRow>>,
+        HashMap<String, LensDef>,
+    )> {
+        let mut symbols = HashMap::new();
+        for row in cartridge.load_symbols()? {
+            let kind = match row.expr_source.as_deref() {
+                None => SymbolKind::PolesOnly,
+                Some(s) if s.starts_with("snap:") => {
+                    let core: CrystalCore = serde_json::from_str(&s[5..]).map_err(|e| {
+                        GlasError::msg(format!("corrupt snapshot for symbol {}: {}", row.name, e))
+                    })?;
+                    SymbolKind::Snapshot(core)
+                }
+                Some(s) if s.starts_with("fn2:") || s.starts_with("fn:") => {
+                    let (legacy, rest) = if let Some(rest) = s.strip_prefix("fn2:") {
+                        (false, rest)
+                    } else {
+                        (true, &s[3..])
+                    };
+                    let (params_str, body_str) = rest.split_once(" = ").ok_or_else(|| {
+                        GlasError::msg(format!("corrupt function source for {}", row.name))
+                    })?;
+                    let params: Vec<String> = params_str
+                        .split(',')
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(|p| p.to_string())
+                        .collect();
+                    let parsed = parser::parse_expr_str(body_str)?;
+                    let body = if legacy {
+                        ast::legacy_strings_to_docs(parsed)
+                    } else {
+                        parsed
+                    };
+                    let live = params.is_empty();
+                    SymbolKind::Function { params, body, live }
+                }
+                Some(_) => SymbolKind::PolesOnly,
+            };
+            symbols.insert(
+                row.name.clone(),
+                SymbolDef {
+                    name: row.name,
+                    kind,
+                    source: row.expr_source,
+                },
+            );
+        }
+        let poles = cartridge.load_poles()?;
+        let n = cartridge.data.len();
+        let mut lenses: HashMap<String, LensDef> = HashMap::new();
+        for row in cartridge.load_jev_lenses()? {
+            let map = cartridge.load_jev_scores(&row.name)?;
+            let mut scores = vec![0.0f32; n];
+            for (id, prob) in map {
+                if id < n {
+                    scores[id] = prob;
+                }
+            }
+            lenses.insert(
+                row.name.clone(),
+                LensDef {
+                    name: row.name,
+                    rubric: row.rubric,
+                    model: row.model,
+                    scores,
+                },
+            );
+        }
+        Ok((symbols, poles, lenses))
+    }
+
+    pub fn new(cartridge: Cartridge) -> Result<Self> {
+        let (symbols, poles, lenses) = Self::load_persistent_state(&cartridge)?;
+        Ok(Engine {
+            cartridge,
+            law: LawMode::Glas,
+            solve_full: false,
+            symbols,
+            poles,
+            lenses,
+            literals: HashMap::new(),
+            legacy_strings: false,
+            last: None,
+            last_witnesses: Vec::new(),
+            interrupt: crate::interrupt::global_flag(),
+            overlay_active: false,
+            overlay_data: None,
+            move_count: 0,
+        })
+    }
+
+    pub fn data(&self) -> &CartridgeData {
+        self.overlay_data
+            .as_ref()
+            .unwrap_or(&self.cartridge.data)
+    }
+
+    pub fn is_replay_scope(&self) -> bool {
+        self.overlay_active
+    }
+
+    pub(crate) fn snapshot_working_state(&self) -> EngineStateSnapshot {
+        EngineStateSnapshot {
+            symbols: self.symbols.clone(),
+            poles: self.poles.clone(),
+            lenses: self.lenses.clone(),
+            literals: self.literals.clone(),
+            last: self.last.clone(),
+            last_witnesses: self.last_witnesses.clone(),
+            overlay_active: self.overlay_active,
+            overlay_data: self.overlay_data.clone(),
+        }
+    }
+
+    pub(crate) fn restore_working_state(&mut self, snapshot: EngineStateSnapshot) {
+        self.symbols = snapshot.symbols;
+        self.poles = snapshot.poles;
+        self.lenses = snapshot.lenses;
+        self.literals = snapshot.literals;
+        self.last = snapshot.last;
+        self.last_witnesses = snapshot.last_witnesses;
+        self.overlay_active = snapshot.overlay_active;
+        self.overlay_data = snapshot.overlay_data;
+    }
+
+    /// Start a fresh session-only replay scope from the persistent cartridge
+    /// state. Writes (definitions, cultivation, notes, lenses) go to memory
+    /// only and cannot mutate personal data. Repeated replays therefore start
+    /// from the same persistent baseline.
+    pub fn begin_replay_scope(&mut self) -> Result<()> {
+        let (symbols, poles, lenses) = Self::load_persistent_state(&self.cartridge)?;
+        self.symbols = symbols;
+        self.poles = poles;
+        self.lenses = lenses;
+        self.overlay_data = Some((*self.cartridge.data).clone());
+        self.overlay_active = true;
+        self.last = None;
+        self.last_witnesses.clear();
+        Ok(())
+    }
+
+    pub fn interrupt_flag(&self) -> Arc<AtomicBool> {
+        self.interrupt.clone()
+    }
+
+    pub fn set_interrupt_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.interrupt = flag;
+    }
+
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_interrupt(&self) {
+        self.interrupt.store(false, Ordering::Relaxed);
+    }
+
+    pub fn set_law(&mut self, law: LawMode) {
+        self.law = law;
+    }
+
+    pub fn set_legacy_strings(&mut self, enabled: bool) {
+        self.legacy_strings = enabled;
+    }
+
+    pub fn legacy_strings(&self) -> bool {
+        self.legacy_strings
+    }
+
+    pub fn last_value(&self) -> Option<&Value> {
+        self.last.as_ref()
+    }
+
+    pub fn last_witnesses(&self) -> &[ScoredBead] {
+        &self.last_witnesses
+    }
+
+    pub fn last_peek(&self) -> &[ScoredBead] {
+        match &self.last {
+            Some(Value::Crystal(c)) => &c.peek,
+            Some(Value::Rotor(r)) => &r.to.peek,
+            None => &[],
+        }
+    }
+
+    pub fn restore_last(&mut self, value: Option<Value>, witnesses: Vec<ScoredBead>) {
+        self.last = value;
+        self.last_witnesses = witnesses;
+    }
+
+    pub fn symbol_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.symbols.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn symbol(&self, name: &str) -> Option<&SymbolDef> {
+        self.symbols.get(name)
+    }
+
+    pub fn poles_for(&self, name: &str) -> &[PoleRow] {
+        self.poles
+            .get(name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn base_ctx(&self) -> EvalCtx<'_> {
+        EvalCtx {
+            data: self.data(),
+            law: self.law,
+            symbols: &self.symbols,
+            poles: &self.poles,
+            lenses: &self.lenses,
+            literals: &self.literals,
+            legacy_strings: self.legacy_strings,
+            last: self.last.as_ref(),
+            last_witnesses: &self.last_witnesses,
+            const_docs: None,
+            locals: HashMap::new(),
+            call_depth: 0,
+        }
+    }
+
+    pub fn eval_ast(&mut self, expr: &Expr) -> Result<Value> {
+        self.prepare_literals(&[expr], false)?;
+        let ctx = self.base_ctx();
+        eval_expr(&ctx, expr)
+    }
+
+    fn set_last_value(&mut self, value: Value) {
+        self.last_witnesses = value.witnesses().to_vec();
+        self.last = Some(value);
+    }
+
+    fn collect_literals_walk(
+        symbols: &HashMap<String, SymbolDef>,
+        expr: &Expr,
+        out: &mut Vec<String>,
+        seen_texts: &mut BTreeSet<String>,
+        visited_symbols: &mut BTreeSet<String>,
+    ) {
+        match expr {
+            Expr::Str(s) => {
+                if seen_texts.insert(s.clone()) {
+                    out.push(s.clone());
+                }
+            }
+            Expr::Call { name, args } => {
+                for a in args {
+                    Self::collect_literals_walk(symbols, a, out, seen_texts, visited_symbols);
+                }
+                if let Some(SymbolDef {
+                    kind: SymbolKind::Function { body, .. }, ..
+                }) = symbols.get(name)
+                {
+                    if visited_symbols.insert(name.clone()) {
+                        Self::collect_literals_walk(symbols, body, out, seen_texts, visited_symbols);
+                    }
+                }
+            }
+            Expr::Ident(name) => {
+                if let Some(SymbolDef {
+                    kind: SymbolKind::Function { body, .. }, ..
+                }) = symbols.get(name)
+                {
+                    if visited_symbols.insert(name.clone()) {
+                        Self::collect_literals_walk(symbols, body, out, seen_texts, visited_symbols);
+                    }
+                }
+            }
+            Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+                Self::collect_literals_walk(symbols, e, out, seen_texts, visited_symbols);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                Self::collect_literals_walk(symbols, lhs, out, seen_texts, visited_symbols);
+                Self::collect_literals_walk(symbols, rhs, out, seen_texts, visited_symbols);
+            }
+            _ => {}
+        }
+    }
+
+    fn prepare_literals(&mut self, roots: &[&Expr], include_all_functions: bool) -> Result<()> {
+        if self.legacy_strings {
+            return Ok(());
+        }
+        let mut texts: Vec<String> = Vec::new();
+        {
+            let mut seen_texts: BTreeSet<String> = BTreeSet::new();
+            let mut visited_symbols: BTreeSet<String> = BTreeSet::new();
+            for root in roots {
+                Self::collect_literals_walk(
+                    &self.symbols,
+                    root,
+                    &mut texts,
+                    &mut seen_texts,
+                    &mut visited_symbols,
+                );
+            }
+            if include_all_functions {
+                for name in self.symbol_names() {
+                    if visited_symbols.contains(&name) {
+                        continue;
+                    }
+                    if let Some(SymbolDef {
+                        kind: SymbolKind::Function { body, .. }, ..
+                    }) = self.symbols.get(&name)
+                    {
+                        visited_symbols.insert(name.clone());
+                        Self::collect_literals_walk(
+                            &self.symbols,
+                            body,
+                            &mut texts,
+                            &mut seen_texts,
+                            &mut visited_symbols,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut missing: Vec<String> = Vec::new();
+        let dim = self.data().dim;
+        for text in texts {
+            if self.literals.contains_key(&text) {
+                continue;
+            }
+            // A previously cultivated note bead already carries the vector.
+            let note_key = ingest::note_doc_key(&text);
+            let found = self
+                .data()
+                .beads
+                .iter()
+                .find(|b| b.doc_key == note_key)
+                .map(|b| (b.id, b.model.clone()));
+            if let Some((bead_id, model)) = found {
+                let vector = algebra::normalize(self.data().vector(bead_id)).to_vec();
+                self.literals.insert(
+                    text.clone(),
+                    LiteralEmbedding {
+                        text,
+                        vector,
+                        model,
+                        dim,
+                    },
+                );
+                continue;
+            }
+            missing.push(text);
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let model = self.data().model.clone();
+        let resolved = ingest::resolve_text_literals(
+            &self.cartridge.dir,
+            dim,
+            &model,
+            &missing,
+        )?;
+        for lit in resolved {
+            self.literals.insert(lit.text.clone(), lit);
+        }
+        Ok(())
+    }
+
+    pub fn execute(&mut self, line: &str) -> Result<RunResult> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Ok(RunResult::Empty);
+        }
+        let stmt = parser::parse_statement(trimmed)?;
+        self.execute_stmt(stmt)
+    }
+
+    fn execute_stmt(&mut self, stmt: Stmt) -> Result<RunResult> {
+        {
+            let (roots, all_functions): (Vec<&Expr>, bool) = match &stmt {
+                Stmt::Let { .. } | Stmt::LetEmpty { .. } => (Vec::new(), false),
+                Stmt::LetStatic { expr, .. } => (vec![expr], false),
+                Stmt::Cultivate { rhs, .. } => {
+                    if matches!(rhs, Expr::Str(_)) {
+                        (Vec::new(), false)
+                    } else {
+                        (vec![rhs], false)
+                    }
+                }
+                Stmt::Bridge { a, b } => (vec![a, b], false),
+                Stmt::Solve(kind) => {
+                    let mut roots = Vec::new();
+                    match kind {
+                        SolveKind::Equation { lhs, rhs } => {
+                            roots.push(lhs);
+                            roots.push(rhs);
+                        }
+                        SolveKind::Existence { lhs } => roots.push(lhs),
+                        SolveKind::OpSearch { a, b, c } => {
+                            roots.push(a);
+                            roots.push(b);
+                            roots.push(c);
+                        }
+                    }
+                    (roots, true)
+                }
+                Stmt::Expr(expr) => (vec![expr], false),
+            };
+            self.prepare_literals(&roots, all_functions)?;
+        }
+        match stmt {
+            Stmt::Let {
+                name,
+                params,
+                body,
+                is_live,
+            } => {
+                let source = format!(
+                    "{}{} = {}",
+                    if self.legacy_strings { "fn:" } else { "fn2:" },
+                    params.join(", "),
+                    body
+                );
+                if !self.overlay_active {
+                    let now = now_secs();
+                    self.cartridge.upsert_symbol(&name, Some(&source), now)?;
+                    self.cartridge.clear_poles(&name)?;
+                }
+                self.poles.remove(&name);
+                self.symbols.insert(
+                    name.clone(),
+                    SymbolDef {
+                        name: name.clone(),
+                        kind: SymbolKind::Function {
+                            params: params.clone(),
+                            body: body.clone(),
+                            live: is_live,
+                        },
+                        source: Some(source),
+                    },
+                );
+                Ok(RunResult::Defined {
+                    name: name.clone(),
+                    detail: format!("let {}({}) = {}", name, params.join(", "), body),
+                })
+            }
+            Stmt::LetStatic { name, expr } => {
+                let value = {
+                    let ctx = self.base_ctx();
+                    eval_expr(&ctx, &expr)?
+                };
+                let crystal = value
+                    .into_crystal()
+                    .map_err(|e| GlasError::msg(format!("let {}: {}", name, e)))?;
+                let core = crystal.core.clone();
+                let src = format!("snap:{}", serde_json::to_string(&core)?);
+                if !self.overlay_active {
+                    let now = now_secs();
+                    self.cartridge.upsert_symbol(&name, Some(&src), now)?;
+                    self.cartridge.clear_poles(&name)?;
+                }
+                self.poles.remove(&name);
+                self.symbols.insert(
+                    name.clone(),
+                    SymbolDef {
+                        name: name.clone(),
+                        kind: SymbolKind::Snapshot(core),
+                        source: Some(src),
+                    },
+                );
+                Ok(RunResult::Defined {
+                    name: name.clone(),
+                    detail: format!("let {} = {}", name, expr),
+                })
+            }
+            Stmt::LetEmpty { name } => {
+                if !self.symbols.contains_key(&name) {
+                    if !self.overlay_active {
+                        let now = now_secs();
+                        self.cartridge.ensure_symbol(&name, now)?;
+                    }
+                    self.symbols.insert(
+                        name.clone(),
+                        SymbolDef {
+                            name: name.clone(),
+                            kind: SymbolKind::PolesOnly,
+                            source: None,
+                        },
+                    );
+                    Ok(RunResult::Defined {
+                        name: name.clone(),
+                        detail: format!("let {}  (empty symbol)", name),
+                    })
+                } else {
+                    Ok(RunResult::Defined {
+                        name: name.clone(),
+                        detail: format!("let {}  (existing symbol kept)", name),
+                    })
+                }
+            }
+            Stmt::Cultivate { name, sign, rhs } => self.cultivate(&name, sign, &rhs),
+            Stmt::Bridge { a, b } => {
+                let (va, vb) = {
+                    let ctx = self.base_ctx();
+                    (eval_expr(&ctx, &a)?, eval_expr(&ctx, &b)?)
+                };
+                let ca = va.into_crystal().map_err(GlasError::msg)?;
+                let cb = vb.into_crystal().map_err(GlasError::msg)?;
+                let res = algebra::bridge(self.data(), &ca, &cb, self.law);
+                let value = Value::Crystal(res);
+                self.set_last_value(value.clone());
+                Ok(RunResult::Value(value))
+            }
+            Stmt::Solve(kind) => {
+                let report = self.run_solve(&kind)?;
+                self.last_witnesses = report.winner.witnesses().to_vec();
+                self.last = Some(report.winner.clone());
+                Ok(RunResult::Solved(report))
+            }
+            Stmt::Expr(expr) => {
+                let value = {
+                    let ctx = self.base_ctx();
+                    eval_expr(&ctx, &expr)?
+                };
+                self.set_last_value(value.clone());
+                Ok(RunResult::Value(value))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Symbol cultivation & calibrated Jev lenses
+    // ------------------------------------------------------------------
+
+    fn ensure_pole_symbol(&mut self, name: &str) -> Result<()> {
+        match self.symbols.get(name).map(|s| &s.kind) {
+            Some(SymbolKind::Function { .. }) => Err(GlasError::msg(format!(
+                "cannot cultivate {}: it is a function definition",
+                name
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                if !self.overlay_active {
+                    let now = now_secs();
+                    self.cartridge.ensure_symbol(name, now)?;
+                }
+                self.symbols.insert(
+                    name.to_string(),
+                    SymbolDef {
+                        name: name.to_string(),
+                        kind: SymbolKind::PolesOnly,
+                        source: None,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_pole_row(&mut self, name: &str, bead_id: usize) -> Result<()> {
+        if !self.overlay_active {
+            self.cartridge.delete_pole(name, bead_id)?;
+        }
+        if let Some(ps) = self.poles.get_mut(name) {
+            ps.retain(|p| p.bead_id != bead_id);
+        }
+        Ok(())
+    }
+
+    /// Attach one bead to a symbol. `desired`: `None` is unweighted membership
+    /// (new/repeated same-polarity is idempotent; non-unit weights preserved),
+    /// `Some(w)` is an explicit weight assignment (`X * 2.5`, `* 1` resets).
+    fn attach_pole(
+        &mut self,
+        name: &str,
+        bead_id: usize,
+        sign: i8,
+        desired: Option<f32>,
+    ) -> Result<f32> {
+        if bead_id >= self.data().len() {
+            return Err(GlasError::msg(format!(
+                "bead ${} does not exist (cartridge has {})",
+                bead_id,
+                self.data().len()
+            )));
+        }
+        if let Some(w) = desired {
+            if !w.is_finite() || w <= 0.0 {
+                return Err(GlasError::msg(format!(
+                    "invalid pole weight {}: weight must be finite and positive",
+                    w
+                )));
+            }
+        }
+        // Never let + and - simultaneously hold different chunks of the same
+        // document on one symbol: flip the whole document polarity at once.
+        let doc_key = self.data().bead(bead_id).doc_key.clone();
+        let opposite: Vec<usize> = self
+            .poles
+            .get(name)
+            .map(|ps| {
+                ps.iter()
+                    .filter(|p| {
+                        p.polarity != sign
+                            && p.bead_id < self.data().len()
+                            && self.data().bead(p.bead_id).doc_key == doc_key
+                    })
+                    .map(|p| p.bead_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in opposite {
+            self.remove_pole_row(name, id)?;
+        }
+        let old = self
+            .poles
+            .get(name)
+            .and_then(|ps| ps.iter().find(|p| p.bead_id == bead_id))
+            .cloned();
+        let weight = match (&old, desired) {
+            (Some(p), None) if p.polarity == sign => return Ok(p.weight),
+            (_, Some(w)) => w,
+            _ => 1.0,
+        };
+        if !self.overlay_active {
+            let now = now_secs();
+            self.cartridge
+                .set_pole(name, bead_id, sign, weight, now)?;
+        }
+        let entry = self.poles.entry(name.to_string()).or_default();
+        entry.retain(|p| p.bead_id != bead_id);
+        entry.push(PoleRow {
+            symbol: name.to_string(),
+            bead_id,
+            polarity: sign,
+            weight,
+        });
+        entry.sort_by_key(|p| p.bead_id);
+        Ok(weight)
+    }
+
+    fn append_note(&mut self, note: &str) -> Result<usize> {
+        let doc_key = ingest::note_doc_key(note);
+        // Duplicate prevention: identical text reuses the stable note bead.
+        if let Some(bead_id) = self
+            .data()
+            .beads
+            .iter()
+            .find(|b| b.doc_key == doc_key)
+            .map(|b| b.id)
+        {
+            return Ok(bead_id);
+        }
+        let dim = self.data().dim;
+        let model = self.data().model.clone();
+        let literal = if let Some(lit) = self.literals.get(note) {
+            lit.clone()
+        } else {
+            let mut resolved = ingest::resolve_text_literals(
+                &self.cartridge.dir,
+                dim,
+                &model,
+                &[note.to_string()],
+            )?;
+            let lit = resolved.remove(0);
+            self.literals.insert(note.to_string(), lit.clone());
+            lit
+        };
+        let title = ingest::note_title(note);
+        let snippet: String = note.chars().take(180).collect();
+        let source_url = format!("glas://{}", doc_key);
+        let bead_id = self.data().len();
+        let bead = NewBead {
+            doc_key: doc_key.clone(),
+            title,
+            section: "note".to_string(),
+            year: None,
+            source_url,
+            snippet,
+            full_text: note.to_string(),
+            model: literal.model,
+            vector: literal.vector,
+        };
+        if self.overlay_active {
+            let data = self
+                .overlay_data
+                .as_mut()
+                .ok_or_else(|| GlasError::msg("replay overlay data is missing"))?;
+            let id = data.append_bead_in_memory(bead)?;
+            let n = data.len();
+            for lens in self.lenses.values_mut() {
+                if lens.scores.len() < n {
+                    lens.scores.resize(n, 0.0);
+                }
+            }
+            return Ok(id);
+        }
+        self.cartridge.append_beads(&[bead], &[])?;
+        self.cartridge = Cartridge::open(&self.cartridge.dir)?;
+        let n = self.data().len();
+        for lens in self.lenses.values_mut() {
+            if lens.scores.len() < n {
+                lens.scores.resize(n, 0.0);
+            }
+        }
+        Ok(bead_id)
+    }
+
+    fn resolve_cultivation_doc(&self, query: &str) -> Option<String> {
+        let data = self.data();
+        let norm = query.trim().to_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        // 1. Exact title or doc_key match only.
+        let mut exact: Option<String> = None;
+        for b in &data.beads {
+            if b.title.to_lowercase() == norm || b.doc_key.to_lowercase() == norm {
+                match &exact {
+                    Some(dk) if dk <= &b.doc_key => {}
+                    _ => exact = Some(b.doc_key.clone()),
+                }
+            }
+        }
+        if exact.is_some() {
+            return exact;
+        }
+        // 2. Exact/prefix title (or doc_key) match only. This handles a
+        // missing closing parenthesis without fuzzy body/content matching.
+        let mut best: Option<(usize, String, String)> = None;
+        for b in &data.beads {
+            let title = b.title.to_lowercase();
+            let dk_lower = b.doc_key.to_lowercase();
+            let title_match = title.starts_with(&norm);
+            let dk_match = dk_lower.starts_with(&norm);
+            if !(title_match || dk_match) {
+                continue;
+            }
+            let diff = if title_match {
+                title.len().saturating_sub(norm.len())
+            } else {
+                dk_lower.len().saturating_sub(norm.len())
+            };
+            let title_cand = b.title.clone();
+            let dk_cand = b.doc_key.clone();
+            let better = match &best {
+                None => true,
+                Some((bd, bt, bdk)) => {
+                    diff < *bd || (diff == *bd && (&title_cand, &dk_cand) < (bt, bdk))
+                }
+            };
+            if better {
+                best = Some((diff, title_cand, dk_cand));
+            }
+        }
+        best.map(|(_, _, dk)| dk)
+    }
+
+    fn doc_cultivation_targets(&self, doc_key: &str, sign: i8, _label: &str) -> Result<Vec<(usize, i8, String, String)>> {
+        let data = self.data();
+        let doc = data.centroids.get(doc_key).ok_or_else(|| {
+            GlasError::msg(format!("no document matches '{}'", doc_key))
+        })?;
+        let mut ids = doc.bead_ids.clone();
+        ids.sort_unstable();
+        if ids.is_empty() {
+            return Err(GlasError::msg(format!(
+                "document {} has no beads to cultivate",
+                doc_key
+            )));
+        }
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let b = data.bead(id);
+                (id, sign, format!("@\"{}\"", b.title), b.title.clone())
+            })
+            .collect())
+    }
+
+    fn snapshot_vec_bead_ids(&self, doc_key: Option<&str>, vec: &[f32]) -> Vec<usize> {
+        let data = self.data();
+        let mut ids: Vec<usize> = Vec::new();
+        if let Some(dk) = doc_key {
+            for id in data.doc_bead_ids(dk) {
+                let d = algebra::dot(data.vector(id), vec);
+                if d > 1.0 - 1e-4 {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                if let Some(doc) = data.centroids.get(dk) {
+                    if let Some(&lead) = doc.bead_ids.first() {
+                        ids.push(lead);
+                    }
+                }
+            }
+        } else {
+            for i in 0..data.len() {
+                let d = algebra::dot(data.vector(i), vec);
+                if d > 1.0 - 1e-4 {
+                    ids.push(i);
+                    break;
+                }
+            }
+        }
+        ids
+    }
+
+    fn copy_symbol_explicit(
+        &self,
+        src: &SymbolDef,
+        sign: i8,
+        factor: Option<f32>,
+    ) -> Result<Vec<(usize, i8, String, String, Option<f32>)>> {
+        let data = self.data();
+        let mut targets: Vec<(usize, i8, String, String, Option<f32>)> = Vec::new();
+        let mut push = |id: usize, eff_sign: i8, label: &str, src_weight: f32| -> Result<()> {
+            if id < data.len() && !targets.iter().any(|(i, s, _, _, _)| *i == id && *s == eff_sign) {
+                let weight = match factor {
+                    Some(f) => crate::ast::checked_scale_product(src_weight, f)?,
+                    None => src_weight,
+                };
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(GlasError::msg(format!(
+                        "invalid copied pole weight {} for {}{}",
+                        weight, src.name, id
+                    )));
+                }
+                let b = data.bead(id);
+                targets.push((
+                    id,
+                    eff_sign,
+                    label.to_string(),
+                    b.title.clone(),
+                    Some(weight),
+                ));
+            }
+            Ok(())
+        };
+        match &src.kind {
+            SymbolKind::PolesOnly => {
+                if let Some(rows) = self.poles.get(&src.name) {
+                    for p in rows {
+                        if p.bead_id >= data.len() {
+                            continue;
+                        }
+                        let eff = sign * p.polarity;
+                        push(p.bead_id, eff, &src.name, p.weight)?;
+                    }
+                }
+            }
+            SymbolKind::Snapshot(core) => {
+                for w in &core.pos {
+                    let base_w = if w.weight.is_finite() && w.weight > 0.0 {
+                        w.weight
+                    } else {
+                        1.0
+                    };
+                    for id in self.snapshot_vec_bead_ids(w.doc_key.as_deref(), &w.vec) {
+                        push(id, sign, &src.name, base_w)?;
+                    }
+                }
+                for w in &core.neg {
+                    let base_w = if w.weight.is_finite() && w.weight > 0.0 {
+                        w.weight
+                    } else {
+                        1.0
+                    };
+                    for id in self.snapshot_vec_bead_ids(w.doc_key.as_deref(), &w.vec) {
+                        push(id, -sign, &src.name, base_w)?;
+                    }
+                }
+            }
+            SymbolKind::Function { .. } => {
+                return Err(GlasError::msg(format!(
+                    "cannot cultivate from function {}; call it with arguments first",
+                    src.name
+                )));
+            }
+        }
+        if targets.is_empty() {
+            return Err(GlasError::msg(format!(
+                "symbol {} has no explicit poles/core to copy",
+                src.name
+            )));
+        }
+        Ok(targets)
+    }
+
+    fn peel_scale<'a>(expr: &'a Expr) -> Result<(&'a Expr, Option<f32>)> {
+        let mut current = expr;
+        let mut factor: Option<f32> = None;
+        while let Expr::Scale { factor: f, expr: inner } = current {
+            let f = crate::ast::validate_scale_factor(*f as f64)?;
+            factor = Some(match factor {
+                Some(prev) => crate::ast::checked_scale_product(prev, f)?,
+                None => f,
+            });
+            current = inner;
+        }
+        Ok((current, factor))
+    }
+
+    fn cultivate(&mut self, name: &str, sign: i8, rhs: &Expr) -> Result<RunResult> {
+        // Validate explicit scaling before any symbol/pole/note mutation.
+        let (inner_rhs, explicit_factor) = Self::peel_scale(rhs)?;
+        self.ensure_pole_symbol(name)?;
+        let verb = if sign > 0 { "+=" } else { "-=" };
+        // (bead_id, effective polarity, reference label, title, desired weight)
+        // desired=None is idempotent unweighted membership; Some(w) is an
+        // explicit weight assignment.
+        let mut targets: Vec<(usize, i8, String, String, Option<f32>)> = Vec::new();
+
+        let direct_text_note: Option<String> = match inner_rhs {
+            // New syntax needs no prefix, but tolerate the old `text: ` prefix
+            // on direct cultivation so saved scripts keep working.
+            Expr::Str(s) if !self.legacy_strings => Some(
+                s.trim_start()
+                    .strip_prefix("text:")
+                    .map(|note| note.trim().to_string())
+                    .unwrap_or_else(|| s.clone()),
+            ),
+            Expr::Str(s) if self.legacy_strings => s
+                .trim_start()
+                .strip_prefix("text:")
+                .map(|note| note.trim().to_string()),
+            _ => None,
+        };
+
+        if let Some(note) = direct_text_note {
+            if note.trim().is_empty() {
+                return Err(GlasError::msg("empty text literal cannot be cultivated"));
+            }
+            let bead_id = self.append_note(&note)?;
+            let title = self.data().bead(bead_id).title.clone();
+            targets.push((
+                bead_id,
+                sign,
+                format!("\"{}\"", ingest::note_title(&note)),
+                title,
+                explicit_factor,
+            ));
+        } else {
+            match inner_rhs {
+                Expr::Doc(title) => {
+                    let dk = self.resolve_cultivation_doc(title).ok_or_else(|| {
+                        GlasError::msg(format!(
+                            "no corpus document matches @\"{0}\" (exact or title prefix required)",
+                            title
+                        ))
+                    })?;
+                    targets = self
+                        .doc_cultivation_targets(&dk, sign, title)?
+                        .into_iter()
+                        .map(|(id, s, l, t)| (id, s, l, t, explicit_factor))
+                        .collect();
+                }
+                Expr::Ident(ident) => {
+                    if let Some(sym) = self.symbols.get(ident).cloned() {
+                        targets = self.copy_symbol_explicit(&sym, sign, explicit_factor)?;
+                    } else if let Some(dk) = self.resolve_cultivation_doc(ident) {
+                        targets = self
+                            .doc_cultivation_targets(&dk, sign, ident)?
+                            .into_iter()
+                            .map(|(id, s, l, t)| (id, s, l, t, explicit_factor))
+                            .collect();
+                    } else if self.lenses.contains_key(ident) {
+                        let value = {
+                            let ctx = self.base_ctx();
+                            eval_expr(&ctx, inner_rhs)?
+                        };
+                        let crystal = value.into_crystal().map_err(|e| {
+                            GlasError::msg(format!("cultivation expression {}: {}", rhs, e))
+                        })?;
+                        for w in crystal.peek.iter().filter(|w| w.score > 0.0).take(4) {
+                            if !targets.iter().any(|(i, s, _, _, _)| *i == w.bead_id && *s == sign) {
+                                targets.push((
+                                    w.bead_id,
+                                    sign,
+                                    ident.clone(),
+                                    w.title.clone(),
+                                    explicit_factor,
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(GlasError::msg(format!(
+                            "unknown symbol or corpus document '{}'",
+                            ident
+                        )));
+                    }
+                }
+                Expr::WitnessRef(n) => {
+                    if *n == 0 || *n > self.last_witnesses.len() {
+                        return Err(GlasError::msg(format!(
+                            "witness #{} is not on the current position card (have {})",
+                            n,
+                            self.last_witnesses.len()
+                        )));
+                    }
+                    let sb = self.last_witnesses[*n - 1].clone();
+                    targets.push((
+                        sb.bead_id,
+                        sign,
+                        format!("#{}", n),
+                        sb.title,
+                        explicit_factor,
+                    ));
+                }
+                Expr::BeadRef(id) => {
+                    if *id >= self.data().len() {
+                        return Err(GlasError::msg(format!(
+                            "bead ${} does not exist (cartridge has {})",
+                            id,
+                            self.data().len()
+                        )));
+                    }
+                    let b = self.data().bead(*id);
+                    targets.push((
+                        *id,
+                        sign,
+                        format!("${}", id),
+                        b.title.clone(),
+                        explicit_factor,
+                    ));
+                }
+                Expr::Str(s) if self.legacy_strings => {
+                    // Legacy plain string that is not `text: ...`: resolve as
+                    // an exact/prefix corpus document, never fuzzy neighbors.
+                    let dk = self.resolve_cultivation_doc(s).ok_or_else(|| {
+                        GlasError::msg(format!(
+                            "legacy cultivation could not match corpus title \"{}\"",
+                            s
+                        ))
+                    })?;
+                    targets = self
+                        .doc_cultivation_targets(&dk, sign, s)?
+                        .into_iter()
+                        .map(|(id, ss, l, t)| (id, ss, l, t, explicit_factor))
+                        .collect();
+                }
+                _ => {
+                    let value = {
+                        let ctx = self.base_ctx();
+                        eval_expr(&ctx, inner_rhs)?
+                    };
+                    let crystal = value.into_crystal().map_err(|e| {
+                        GlasError::msg(format!("cultivation expression {}: {}", rhs, e))
+                    })?;
+                    let mut seen_ids: Vec<usize> = Vec::new();
+                    for w in crystal.witnesses.iter().filter(|w| w.score > 0.0).take(4) {
+                        if !seen_ids.contains(&w.bead_id) {
+                            seen_ids.push(w.bead_id);
+                            targets.push((
+                                w.bead_id,
+                                sign,
+                                format!("{}", inner_rhs),
+                                w.title.clone(),
+                                explicit_factor,
+                            ));
+                        }
+                    }
+                    if targets.is_empty() {
+                        // Fallback for single-source crystals whose witness list
+                        // is cleared by strict distinct-source outcome.
+                        let data = self.data();
+                        for p in crystal.core.pos.iter().take(6) {
+                            if let Some(dk) = &p.doc_key {
+                                if let Some(doc) = data.centroids.get(dk) {
+                                    if let Some(&lead) = doc.bead_ids.first() {
+                                        if !seen_ids.contains(&lead) {
+                                            seen_ids.push(lead);
+                                            let title = data.bead(lead).title.clone();
+                                            targets.push((
+                                                lead,
+                                                sign,
+                                                format!("{}", inner_rhs),
+                                                title,
+                                                explicit_factor,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if targets.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                    if targets.is_empty() {
+                        return Err(GlasError::msg(format!(
+                            "cultivation expression {} produced no positive witnesses or lead beads",
+                            inner_rhs
+                        )));
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Err(GlasError::msg("cultivation produced no beads"));
+        }
+        for (id, eff_sign, _, _, desired) in &targets {
+            self.attach_pole(name, *id, *eff_sign, *desired)?;
+        }
+        let detail = if targets.len() == 1 {
+            format!(
+                "{} {} {}{}  {}",
+                name,
+                verb,
+                targets[0].2,
+                match targets[0].4 {
+                    Some(w) => format!(" * {}", w),
+                    None => String::new(),
+                },
+                targets[0].3
+            )
+        } else {
+            let titles: Vec<String> = targets.iter().map(|(_, _, _, t, _)| t.clone()).collect();
+            format!(
+                "{} {} {} bead(s){}{}",
+                name,
+                verb,
+                targets.len(),
+                match explicit_factor {
+                    Some(w) => format!(" * {}", w),
+                    None => String::new(),
+                },
+                titles.join(", ")
+            )
+        };
+        Ok(RunResult::Cultivated {
+            name: name.to_string(),
+            detail,
+        })
+    }
+
+    pub fn lens_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.lenses.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn lens(&self, name: &str) -> Option<&LensDef> {
+        self.lenses.get(name)
+    }
+
+    pub fn lens_crystal(&self, name: &str) -> Option<Crystal> {
+        self.lenses
+            .get(name)
+            .map(|l| lens_crystal(self.data(), l, self.law))
+    }
+
+    fn rank_by_crystal(&self, crystal: &Crystal, limit: usize) -> Vec<usize> {
+        let data = self.data();
+        let n = data.len();
+        let mut ranked: Vec<(f32, usize)> = (0..n)
+            .filter(|&i| {
+                let dk = &data.beads[i].doc_key;
+                if !dk.starts_with("note:") {
+                    return true;
+                }
+                crystal
+                    .core
+                    .pos
+                    .iter()
+                    .chain(crystal.core.neg.iter())
+                    .any(|w| w.doc_key.as_deref() == Some(dk.as_str()))
+            })
+            .map(|i| (algebra::score_crystal_mode(crystal, data, i, self.law), i))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        ranked.into_iter().take(limit).map(|(_, i)| i).collect()
+    }
+
+    pub fn lens_candidates(
+        &mut self,
+        seed_expr: Option<&str>,
+        limit: usize,
+        around_last: bool,
+    ) -> Result<Vec<usize>> {
+        let n = self.data().len();
+        if n == 0 {
+            return Err(GlasError::msg("cannot compile a lens on an empty cartridge"));
+        }
+        let limit = limit.max(1).min(n);
+        if let Some(src) = seed_expr {
+            let trimmed = src.trim();
+            if !trimmed.is_empty() {
+                let expr = parser::parse_expr_str(trimmed)?;
+                let val = self.eval_ast(&expr)?;
+                let crystal = match val {
+                    Value::Crystal(c) => c,
+                    Value::Rotor(r) => r.to,
+                };
+                return Ok(self.rank_by_crystal(&crystal, limit));
+            }
+        }
+        if around_last {
+            if let Some(v) = &self.last {
+                let crystal = match v {
+                    Value::Crystal(c) => c.clone(),
+                    Value::Rotor(r) => r.to.clone(),
+                };
+                return Ok(self.rank_by_crystal(&crystal, limit));
+            }
+        }
+        // Diverse default: one lead bead per document first, then remaining chunks.
+        let data = self.data();
+        let mut ids: Vec<usize> = Vec::with_capacity(limit);
+        for dk in &data.centroid_order {
+            if dk.starts_with("note:") {
+                continue;
+            }
+            if let Some(doc) = data.centroids.get(dk) {
+                if let Some(&lead) = doc.bead_ids.first() {
+                    ids.push(lead);
+                    if ids.len() >= limit {
+                        return Ok(ids);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if ids.len() >= limit {
+                break;
+            }
+            if !ids.contains(&i) {
+                ids.push(i);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn compile_lens(
+        &mut self,
+        name: &str,
+        rubric: &str,
+        seed_expr: Option<&str>,
+        limit: usize,
+        around_last: bool,
+    ) -> Result<LensCompileReport> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(GlasError::msg("lens name cannot be empty"));
+        }
+        let rubric = rubric.trim();
+        if rubric.is_empty() {
+            return Err(GlasError::msg("lens rubric cannot be empty"));
+        }
+        let candidates = self.lens_candidates(seed_expr, limit, around_last)?;
+        let mut score_map: HashMap<usize, f32> = if self.overlay_active {
+            self.lenses
+                .get(name)
+                .map(|l| {
+                    l.scores
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| **s > 0.0)
+                        .map(|(i, s)| (i, *s))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.cartridge.load_jev_scores(name)?
+        };
+        let existing = score_map.clone();
+        let missing: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|id| !existing.contains_key(id))
+            .collect();
+        let cached = candidates.len().saturating_sub(missing.len());
+        let mut fetched = 0usize;
+        let mut model = self
+            .lenses
+            .get(name)
+            .map(|l| l.model.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(jev::model_from_env);
+
+        if !missing.is_empty() {
+            let client = jev::JevClient::from_env()?;
+            model = client.model.clone();
+            let data = self.data().clone();
+            let rubric_owned = rubric.to_string();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .map_err(|e| GlasError::msg(format!("failed to start Jev worker pool: {}", e)))?;
+            let results: Result<Vec<(usize, f32)>> = pool.install(|| {
+                missing
+                    .par_iter()
+                    .map(|&id| {
+                        let b = data.bead(id);
+                        let prob = client.score(&b.title, &b.full_text, &rubric_owned)?;
+                        Ok((id, prob))
+                    })
+                    .collect()
+            });
+            let results = results?;
+            for (id, prob) in &results {
+                score_map.insert(*id, *prob);
+                if !self.overlay_active {
+                    self.cartridge.set_jev_score(name, *id, *prob)?;
+                }
+            }
+            fetched = results.len();
+        }
+
+        if !self.overlay_active {
+            let now = now_secs();
+            self.cartridge
+                .upsert_jev_lens(name, rubric, &model, now)?;
+        }
+        let n = self.data().len();
+        let mut scores = vec![0.0f32; n];
+        for (id, prob) in score_map {
+            if id < n {
+                scores[id] = prob;
+            }
+        }
+        self.lenses.insert(
+            name.to_string(),
+            LensDef {
+                name: name.to_string(),
+                rubric: rubric.to_string(),
+                model: model.clone(),
+                scores,
+            },
+        );
+        let crystal = lens_crystal(
+            self.data(),
+            self.lenses.get(name).expect("lens just inserted"),
+            self.law,
+        );
+        self.set_last_value(Value::Crystal(crystal.clone()));
+        Ok(LensCompileReport {
+            name: name.to_string(),
+            model,
+            evaluated: candidates.len(),
+            cached,
+            fetched,
+            crystal,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Real execution-based solve
+    // ------------------------------------------------------------------
+
+    fn collect_exclusions(
+        &self,
+        exprs: &[&Expr],
+        fixed_point: bool,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut docs = BTreeSet::new();
+        let mut syms = BTreeSet::new();
+        if fixed_point {
+            return (docs, syms);
+        }
+        let mut idents = Vec::new();
+        let mut doc_refs = Vec::new();
+        let mut texts = Vec::new();
+        for e in exprs {
+            ast::collect_idents(e, &mut idents);
+            ast::collect_doc_refs(e, &mut doc_refs);
+            ast::collect_text_literals(e, &mut texts);
+        }
+        for name in idents {
+            if let Some(sym) = self.symbols.get(&name) {
+                syms.insert(name.clone());
+                match &sym.kind {
+                    SymbolKind::Snapshot(core) => {
+                        for p in &core.pos {
+                            if let Some(d) = &p.doc_key {
+                                docs.insert(d.clone());
+                            }
+                        }
+                        for n in &core.neg {
+                            if let Some(d) = &n.doc_key {
+                                docs.insert(d.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(dk) = self.data().resolve_title(&name) {
+                docs.insert(dk);
+            }
+        }
+        for s in doc_refs {
+            if let Some(dk) = self.data().resolve_title(&s) {
+                docs.insert(dk);
+            }
+        }
+        if self.legacy_strings {
+            for s in texts {
+                if let Some(dk) = self.data().resolve_title(&s) {
+                    docs.insert(dk);
+                }
+            }
+        } else {
+            // Arbitrary text never resolves a corpus title; avoid echoing an
+            // already-cultivated note with the exact literal text.
+            for s in texts {
+                docs.insert(ingest::note_doc_key(&s));
+            }
+        }
+        // Pole symbols reference beads; include their documents as constants.
+        for name in syms.clone() {
+            if let Some(ps) = self.poles.get(&name) {
+                for p in ps {
+                    if p.bead_id < self.data().len() {
+                        docs.insert(self.data().beads[p.bead_id].doc_key.clone());
+                    }
+                }
+            }
+        }
+        (docs, syms)
+    }
+
+    fn referenced_note_docs(&self, exprs: &[&Expr]) -> BTreeSet<String> {
+        let mut notes = BTreeSet::new();
+        let mut doc_refs = Vec::new();
+        let mut idents = Vec::new();
+        for e in exprs {
+            ast::collect_doc_refs(e, &mut doc_refs);
+            ast::collect_idents(e, &mut idents);
+        }
+        for s in doc_refs {
+            if let Some(dk) = self.data().resolve_title(&s) {
+                if dk.starts_with("note:") {
+                    notes.insert(dk);
+                }
+            }
+        }
+        for name in idents {
+            if let Some(sym) = self.symbols.get(&name) {
+                if let SymbolKind::Snapshot(core) = &sym.kind {
+                    for w in core.pos.iter().chain(core.neg.iter()) {
+                        if let Some(d) = &w.doc_key {
+                            if d.starts_with("note:") {
+                                notes.insert(d.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ps) = self.poles.get(&name) {
+                for p in ps {
+                    if p.bead_id < self.data().len() {
+                        let dk = &self.data().beads[p.bead_id].doc_key;
+                        if dk.starts_with("note:") {
+                            notes.insert(dk.clone());
+                        }
+                    }
+                }
+            }
+        }
+        notes
+    }
+
+    fn alias_doc_for_core(&self, core: &CrystalCore) -> Option<String> {
+        if !core.neg.is_empty()
+            || !core.guard.is_empty()
+            || core.year.is_some()
+            || !core.excluded_docs.is_empty()
+            || !core.sum_operands.is_empty()
+            || core.outer_scale != 1.0
+            || core.pos.is_empty()
+        {
+            return None;
+        }
+        let mut dk: Option<String> = None;
+        for w in &core.pos {
+            let d = w.doc_key.as_ref()?;
+            if let Some(existing) = &dk {
+                if existing != d {
+                    return None;
+                }
+            } else {
+                dk = Some(d.clone());
+            }
+        }
+        let dk = dk?;
+        let doc = algebra::doc_core(self.data(), &dk);
+        if algebra::cores_effectively_equal(core, &doc) {
+            Some(dk)
+        } else {
+            None
+        }
+    }
+
+    fn build_candidates(
+        &self,
+        kind: &SolveKind,
+    ) -> Result<(Vec<Candidate>, usize)> {
+        let (exprs, fixed): (Vec<&Expr>, bool) = match kind {
+            SolveKind::Equation { lhs, rhs } => {
+                let fixed = ast::contains_ident(lhs, "x") && ast::contains_ident(rhs, "x");
+                (vec![lhs, rhs], fixed)
+            }
+            SolveKind::Existence { lhs } => (vec![lhs], false),
+            SolveKind::OpSearch { .. } => return Ok((Vec::new(), 0)),
+        };
+        let (excl_docs, excl_syms) = self.collect_exclusions(&exprs, fixed);
+        let referenced_notes = self.referenced_note_docs(&exprs);
+
+        let mut symbol_candidates: Vec<Candidate> = Vec::new();
+        let mut seen_symbol_cores: Vec<(u64, CrystalCore)> = Vec::new();
+        let mut alias_docs: BTreeSet<String> = BTreeSet::new();
+        let mut names = self.symbol_names();
+        for name in names.drain(..) {
+            if let Some(sym) = self.symbols.get(&name) {
+                if let SymbolKind::Function { params, .. } = &sym.kind {
+                    if !params.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            if excl_syms.contains(&name) {
+                continue;
+            }
+            let expr = Expr::Ident(name.clone());
+            let ctx = self.base_ctx();
+            if let Ok(val) = eval_expr(&ctx, &expr) {
+                if let Value::Crystal(c) = &val {
+                    if c.core.pos.is_empty() && c.core.neg.is_empty() {
+                        continue;
+                    }
+                    let fp = algebra::core_fingerprint(&c.core);
+                    if seen_symbol_cores.iter().any(|(h, oc)| {
+                        *h == fp && algebra::cores_effectively_equal(&c.core, oc)
+                    }) {
+                        continue;
+                    }
+                    seen_symbol_cores.push((fp, c.core.clone()));
+                    let alias_doc = self.alias_doc_for_core(&c.core);
+                    if let Some(d) = &alias_doc {
+                        alias_docs.insert(d.clone());
+                    }
+                    symbol_candidates.push(Candidate {
+                        label: name,
+                        value: val,
+                        alias_doc,
+                    });
+                }
+            }
+        }
+
+        let data = self.data();
+        let mut doc_keys: Vec<String> = data
+            .centroid_order
+            .iter()
+            .filter(|dk| fixed || !excl_docs.contains(*dk))
+            .filter(|dk| !alias_docs.contains(*dk))
+            .filter(|dk| {
+                !dk.starts_with("note:") || referenced_notes.contains(*dk)
+            })
+            .cloned()
+            .collect();
+        // Deterministic order before coarse ranking and for exact score ties.
+        doc_keys.sort();
+        // Coarse affinity ranking when the pool is large.
+        if symbol_candidates.len() + doc_keys.len() > 400 && !self.solve_full {
+            let mut coarse = vec![0.0f32; data.dim];
+            let mut any = false;
+            for dk in &excl_docs {
+                if let Some(c) = data.centroids.get(dk) {
+                    for d in 0..data.dim {
+                        coarse[d] += c.vector[d];
+                    }
+                    any = true;
+                }
+            }
+            for c in &symbol_candidates {
+                if let Value::Crystal(cr) = &c.value {
+                    if let Some(cen) = cr.centroid() {
+                        for d in 0..data.dim.min(cen.len()) {
+                            coarse[d] += cen[d];
+                        }
+                        any = true;
+                    }
+                }
+            }
+            let coarse = if any {
+                algebra::normalize(&coarse)
+            } else {
+                coarse
+            };
+            let mut ranked: Vec<(f32, String)> = doc_keys
+                .into_iter()
+                .map(|dk| {
+                    let score = data
+                        .centroids
+                        .get(&dk)
+                        .map(|c| algebra::dot(&c.vector, &coarse))
+                        .unwrap_or(0.0);
+                    (score, dk)
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let capacity = 400usize.saturating_sub(symbol_candidates.len());
+            doc_keys = ranked.into_iter().take(capacity).map(|(_, dk)| dk).collect();
+        }
+
+        let mut candidates = symbol_candidates;
+        let law = self.law;
+        let doc_candidates: Vec<Candidate> = if law == LawMode::Glas {
+            let prepared = prepare_doc_centroids(data);
+            doc_keys
+                .into_par_iter()
+                .map(|dk| {
+                    let crystal = lightweight_doc_crystal(data, &dk, &prepared);
+                    Candidate {
+                        label: dk,
+                        value: Value::Crystal(crystal),
+                        alias_doc: None,
+                    }
+                })
+                .collect()
+        } else {
+            doc_keys
+                .into_par_iter()
+                .map(|dk| {
+                    let crystal = algebra::doc_crystal(data, &dk, law);
+                    Candidate {
+                        label: dk,
+                        value: Value::Crystal(crystal),
+                        alias_doc: None,
+                    }
+                })
+                .collect()
+        };
+        candidates.extend(doc_candidates);
+        let scanned = candidates.len();
+        Ok((candidates, scanned))
+    }
+
+    fn run_solve(&mut self, kind: &SolveKind) -> Result<SolveReport> {
+        let equation = match kind {
+            SolveKind::Equation { lhs, rhs } => format!("{} = {}", lhs, rhs),
+            SolveKind::Existence { lhs } => format!("{} != ∅", lhs),
+            SolveKind::OpSearch { a, b, c } => format!("{} ?op {} = {}", a, b, c),
+        };
+        let kind_name = match kind {
+            SolveKind::Equation { .. } => "equation",
+            SolveKind::Existence { .. } => "existence",
+            SolveKind::OpSearch { .. } => "op-search",
+        };
+
+        if let SolveKind::OpSearch { a, b, c } = kind {
+            let base = self.base_ctx();
+            let c_val = eval_expr(&base, c)?;
+            let c_crystal = c_val
+                .into_crystal()
+                .map_err(|_| GlasError::msg("solve ?op: right-hand side must be a crystal"))?;
+            let mut sols: Vec<SolveSolution> = Vec::new();
+            let ops = [
+                ("+", BinOp::Add),
+                ("-", BinOp::Sub),
+                ("&", BinOp::And),
+                (">>", BinOp::Shuffle),
+                (":", BinOp::Rotor),
+            ];
+            for (label, op) in ops {
+                let expr = Expr::Binary {
+                    op,
+                    lhs: Box::new(a.clone()),
+                    rhs: Box::new(b.clone()),
+                };
+                if let Ok(val) = eval_expr(&base, &expr) {
+                    let score = match &val {
+                        Value::Crystal(cr) => {
+                            algebra::crystal_similarity(base.data, cr, &c_crystal)
+                        }
+                        Value::Rotor(r) => {
+                            algebra::crystal_similarity(base.data, &r.to, &c_crystal)
+                        }
+                    };
+                    sols.push(SolveSolution {
+                        label: label.to_string(),
+                        score,
+                        value: val,
+                        alias_doc: None,
+                    });
+                }
+            }
+            if sols.is_empty() {
+                return Err(GlasError::msg("solve ?op found no valid operator evaluations"));
+            }
+            sols.sort_by(|x, y| {
+                y.score
+                    .partial_cmp(&x.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let winner = sols[0].value.clone();
+            return Ok(SolveReport {
+                kind: kind_name.to_string(),
+                equation,
+                solutions: sols,
+                winner,
+                scanned: 5,
+            });
+        }
+
+        let (candidates, scanned) = self.build_candidates(kind)?;
+        if candidates.is_empty() {
+            return Err(GlasError::msg("solve: no candidate crystals in cartridge"));
+        }
+        if self.is_interrupted() {
+            return Err(GlasError::msg("interrupted"));
+        }
+
+        // Materialize every constant document expression once, not once per
+        // candidate inside the parallel solver.
+        let mut const_docs: HashMap<String, Crystal> = HashMap::new();
+        {
+            let mut doc_titles = BTreeSet::new();
+            let mut idents = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            match kind {
+                SolveKind::Equation { lhs, rhs } => {
+                    collect_const_docs_walk(
+                        &self.symbols,
+                        lhs,
+                        &mut doc_titles,
+                        &mut idents,
+                        &mut visited,
+                    );
+                    collect_const_docs_walk(
+                        &self.symbols,
+                        rhs,
+                        &mut doc_titles,
+                        &mut idents,
+                        &mut visited,
+                    );
+                }
+                SolveKind::Existence { lhs } => {
+                    collect_const_docs_walk(
+                        &self.symbols,
+                        lhs,
+                        &mut doc_titles,
+                        &mut idents,
+                        &mut visited,
+                    );
+                }
+                SolveKind::OpSearch { .. } => {}
+            }
+            for title in doc_titles {
+                if let Some(dk) = self.data().resolve_title(&title) {
+                    if !const_docs.contains_key(&dk) {
+                        let crystal =
+                            algebra::doc_crystal(self.data(), &dk, self.law);
+                        const_docs.insert(dk, crystal);
+                    }
+                }
+            }
+            for name in idents {
+                if name == "x"
+                    || self.symbols.contains_key(&name)
+                    || self.lenses.contains_key(&name)
+                {
+                    continue;
+                }
+                if let Some(dk) = self.data().resolve_title(&name) {
+                    if !const_docs.contains_key(&dk) {
+                        let crystal =
+                            algebra::doc_crystal(self.data(), &dk, self.law);
+                        const_docs.insert(dk, crystal);
+                    }
+                }
+            }
+        }
+
+        let data = self.data().clone();
+        let flag = self.interrupt.clone();
+        let start = Instant::now();
+        let show_progress = io::stderr().is_terminal() || scanned > 50;
+        let progress_visible = AtomicBool::new(false);
+        let done = AtomicUsize::new(0);
+        let report_progress = |done_now: usize| {
+            if show_progress && start.elapsed() >= Duration::from_millis(250) {
+                if !progress_visible.load(Ordering::Relaxed)
+                    || done_now % 16 == 0
+                    || done_now == scanned
+                {
+                    progress_visible.store(true, Ordering::Relaxed);
+                    let mut err = io::stderr();
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2Ksolving [{}/{}]...",
+                        done_now, scanned
+                    );
+                    let _ = err.flush();
+                }
+            }
+        };
+        let solutions: Vec<SolveSolution> = {
+            let base = EvalCtx {
+                data: &data,
+                law: self.law,
+                symbols: &self.symbols,
+                poles: &self.poles,
+                lenses: &self.lenses,
+                literals: &self.literals,
+                legacy_strings: self.legacy_strings,
+                last: self.last.as_ref(),
+                last_witnesses: &self.last_witnesses,
+                const_docs: Some(&const_docs),
+                locals: HashMap::new(),
+                call_depth: 0,
+            };
+            let results: Vec<(usize, SolveSolution)> = match kind {
+                SolveKind::Equation { lhs, rhs } => candidates
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(|(idx, cand)| {
+                        if flag.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let mut ctx = base.clone();
+                        ctx.locals.insert("x".to_string(), cand.value.clone());
+                        ctx.call_depth += 1;
+                        let lhs_val = eval_expr(&ctx, lhs).ok()?;
+                        let lhs_c = match lhs_val {
+                            Value::Crystal(c) => c,
+                            _ => return None,
+                        };
+                        if lhs_c.is_empty() {
+                            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            report_progress(d);
+                            return None;
+                        }
+                        let rhs_val = eval_expr(&ctx, rhs).ok()?;
+                        let rhs_c = match rhs_val {
+                            Value::Crystal(c) => c,
+                            _ => return None,
+                        };
+                        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        report_progress(d);
+                        if rhs_c.is_empty() || flag.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let score = algebra::crystal_similarity(base.data, &lhs_c, &rhs_c);
+                        Some((
+                            idx,
+                            SolveSolution {
+                                label: cand.label.clone(),
+                                score,
+                                value: cand.value.clone(),
+                                alias_doc: cand.alias_doc.clone(),
+                            },
+                        ))
+                    })
+                    .collect(),
+                SolveKind::Existence { lhs } => candidates
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(|(idx, cand)| {
+                        if flag.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let mut ctx = base.clone();
+                        ctx.locals.insert("x".to_string(), cand.value.clone());
+                        ctx.call_depth += 1;
+                        let lhs_val = eval_expr(&ctx, lhs).ok()?;
+                        let lhs_c = match lhs_val {
+                            Value::Crystal(c) => c,
+                            _ => return None,
+                        };
+                        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        report_progress(d);
+                        if lhs_c.is_empty() || flag.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let mut score = lhs_c.fit() * lhs_c.coherence();
+                        if matches!(lhs, Expr::Ident(s) if s == "x") {
+                            score *= 0.01;
+                        }
+                        Some((
+                            idx,
+                            SolveSolution {
+                                label: cand.label.clone(),
+                                score,
+                                value: cand.value.clone(),
+                                alias_doc: cand.alias_doc.clone(),
+                            },
+                        ))
+                    })
+                    .collect(),
+                SolveKind::OpSearch { .. } => unreachable!(),
+            };
+            if progress_visible.swap(false, Ordering::Relaxed) {
+                let mut err = io::stderr();
+                let _ = write!(err, "\r\x1b[2K");
+                let _ = err.flush();
+            }
+            if flag.load(Ordering::Relaxed) {
+                return Err(GlasError::msg("interrupted"));
+            }
+            let mut results = results;
+            results.sort_by(|a, b| {
+                b.1.score
+                    .partial_cmp(&a.1.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            results
+                .into_iter()
+                .take(12)
+                .map(|(_, s)| s)
+                .collect()
+        };
+
+        if solutions.is_empty() {
+            return Err(GlasError::msg(format!(
+                "solve found no solution: {}",
+                equation
+            )));
+        }
+        let winner = solutions[0].value.clone();
+        Ok(SolveReport {
+            kind: kind_name.to_string(),
+            equation,
+            solutions,
+            winner,
+            scanned,
+        })
+    }
+}
+
+// ----------------------------------------------------------------------
+// Evaluator
+// ----------------------------------------------------------------------
+
+fn expect_crystal(v: Value, what: &str) -> Result<Crystal> {
+    v.into_crystal()
+        .map_err(|e| GlasError::msg(format!("{}: {}", what, e)))
+}
+
+fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
+    match expr {
+        Expr::Ident(name) => eval_ident(ctx, name),
+        Expr::Doc(s) => {
+            if let Some(dk) = ctx.data.resolve_title(s) {
+                if let Some(c) = ctx.const_docs.and_then(|m| m.get(&dk)) {
+                    return Ok(Value::Crystal(c.clone()));
+                }
+                Ok(Value::Crystal(algebra::doc_crystal(ctx.data, &dk, ctx.law)))
+            } else {
+                Err(GlasError::msg(format!(
+                    "no bead/document matches title '{}'",
+                    s
+                )))
+            }
+        }
+        Expr::Str(s) => {
+            if ctx.legacy_strings {
+                if let Some(dk) = ctx.data.resolve_title(s) {
+                    return Ok(Value::Crystal(algebra::doc_crystal(ctx.data, &dk, ctx.law)));
+                }
+                return Err(GlasError::msg(format!(
+                    "no bead/document matches title '{}'",
+                    s
+                )));
+            }
+            let lit = ctx.literals.get(s).ok_or_else(|| {
+                GlasError::msg(format!(
+                    "text literal \"{}\" was not materialized before evaluation (internal pre-materialization error)",
+                    ingest::note_title(s)
+                ))
+            })?;
+            let mut core = CrystalCore::default();
+            core.pos.push(WeightedVec {
+                vec: algebra::normalize(&lit.vector),
+                weight: 1.0,
+                doc_key: None,
+            });
+            // Avoid echoing an already-cultivated note of the exact same text.
+            core.excluded_docs.insert(ingest::note_doc_key(s));
+            Ok(Value::Crystal(algebra::materialize_core(
+                ctx.data, &core, ctx.law,
+            )))
+        }
+        Expr::Number(n) => Err(GlasError::msg(format!(
+            "{} is a number, not a first-class value (use it with @ for time)",
+            n
+        ))),
+        Expr::Underscore => ctx
+            .last
+            .cloned()
+            .ok_or_else(|| GlasError::msg("`_` has no previous position yet")),
+        Expr::WitnessRef(n) => {
+            if *n == 0 || *n > ctx.last_witnesses.len() {
+                return Err(GlasError::msg(format!(
+                    "witness #{} is not available",
+                    n
+                )));
+            }
+            let id = ctx.last_witnesses[*n - 1].bead_id;
+            Ok(Value::Crystal(algebra::bead_crystal(ctx.data, id, ctx.law)))
+        }
+        Expr::BeadRef(id) => {
+            if *id >= ctx.data.len() {
+                return Err(GlasError::msg(format!(
+                    "bead ${} does not exist (cartridge has {})",
+                    id,
+                    ctx.data.len()
+                )));
+            }
+            Ok(Value::Crystal(algebra::bead_crystal(ctx.data, *id, ctx.law)))
+        }
+        Expr::EmptySet => Ok(Value::Crystal(algebra::empty_crystal(ctx.data, ctx.law))),
+        Expr::QuestionMark => Err(GlasError::msg(
+            "unexpected '?' (use ?A for a probe or A >> ? for distant search)",
+        )),
+        Expr::Call { name, args } => eval_call(ctx, name, args),
+        Expr::Probe(inner) => {
+            let v = eval_expr(ctx, inner)?;
+            let c = expect_crystal(v, "probe")?;
+            Ok(Value::Crystal(algebra::probe(ctx.data, &c, ctx.law)))
+        }
+        Expr::TimeFilter { target, lo, hi } => {
+            let v = eval_expr(ctx, target)?;
+            let c = expect_crystal(v, "time filter")?;
+            Ok(Value::Crystal(algebra::time_filter(
+                ctx.data, &c, *lo, *hi, ctx.law,
+            )))
+        }
+        Expr::Scale { factor, expr } => {
+            let f = crate::ast::validate_scale_factor(*factor as f64)?;
+            let v = eval_expr(ctx, expr)?;
+            let mut c = expect_crystal(v, "scale")?;
+            let scale = crate::ast::checked_scale_product(c.core.outer_scale, f)?;
+            c.core.outer_scale = scale;
+            Ok(Value::Crystal(c))
+        }
+        Expr::Binary { op, lhs, rhs } => eval_binary(ctx, *op, lhs, rhs),
+    }
+}
+
+fn eval_ident(ctx: &EvalCtx<'_>, name: &str) -> Result<Value> {
+    if let Some(v) = ctx.locals.get(name) {
+        return Ok(v.clone());
+    }
+    if let Some(sym) = ctx.symbols.get(name) {
+        return eval_symbol(ctx, sym);
+    }
+    if let Some(lens) = ctx.lenses.get(name) {
+        return Ok(Value::Crystal(lens_crystal(ctx.data, lens, ctx.law)));
+    }
+    if let Some(dk) = ctx.data.resolve_title(name) {
+        if let Some(c) = ctx.const_docs.and_then(|m| m.get(&dk)) {
+            return Ok(Value::Crystal(c.clone()));
+        }
+        return Ok(Value::Crystal(algebra::doc_crystal(
+            ctx.data, &dk, ctx.law,
+        )));
+    }
+    Err(GlasError::msg(format!(
+        "unknown symbol or title '{}'",
+        name
+    )))
+}
+
+/// Build the offline Crystal view of a Jev-calibrated lens.
+/// Cached probabilities are the bead resonance weights (override scores).
+pub fn lens_crystal(data: &CartridgeData, lens: &LensDef, mode: LawMode) -> Crystal {
+    let n = data.len();
+    let mut scores = vec![0.0f32; n];
+    for (i, p) in lens.scores.iter().enumerate().take(n) {
+        scores[i] = p.clamp(0.0, 1.0);
+    }
+    let mut picks: Vec<(f32, usize)> = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s >= algebra::TAU_FLOOR)
+        .map(|(i, s)| (*s, i))
+        .collect();
+    picks.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut core = CrystalCore::default();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (_s, id) in picks {
+        let dk = data.beads[id].doc_key.clone();
+        if seen.insert(dk.clone()) {
+            core.pos.push(WeightedVec {
+                vec: data.vector(id).to_vec(),
+                weight: 1.0,
+                doc_key: Some(dk),
+            });
+            if seen.len() >= 6 {
+                break;
+            }
+        }
+    }
+    let mut crystal = algebra::materialize(data, &core, mode, Some(&scores), false);
+    crystal.from_lens = true;
+    crystal
+}
+
+fn eval_symbol(ctx: &EvalCtx<'_>, sym: &SymbolDef) -> Result<Value> {
+    match &sym.kind {
+        SymbolKind::PolesOnly | SymbolKind::Snapshot(_) => {
+            let mut core = match &sym.kind {
+                SymbolKind::Snapshot(c) => c.clone(),
+                _ => CrystalCore::default(),
+            };
+            if let Some(ps) = ctx.poles.get(&sym.name) {
+                for p in ps {
+                    if p.bead_id < ctx.data.len() {
+                        let b = ctx.data.bead(p.bead_id);
+                        let w = WeightedVec {
+                            vec: ctx.data.vector(p.bead_id).to_vec(),
+                            weight: p.weight,
+                            doc_key: Some(b.doc_key.clone()),
+                        };
+                        if p.polarity > 0 {
+                            core.pos.push(w);
+                        } else {
+                            core.neg.push(w);
+                        }
+                    }
+                }
+            }
+            Ok(Value::Crystal(algebra::materialize_core(
+                ctx.data, &core, ctx.law,
+            )))
+        }
+        SymbolKind::Function {
+            params,
+            body,
+            live,
+        } => {
+            if params.is_empty() && *live {
+                if ctx.call_depth >= 32 {
+                    return Err(GlasError::msg(format!(
+                        "recursion limit reached evaluating {}",
+                        sym.name
+                    )));
+                }
+                let mut next = ctx.clone();
+                next.call_depth += 1;
+                eval_expr(&next, body)
+            } else {
+                Err(GlasError::msg(format!(
+                    "function {} expects {} argument(s); call it as {}(...)",
+                    sym.name,
+                    params.len(),
+                    sym.name
+                )))
+            }
+        }
+    }
+}
+
+fn eval_call(ctx: &EvalCtx<'_>, name: &str, args: &[Expr]) -> Result<Value> {
+    let sym = ctx
+        .symbols
+        .get(name)
+        .ok_or_else(|| GlasError::msg(format!("unknown function '{}'", name)))?;
+    match &sym.kind {
+        SymbolKind::Function { params, body, .. } => {
+            if params.len() != args.len() {
+                return Err(GlasError::msg(format!(
+                    "{} expects {} argument(s), got {}",
+                    name,
+                    params.len(),
+                    args.len()
+                )));
+            }
+            if ctx.call_depth >= 32 {
+                return Err(GlasError::msg(format!(
+                    "recursion limit reached calling {}",
+                    name
+                )));
+            }
+            let mut next = ctx.clone();
+            next.call_depth += 1;
+            for (p, a) in params.iter().zip(args.iter()) {
+                let v = eval_expr(ctx, a)?;
+                next.locals.insert(p.clone(), v);
+            }
+            eval_expr(&next, body)
+        }
+        _ => Err(GlasError::msg(format!(
+            "'{}' is a symbol, not a function",
+            name
+        ))),
+    }
+}
+
+fn eval_binary(ctx: &EvalCtx<'_>, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Value> {
+    match op {
+        BinOp::Desugar => {
+            let l = eval_expr(ctx, lhs)?;
+            let rc = expect_crystal(eval_expr(ctx, rhs)?, ":: right side")?;
+            match l {
+                Value::Rotor(rotor) => algebra::shuffle_value(
+                    ctx.data,
+                    &Value::Crystal(rc),
+                    &Value::Rotor(rotor),
+                    ctx.law,
+                ),
+                _ => Err(GlasError::msg(
+                    "`::` expects a rotor (A : B) on the left and a crystal C on the right",
+                )),
+            }
+        }
+        BinOp::Rotor => {
+            let a = expect_crystal(eval_expr(ctx, lhs)?, "rotor source")?;
+            if matches!(rhs, Expr::QuestionMark) {
+                return Err(GlasError::msg(
+                    "rotor target '?' is only valid in A : B :: C : ? form",
+                ));
+            }
+            let b = expect_crystal(eval_expr(ctx, rhs)?, "rotor target")?;
+            let a_hat = a
+                .pos_centroid()
+                .or_else(|| a.centroid())
+                .unwrap_or_default();
+            let b_hat = b
+                .pos_centroid()
+                .or_else(|| b.centroid())
+                .unwrap_or_default();
+            let mut delta = vec![0.0f32; b_hat.len()];
+            if !a_hat.is_empty() && a_hat.len() == b_hat.len() {
+                let proj = algebra::dot(&b_hat, &a_hat);
+                for i in 0..delta.len() {
+                    delta[i] = b_hat[i] - proj * a_hat[i];
+                }
+                delta = algebra::normalize(&delta);
+            }
+            Ok(Value::Rotor(Rotor {
+                from: a,
+                to: b,
+                delta,
+            }))
+        }
+        BinOp::Shuffle => {
+            if let Expr::Ident(s) = rhs {
+                if s == "links" || s == "~links" {
+                    let a = expect_crystal(eval_expr(ctx, lhs)?, "links source")?;
+                    let res = algebra::shuffle_links(ctx.data, &a, s == "~links", ctx.law);
+                    return Ok(Value::Crystal(res));
+                }
+            }
+            if matches!(rhs, Expr::QuestionMark) {
+                let a = expect_crystal(eval_expr(ctx, lhs)?, "distant source")?;
+                return Ok(Value::Crystal(algebra::shuffle_unknown(
+                    ctx.data, &a, ctx.law,
+                )));
+            }
+            let l = eval_expr(ctx, lhs)?;
+            let r = eval_expr(ctx, rhs)?;
+            algebra::shuffle_value(ctx.data, &l, &r, ctx.law)
+        }
+        BinOp::Add | BinOp::Sub | BinOp::And => {
+            let l = expect_crystal(eval_expr(ctx, lhs)?, op.symbol())?;
+            let r = expect_crystal(eval_expr(ctx, rhs)?, op.symbol())?;
+            let res = match op {
+                BinOp::Add => algebra::add(ctx.data, &l, &r, ctx.law),
+                BinOp::Sub => algebra::subtract(ctx.data, &l, &r, ctx.law),
+                BinOp::And => algebra::harmonic(ctx.data, &l, &r, ctx.law),
+                _ => unreachable!(),
+            };
+            Ok(Value::Crystal(res))
+        }
+    }
+}
+
+/// Convenience for rendering outcomes without importing algebra internals everywhere.
+pub fn outcome_label(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Named { .. } => "●",
+        Outcome::Unnamed { .. } => "◇",
+        Outcome::Empty { .. } => "∅",
+    }
+}

@@ -1,0 +1,197 @@
+# glas — Glasperlenspiel
+
+Offline algebraic engine and chess-sheet console for playing with knowledge. A cartridge is embedded once at ingest time and then sealed on disk; during play `glas` makes zero model calls and runs deterministic moves in RAM in milliseconds.
+
+## Build & test
+
+```sh
+cargo build --release
+cargo test
+```
+
+The binary is `target/release/glas`.
+
+## Quick start
+
+Seed the canonical cartridge (Wikipedia + OpenRouter embeddings; `--limit 1800` caps chunks):
+
+```sh
+OPENROUTER_API_KEY=... glas seed --out ./cartridges/canon --limit 1800  # add --sampling-seed <u64> for reproducible link sampling
+# Optional: OPENROUTER_EMBEDDING_MODEL=openai/text-embedding-3-large
+# Fallback: OPENAI_API_KEY=... (uses api.openai.com text-embedding-3-large)
+```
+
+OpenRouter is checked first; OpenAI is used only when `OPENROUTER_API_KEY` is unset.
+Seed progress (requests, cache hits, retries, waits, articles, chunks, embedding batches) prints to `stderr`.
+Wikipedia responses are cached under `<out>/wiki_cache/` (override with `GLAS_WIKI_CACHE_DIR`), so restarts resume
+from cached responses and pagination checkpoints. Configure ingestion with:
+
+```sh
+GLAS_WIKI_CONTACT=you@example.com        # included in the identifiable User-Agent
+GLAS_WIKI_MIN_INTERVAL_MS=1000           # serialized request rate limit
+GLAS_WIKI_MAX_RETRIES=7                  # transient errors / HTTP 429/503
+GLAS_WIKI_BACKOFF_MS=5000                # exponential backoff base (+ jitter)
+GLAS_WIKI_BACKOFF_MAX_MS=120000
+GLAS_WIKI_TIMEOUT_SECS=30
+```
+
+Or build an offline cartridge from local Markdown / text / JSONL:
+
+```sh
+glas ingest ./notes --cartridge ./cartridges/notes
+# JSONL rows may carry precomputed "vector"/"embedding" arrays; without an
+# embedding key local ingest falls back to deterministic hashed embeddings.
+```
+
+Compile a calibrated Typesafe Jev lens (`jev-latest`) once; its probabilities are cached in `meta.sqlite` and then work offline as a first-class crystal:
+
+```sh
+JEV_API_KEY=... glas lens craft --rubric "lived personal craft vs secondhand summary" \
+  --top 300 [--seed-expr "Castalia"]
+# Also accepts TYPESAFE_API_KEY and JEV_MODEL (default jev-latest).
+```
+
+Play an example deterministically:
+
+```sh
+glas play examples/0000_invention.glas --cartridge ./cartridges/canon
+```
+
+Open the interactive console (`glas` alone also opens the REPL with `--cartridge ./cartridges/canon`):
+
+```sh
+glas repl --cartridge ./cartridges/canon
+```
+
+Prompt is `01> `, switching to `03b> ` on variations.
+
+## Console
+
+Each move prints a compact Position Card:
+
+- `● Title  [fit 0.81 · coh 0.74 · glas]` — named crystal; up to four distinct-source witnesses
+- `◇ [unnamed crystal · fit 0.67 · coh 0.69]` — ≥2 distinct-source witnesses, awaiting a name
+- `∅ [silence · max 0.08 < 0.14]` — honest epistemic silence (centered space)
+
+Meta-commands (they do not consume moves):
+
+| Command | Effect |
+|---|---|
+| `:open <1..4>` | Full passage, source, year, links/~links, poles of a current witness |
+| `:peek` | Show the top 3 scored candidates (including sub-threshold ones) for the last move |
+| `:unfold <name>` | Symbol / document / witness detail |
+| `:law [glas\|naive]` | Inspect or hot-swap the algebra law |
+| `:tree`, `:goto <n>`, `:back` | Inspect and branch the move tree chess-style |
+| `:symbols` | List cultivated personal symbols and Jev lenses |
+| `:lens <name> = <rubric>` | Score top-60 candidates around `_` via Jev, cache `jev_scores`, print its Position Card |
+| `:save <file.glas>`, `:load <file.glas>` | Save/load the current line |
+| `:solve full` | Scan the full candidate pool instead of the coarse top-400 |
+
+## Moves
+
+```text
+Solaris                  # bare identifier: symbols, lenses, then corpus titles
+@"Solaris (1972 film)"   # explicit corpus document reference
+"Solaris"                # arbitrary natural-language text literal
+
+"Personal craft"         # plain quotes are always arbitrary text
+@"New Atlantis" | Bensalem | _ | $2
+A + B          # constellation sum
+A - B          # orthogonal rejection
+A & B          # harmonic resonance
+A >> B         # non-commutative refraction through B's horizon
+A >> links     # outgoing wikilinks/citations
+A >> ~links    # incoming backlinks
+A : B          # rotor (directed structural transition)
+C >> (A : B)   # rotor transport; A : B :: C : ? desugars to this
+A @ 1960..1975 # time slice (also @"Douglas Engelbart" @ 1960..1975)
+?A             # boundary probe for active refinement
+A >> ?         # distant search outside A's top-80 neighbors and links
+
+let a = expr               # static snapshot symbol
+let a                      # empty PolesOnly symbol (keeps existing poles)
+let live() = expr          # 0-arg live symbol, re-evaluated on every use
+let f(x) = expr            # function
+a += #1                    # witness reference from current card
+a -= $42                   # exact bead id
+a += "Vintage perfume"     # append/reuse personal note bead + attach (+ pole)
+a -= "An unwanted echo"    # negative pole; duplicate text reuses the same bead
+a += @"Solaris (1972 film)" # explicit corpus document cultivation
+a += @"Solaris" * 2.5      # explicit pole weight (also 0.5 * X); `* 1` resets
+a -= _                     # evaluate any expression and attach top witnesses
+X * 2.5 | 0.5 * X          # scale weight (cultivation) or operand influence (algebra)
+
+bridge A, B                # structural midpoint maximizing min(s(x,A), s(x,B))
+solve lhs(x) = rhs(x)      # parallel execution-based equation solve
+solve lhs(x) != ∅          # existence study
+solve A ?op B = C          # operator search over + - & >> :
+```
+
+ ### Cultivation weights and idempotence
+
+Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0`. Repeating it with the same polarity
+is a no-op, including when an explicit non-unit weight is already set. Explicit `sym += X * 2.5` assigns `2.5`
+to the selected beads (documents attach every chunk; polarity switches flip the whole document); `* 1` resets to
+unit weight. Existing historical weights (for example `2.0` from old replays) are never rewritten automatically:
+inspect with `:unfold <symbol>` and correct explicitly with `sym += X * 1`.
+
+Scoring is bounded in `[0, 1]`. Within each operand, positive weights normalize by max positive weight and negative
+penalties by max(max positive, max negative); sources are balanced by `doc_key` (anonymous notes by vector identity)
+so repeated chunks of one source do not multiply its influence. `A + B` combines source-balanced operand support as
+`(max + 0.25 * min) / 1.25`, with relative outer factors applied first and common rescaling ignored. Nested sums
+compose as a binary tree. `solve` compares centered source-balanced core summaries (0.50), score-weighted centered
+witness centroids (0.35), and distinct-witness doc-key Jaccard (0.15), so differing cores can distinguish candidates
+even when visible witnesses coincide. Exact whole-document aliases are deduplicated in the solver (user symbol kept,
+underlying `doc_key` reported) while near-identical documents and differently weighted/filtered symbols remain distinct.
+
+### Replay scope (`:load` and `glas play`)
+
+Replaying a script runs in a session-only overlay: definitions, cultivation, personal notes and lenses are visible
+and usable in the loaded tree, but never overwrite persistent personal data in `meta.sqlite`. Each `:load` starts
+from the current persistent baseline, so repeated replays do not feed prior mutations back in; partial progress is
+kept on a failed or interrupted load, and `:save` records the game for later. Ordinary interactive declarations and
+cultivation (outside replay) persist normally. `let a` never clears an existing symbol or its poles.
+
+### Text literals and caching
+
+- `"..."` is arbitrary text; it participates in the full existing algebra (+, -, &, >>, :, time slices, functions, solve).
+- Text vectors are cached in `embed_cache.sqlite` keyed by `(model, dim, text)` with the original text preserved.
+- Ephemeral text literals do **not** enter corpus `beads` / centroids / solve candidates. Only `sym += "..."` / `sym -= "..."` creates a persisted `note:` bead and symbol pole.
+- Repeated identical text reuses the cached vector and note bead; no duplicate rows, beads, or API requests.
+- Cached text replays offline with no credentials. Uncached semantic text requires `OPENROUTER_API_KEY` (or `OPENAI_API_KEY`); hashed embeddings are only used for synthetic/local-hash cartridges, never real semantic cartridges.
+- Escaped quotes (`\"`), newlines and Unicode are preserved verbatim.
+
+### Legacy saved games
+
+Plain-quoted corpus titles from before the literal/reference split are not reinterpreted by default. Use one of:
+
+```sh
+glas play old.glas --legacy-strings
+# inside the REPL / file:
+:legacy on
+#! legacy-strings
+```
+
+In legacy mode `"Title"` resolves corpus titles and `"text: ..."` keeps its old note-prefix behavior. `:save` records the `#! legacy-strings` pragma in legacy mode. Persisted old `fn:` symbol sources migrate to explicit `@"..."` document references automatically.
+
+Law modes:
+
+- `:law glas` (default) — subspace & horizon physics: top-2 positive witness score with negative antipode guard-rails, harmonic resonance, orthonormal rejection, rotor transport, corpus-mean-centered horizons.
+- `:law naive` — baseline centroid arithmetic (`norm(a+b)`, `norm(a-b)`, classic 3-vector rotor transport) for side-by-side comparison.
+
+## Cartridge layout
+
+```text
+<cartridge_dir>/
+  meta.sqlite     # beads, links, symbols, symbol_poles, jev_lenses, jev_scores
+  vectors.f16     # little-endian f16 [N, dim], L2-normalized on write
+  embed_cache.sqlite  # resumable embedding cache (ingest/seed only)
+  wiki_cache/         # persisted MediaWiki responses + pagination checkpoints (seed)
+```
+
+On startup vectors are expanded once into a contiguous `f32` matrix in RAM with per-`doc_key` centroids and the global corpus mean precomputed. Witnesses are deduplicated by `doc_key` and diversified with MMR (λ = 0.78); coherence is computed only across distinct-source witnesses.
+
+## Verification
+
+`cargo test` runs deterministic offline tests over synthetic fixtures covering bit-identical determinism, `doc_key` deduplication and distinct-source coherence, Glas vs Naive orthogonal rejection, honest ∅ on orthogonal `&`, non-commutativity and non-starvation of `>>`, live vs frozen symbol bindings, real execution-based `solve`, OpenRouter-first config selection, MediaWiki `excontinue` multi-page extract preservation, Jev `probabilities.match` parsing, offline cached lens evaluation, `let a`, flexible cultivation, and `text:` note bead append persistence.
+

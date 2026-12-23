@@ -1,0 +1,679 @@
+use crate::ast::{BinOp, Expr, SolveKind, Stmt};
+use crate::{GlasError, Result};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Token {
+    Ident(String),
+    Str(String),
+    Number(f64),
+    Plus,
+    Minus,
+    Star,
+    Amp,
+    Shuffle,
+    Colon,
+    ColonColon,
+    At,
+    Question,
+    QuestionOp,
+    Assign,
+    Neq,
+    PlusEq,
+    MinusEq,
+    LParen,
+    RParen,
+    Comma,
+    DotDot,
+    Underscore,
+    WitnessRef(usize),
+    BeadRef(usize),
+    EmptySet,
+    Eof,
+}
+
+pub fn lex(src: &str) -> Result<Vec<Token>> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match c {
+            '#' => {
+                if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                    let start = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let s: String = chars[start..i].iter().collect();
+                    let n: usize = s
+                        .parse()
+                        .map_err(|_| GlasError::msg(format!("bad witness ref #{}", s)))?;
+                    out.push(Token::WitnessRef(n));
+                } else {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                }
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '/' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '$' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if start == i {
+                    return Err(GlasError::msg("expected bead id after $"));
+                }
+                let s: String = chars[start..i].iter().collect();
+                let n: usize = s
+                    .parse()
+                    .map_err(|_| GlasError::msg(format!("bad bead ref ${}", s)))?;
+                out.push(Token::BeadRef(n));
+            }
+            '~' => {
+                i += 1;
+                let start = i;
+                if i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '_') {
+                    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                        i += 1;
+                    }
+                    let s: String = chars[start..i].iter().collect();
+                    out.push(Token::Ident(format!("~{}", s)));
+                } else {
+                    return Err(GlasError::msg("expected identifier after ~"));
+                }
+            }
+            '?' => {
+                let is_op = i + 2 < chars.len()
+                    && chars[i + 1] == 'o'
+                    && chars[i + 2] == 'p'
+                    && (i + 3 >= chars.len()
+                        || !(chars[i + 3].is_alphanumeric() || chars[i + 3] == '_'));
+                if is_op {
+                    out.push(Token::QuestionOp);
+                    i += 3;
+                } else {
+                    out.push(Token::Question);
+                    i += 1;
+                }
+            }
+            '+' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push(Token::PlusEq);
+                    i += 2;
+                } else {
+                    out.push(Token::Plus);
+                    i += 1;
+                }
+            }
+            '-' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push(Token::MinusEq);
+                    i += 2;
+                } else {
+                    out.push(Token::Minus);
+                    i += 1;
+                }
+            }
+            '*' => {
+                out.push(Token::Star);
+                i += 1;
+            }
+            '&' => {
+                out.push(Token::Amp);
+                i += 1;
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '>' {
+                    out.push(Token::Shuffle);
+                    i += 2;
+                } else {
+                    return Err(GlasError::msg("unexpected '>' (did you mean '>>'?)"));
+                }
+            }
+            ':' => {
+                if i + 1 < chars.len() && chars[i + 1] == ':' {
+                    out.push(Token::ColonColon);
+                    i += 2;
+                } else {
+                    out.push(Token::Colon);
+                    i += 1;
+                }
+            }
+            '@' => {
+                out.push(Token::At);
+                i += 1;
+            }
+            '=' => {
+                out.push(Token::Assign);
+                i += 1;
+            }
+            '!' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push(Token::Neq);
+                    i += 2;
+                } else {
+                    return Err(GlasError::msg("unexpected '!' (did you mean '!='?)"));
+                }
+            }
+            '(' => {
+                out.push(Token::LParen);
+                i += 1;
+            }
+            ')' => {
+                out.push(Token::RParen);
+                i += 1;
+            }
+            ',' => {
+                out.push(Token::Comma);
+                i += 1;
+            }
+            '∅' => {
+                out.push(Token::EmptySet);
+                i += 1;
+            }
+            '.' => {
+                if i + 1 < chars.len() && chars[i + 1] == '.' {
+                    out.push(Token::DotDot);
+                    i += 2;
+                } else {
+                    return Err(GlasError::msg("unexpected '.'"));
+                }
+            }
+            '"' | '\'' => {
+                let quote = c;
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch == '\\' && i + 1 < chars.len() {
+                        let nxt = chars[i + 1];
+                        match nxt {
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            'r' => s.push('\r'),
+                            other => s.push(other),
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if ch == quote {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    s.push(ch);
+                    i += 1;
+                }
+                if !closed {
+                    return Err(GlasError::msg("unterminated string literal"));
+                }
+                out.push(Token::Str(s));
+            }
+            ch if ch.is_ascii_digit() => {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                let s: String = chars[start..i].iter().collect();
+                let n: f64 = s
+                    .parse()
+                    .map_err(|_| GlasError::msg(format!("bad number '{}'", s)))?;
+                out.push(Token::Number(n));
+            }
+            ch if ch.is_alphabetic() || ch == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let s: String = chars[start..i].iter().collect();
+                if s == "_" {
+                    out.push(Token::Underscore);
+                } else {
+                    out.push(Token::Ident(s));
+                }
+            }
+            other => {
+                return Err(GlasError::msg(format!("unexpected character '{}'", other)));
+            }
+        }
+    }
+    out.push(Token::Eof);
+    Ok(out)
+}
+
+pub struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    pub fn new(src: &str) -> Result<Self> {
+        Ok(Parser {
+            tokens: lex(src)?,
+            pos: 0,
+        })
+    }
+
+    pub fn peek(&self) -> &Token {
+        self.tokens.get(self.pos).unwrap_or(&Token::Eof)
+    }
+
+    pub fn peek_at(&self, delta: usize) -> &Token {
+        self.tokens.get(self.pos + delta).unwrap_or(&Token::Eof)
+    }
+
+    pub fn next(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn expect(&mut self, expected: &Token, what: &str) -> Result<()> {
+        let got = self.next();
+        if &got == expected {
+            Ok(())
+        } else {
+            Err(GlasError::msg(format!(
+                "expected {}, found {:?}",
+                what, got
+            )))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String> {
+        match self.next() {
+            Token::Ident(s) => Ok(s),
+            other => Err(GlasError::msg(format!(
+                "expected identifier, found {:?}",
+                other
+            ))),
+        }
+    }
+
+    fn expect_year(&mut self) -> Result<i32> {
+        match self.next() {
+            Token::Number(n) => Ok(n as i32),
+            other => Err(GlasError::msg(format!(
+                "expected year number, found {:?}",
+                other
+            ))),
+        }
+    }
+
+    fn parse_args(&mut self) -> Result<Vec<Expr>> {
+        // LParen already consumed.
+        let mut args = Vec::new();
+        if self.peek() == &Token::RParen {
+            self.next();
+            return Ok(args);
+        }
+        loop {
+            let e = self.parse_expr_bp(0)?;
+            args.push(e);
+            match self.peek() {
+                Token::Comma => {
+                    self.next();
+                }
+                Token::RParen => {
+                    self.next();
+                    break;
+                }
+                other => {
+                    return Err(GlasError::msg(format!(
+                        "expected ',' or ')' in argument list, found {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    fn parse_prefix(&mut self) -> Result<Expr> {
+        let tok = self.next();
+        match tok {
+            Token::Number(n) => Ok(Expr::Number(n)),
+            Token::Str(s) => Ok(Expr::Str(s)),
+            Token::At => match self.next() {
+                Token::Str(s) => Ok(Expr::Doc(s)),
+                other => Err(GlasError::msg(format!(
+                    "expected quoted title after '@' (use @\"Title\"), found {:?}",
+                    other
+                ))),
+            },
+            Token::Ident(name) => {
+                if self.peek() == &Token::LParen {
+                    self.next();
+                    let args = self.parse_args()?;
+                    Ok(Expr::Call { name, args })
+                } else {
+                    Ok(Expr::Ident(name))
+                }
+            }
+            Token::Underscore => Ok(Expr::Underscore),
+            Token::WitnessRef(n) => Ok(Expr::WitnessRef(n)),
+            Token::BeadRef(n) => Ok(Expr::BeadRef(n)),
+            Token::EmptySet => Ok(Expr::EmptySet),
+            Token::Question => {
+                if matches!(
+                    self.peek(),
+                    Token::Eof
+                        | Token::RParen
+                        | Token::Comma
+                        | Token::Assign
+                        | Token::Neq
+                        | Token::QuestionOp
+                ) {
+                    Ok(Expr::QuestionMark)
+                } else {
+                    let e = self.parse_expr_bp(7)?;
+                    Ok(Expr::Probe(Box::new(e)))
+                }
+            }
+            Token::LParen => {
+                let e = self.parse_expr_bp(0)?;
+                self.expect(&Token::RParen, "')'")?;
+                Ok(e)
+            }
+            Token::Minus => {
+                let e = self.parse_prefix()?;
+                match e {
+                    Expr::Number(n) => Ok(Expr::Number(-n)),
+                    other => Err(GlasError::msg(format!(
+                        "unary '-' is only supported on numbers, found {}",
+                        other
+                    ))),
+                }
+            }
+            other => Err(GlasError::msg(format!(
+                "unexpected token in expression: {:?}",
+                other
+            ))),
+        }
+    }
+
+    pub fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr> {
+        let mut lhs = self.parse_prefix()?;
+        loop {
+            let tok = self.peek().clone();
+            if tok == Token::At {
+                if 6 < min_bp {
+                    break;
+                }
+                self.next();
+                let lo = self.expect_year()?;
+                let mut hi = lo;
+                if self.peek() == &Token::DotDot {
+                    self.next();
+                    hi = self.expect_year()?;
+                }
+                lhs = Expr::TimeFilter {
+                    target: Box::new(lhs),
+                    lo,
+                    hi,
+                };
+                continue;
+            }
+            if tok == Token::Star {
+                if 7 < min_bp {
+                    break;
+                }
+                self.next();
+                let rhs = self.parse_expr_bp(8)?;
+                lhs = Self::make_scale(lhs, rhs)?;
+                continue;
+            }
+            let (lbp, rbp, op) = match tok {
+                Token::ColonColon => (1, 2, BinOp::Desugar),
+                Token::Shuffle => (2, 3, BinOp::Shuffle),
+                Token::Amp => (3, 4, BinOp::And),
+                Token::Plus => (4, 5, BinOp::Add),
+                Token::Minus => (4, 5, BinOp::Sub),
+                Token::Colon => (5, 6, BinOp::Rotor),
+                _ => break,
+            };
+            if lbp < min_bp {
+                break;
+            }
+            self.next();
+            let rhs_parsed = self.parse_expr_bp(rbp)?;
+            let rhs = if op == BinOp::Desugar {
+                match rhs_parsed {
+                    Expr::Binary {
+                        op: BinOp::Rotor,
+                        lhs,
+                        rhs,
+                    } if *rhs == Expr::QuestionMark => *lhs,
+                    other => other,
+                }
+            } else {
+                rhs_parsed
+            };
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn make_scale(lhs: Expr, rhs: Expr) -> Result<Expr> {
+        match (lhs, rhs) {
+            (Expr::Number(f), expr) | (expr, Expr::Number(f)) => {
+                let factor = crate::ast::validate_scale_factor(f)?;
+                Ok(Expr::Scale {
+                    factor,
+                    expr: Box::new(expr),
+                })
+            }
+            (l, r) => Err(GlasError::msg(format!(
+                "scaling requires a numeric factor (use X * 2.5 or 0.5 * X), found {} * {}",
+                l, r
+            ))),
+        }
+    }
+
+    pub fn parse_expr(&mut self) -> Result<Expr> {
+        let e = self.parse_expr_bp(0)?;
+        if self.peek() != &Token::Eof {
+            return Err(GlasError::msg(format!(
+                "unexpected trailing token {:?}",
+                self.peek()
+            )));
+        }
+        Ok(e)
+    }
+
+    fn parse_solve(&mut self) -> Result<Stmt> {
+        let a = self.parse_expr_bp(0)?;
+        match self.peek().clone() {
+            Token::QuestionOp => {
+                self.next();
+                let b = self.parse_expr_bp(0)?;
+                self.expect(&Token::Assign, "'='")?;
+                let c = self.parse_expr_bp(0)?;
+                if self.peek() != &Token::Eof {
+                    return Err(GlasError::msg(format!(
+                        "unexpected trailing token {:?} in solve",
+                        self.peek()
+                    )));
+                }
+                Ok(Stmt::Solve(SolveKind::OpSearch { a, b, c }))
+            }
+            Token::Assign => {
+                self.next();
+                let rhs = self.parse_expr_bp(0)?;
+                if self.peek() != &Token::Eof {
+                    return Err(GlasError::msg(format!(
+                        "unexpected trailing token {:?} in solve",
+                        self.peek()
+                    )));
+                }
+                Ok(Stmt::Solve(SolveKind::Equation { lhs: a, rhs }))
+            }
+            Token::Neq => {
+                self.next();
+                match self.next() {
+                    Token::EmptySet => {}
+                    Token::Ident(s) if s == "empty" || s == "∅" => {}
+                    other => {
+                        return Err(GlasError::msg(format!(
+                            "expected ∅ after '!=', found {:?}",
+                            other
+                        )));
+                    }
+                }
+                if self.peek() != &Token::Eof {
+                    return Err(GlasError::msg(format!(
+                        "unexpected trailing token {:?} in solve",
+                        self.peek()
+                    )));
+                }
+                Ok(Stmt::Solve(SolveKind::Existence { lhs: a }))
+            }
+            other => Err(GlasError::msg(format!(
+                "solve expects '=', '!= ∅', or '?op', found {:?}",
+                other
+            ))),
+        }
+    }
+
+    pub fn parse_statement(&mut self) -> Result<Stmt> {
+        if self.peek() == &Token::Eof {
+            return Err(GlasError::msg("empty statement"));
+        }
+        match self.peek().clone() {
+            Token::Ident(kw) if kw == "let" => {
+                self.next();
+                let name = self.expect_ident()?;
+                if self.peek() == &Token::LParen {
+                    self.next();
+                    let mut params = Vec::new();
+                    if self.peek() != &Token::RParen {
+                        loop {
+                            let p = self.expect_ident()?;
+                            params.push(p);
+                            match self.peek() {
+                                Token::Comma => {
+                                    self.next();
+                                }
+                                Token::RParen => break,
+                                other => {
+                                    return Err(GlasError::msg(format!(
+                                        "expected ',' or ')' in parameter list, found {:?}",
+                                        other
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    self.expect(&Token::RParen, "')'")?;
+                    self.expect(&Token::Assign, "'='")?;
+                    let body = self.parse_expr_bp(0)?;
+                    if self.peek() != &Token::Eof {
+                        return Err(GlasError::msg(format!(
+                            "unexpected trailing token {:?}",
+                            self.peek()
+                        )));
+                    }
+                    let is_live = params.is_empty();
+                    Ok(Stmt::Let {
+                        name,
+                        params,
+                        body,
+                        is_live,
+                    })
+                } else if self.peek() == &Token::Eof {
+                    // `let a` — empty PolesOnly symbol declaration.
+                    Ok(Stmt::LetEmpty { name })
+                } else {
+                    self.expect(&Token::Assign, "'='")?;
+                    let expr = self.parse_expr_bp(0)?;
+                    if self.peek() != &Token::Eof {
+                        return Err(GlasError::msg(format!(
+                            "unexpected trailing token {:?}",
+                            self.peek()
+                        )));
+                    }
+                    Ok(Stmt::LetStatic { name, expr })
+                }
+            }
+            Token::Ident(kw) if kw == "bridge" => {
+                self.next();
+                let a = self.parse_expr_bp(0)?;
+                self.expect(&Token::Comma, "','")?;
+                let b = self.parse_expr_bp(0)?;
+                if self.peek() != &Token::Eof {
+                    return Err(GlasError::msg(format!(
+                        "unexpected trailing token {:?}",
+                        self.peek()
+                    )));
+                }
+                Ok(Stmt::Bridge { a, b })
+            }
+            Token::Ident(kw) if kw == "solve" => {
+                self.next();
+                self.parse_solve()
+            }
+            Token::Ident(name)
+                if matches!(self.peek_at(1), Token::PlusEq | Token::MinusEq) =>
+            {
+                self.next();
+                let sign = match self.next() {
+                    Token::PlusEq => 1i8,
+                    Token::MinusEq => -1i8,
+                    _ => unreachable!(),
+                };
+                let rhs = self.parse_expr_bp(0)?;
+                if self.peek() != &Token::Eof {
+                    return Err(GlasError::msg(format!(
+                        "unexpected trailing token {:?}",
+                        self.peek()
+                    )));
+                }
+                Ok(Stmt::Cultivate { name, sign, rhs })
+            }
+            _ => {
+                let expr = self.parse_expr_bp(0)?;
+                if self.peek() != &Token::Eof {
+                    return Err(GlasError::msg(format!(
+                        "unexpected trailing token {:?}",
+                        self.peek()
+                    )));
+                }
+                Ok(Stmt::Expr(expr))
+            }
+        }
+    }
+}
+
+pub fn parse_statement(src: &str) -> Result<Stmt> {
+    let mut p = Parser::new(src)?;
+    p.parse_statement()
+}
+
+pub fn parse_expr_str(src: &str) -> Result<Expr> {
+    let mut p = Parser::new(src)?;
+    p.parse_expr()
+}

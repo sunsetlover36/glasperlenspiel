@@ -81,13 +81,15 @@ Do NOT fake `solve` with a static heuristic! Implement **both**:
 
 1. `bridge A, B` — fast structural midpoint finder maximizing $\min(s(x, A), s(x, B))$ where direct `A & B` is weak.
 2. `solve <equation>` — **true algebraic equation solver via parallel candidate execution (`rayon`)**:
-   Support three equation forms containing unknown identifier `x` (where `x` may appear once or multiple times, e.g. fixed points!):
+   Support single-line forms and brace-delimited systems of constraints:
    - `solve <lhs(x)> = <rhs(x)>` (including `solve (Bensalem >> x) >> Internet = @"The WELL"`, `solve x - Bacon + Hesse = Castalia`, and fixed-point `solve f(x) = x`!)
-   - `solve <lhs(x)> != ∅` (existence study, e.g. `solve (Solaris >> x) >> TempleOS != ∅`)
+   - `solve <lhs(x)> != ∅` / `!= ()` (existence study; `= ∅`/`= ()` is the silence / orthogonality gate)
    - `solve A ?op B = C` (unknown operator search across `+`, `-`, `&`, `>>`, `:`)
+   - `solve [var][: Horizon] { constraints... }` — implicit `x` or explicit variable, optional horizon domain, constraints separated by newlines and/or `;`; constraint forms include `expr = ()` (silence), `expr != ()` (existence), `lhs = rhs` (similarity), `lhs != rhs` (non-identity/period-cycle gate). Multiple positive constraints combine by conjunction (`0.65*min + 0.35*geometric_mean`), with horizon affinity blended at `0.15`; pure-exclusion horizon queries score `h * (0.75 + 0.25*mean_margin)`.
+   - `()` is ASCII notation for the empty crystal `∅` in prefix expressions and constraints; zero-arg `let live() = ...` and `live()` remain unchanged.
 
    **How `solve` executes:**
-   - Candidate pool $\mathcal{C}$: all saved personal `symbols` $\cup$ distinct `doc_key` article crystals in the cartridge (if $|\mathcal{C}| > 400$, rank top-400 diverse `doc_key` centroids by coarse affinity to constants mentioned in the equation, or scan all with `:solve full`, excluding trivial constants already appearing in the equation unless testing fixed points `f(x) = x`).
+   - Candidate pool $\mathcal{C}$: all saved personal `symbols` $\cup$ distinct `doc_key` article crystals in the cartridge (if $|\mathcal{C}| > 400$, rank top-400 diverse `doc_key` centroids by coarse affinity to constants mentioned in the equation, or scan all with `:solve full`). With a horizon `x: H`, score every candidate against evaluated `H` (prepared centered scoring in Glas; centroid in Naive), keep members at or above the floor plus explicit positive-pole source docs of `H`, and take top 400 by horizon score (all with `:solve full`).
    - Using `rayon`, **actually evaluate `<lhs(x)>` and `<rhs(x)>` through the engine** for each candidate $x \in \mathcal{C}$!
    - For `lhs(x) = rhs(x)`: require both sides `!= ∅`, and rank $x$ by symmetric crystal similarity (cosine of top-witness subspaces + witness `doc_key` overlap Jaccard).
    - For `lhs(x) != ∅`: rank $x$ by resulting `fit * coherence` of `lhs(x)` while penalizing trivial identity.
@@ -106,6 +108,7 @@ Bensalem | @"New Atlantis" | _ | $2
 A + B   |   A - B   |   A & B   |   A >> B   |   A >> links   |   A >> ~links
 A : B   |   A : B :: C : ?      # (desugars to C >> (A : B))
 A @ 1960..1975   |   @"Douglas Engelbart" @ 1960..1975   |   ?A   |   A >> ?
+()   |   ∅                       # empty crystal (keyboard ASCII or Unicode)
 
 # Arbitrary text is a first-class operand in the same algebra
 "Knowledge" - "Information"
@@ -134,6 +137,17 @@ solve (Solaris >> x) >> TempleOS != ∅
 solve x - @"Francis Bacon" + @"Hermann Hesse" = @"Castalia"
 solve ("Voluntary isolation" >> x) >> @"TempleOS" != ∅
 solve f(x) = x
+
+# Constraint systems and horizon domains (multi-line blocks supported)
+solve {
+    (atmosphere >> x) = (ars >> x)
+    x != atmosphere
+    x & ars = ()
+}
+solve r { @"Francis Bacon" >> r = @"New Atlantis" }
+solve x: Religion { x & "personal deity" = () }
+solve x: (ars - me) { (x >> chaos) = (x >> order); x != @"Umberto Eco" }
+solve x { f(f(x)) = x; f(x) != x }   # period-2 cycle, rejecting fixed points
 ```
 
 ### Literal semantics and migration

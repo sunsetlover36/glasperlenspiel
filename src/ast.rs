@@ -139,10 +139,82 @@ impl fmt::Display for Expr {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum SolveConstraint {
+    Equation { lhs: Expr, rhs: Expr },
+    Existence { lhs: Expr },
+    Silence { lhs: Expr },
+    NonIdentity { lhs: Expr, rhs: Expr },
+}
+
+impl SolveConstraint {
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            SolveConstraint::Equation { lhs, rhs } | SolveConstraint::NonIdentity { lhs, rhs } => {
+                vec![lhs, rhs]
+            }
+            SolveConstraint::Existence { lhs } | SolveConstraint::Silence { lhs } => vec![lhs],
+        }
+    }
+}
+
+impl fmt::Display for SolveConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SolveConstraint::Equation { lhs, rhs } => write!(f, "{} = {}", lhs, rhs),
+            SolveConstraint::Existence { lhs } => write!(f, "{} != ()", lhs),
+            SolveConstraint::Silence { lhs } => write!(f, "{} = ()", lhs),
+            SolveConstraint::NonIdentity { lhs, rhs } => write!(f, "{} != {}", lhs, rhs),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolveSystem {
+    pub var: String,
+    pub horizon: Option<Expr>,
+    pub constraints: Vec<SolveConstraint>,
+}
+
+impl SolveSystem {
+    pub fn all_exprs(&self) -> Vec<&Expr> {
+        let mut out = Vec::new();
+        if let Some(h) = &self.horizon {
+            out.push(h);
+        }
+        for c in &self.constraints {
+            out.extend(c.exprs());
+        }
+        out
+    }
+
+    pub fn uses_var(&self, var: &str) -> bool {
+        self.constraints.iter().any(|c| {
+            c.exprs()
+                .into_iter()
+                .any(|e| contains_ident(e, var))
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        let scope = match &self.horizon {
+            Some(h) => format!("{}: {}", self.var, h),
+            None => self.var.clone(),
+        };
+        let body = if self.constraints.len() == 1 {
+            self.constraints[0].to_string()
+        } else {
+            format!("{} constraints", self.constraints.len())
+        };
+        format!("{} {{ {} }}", scope, body)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum SolveKind {
     Equation { lhs: Expr, rhs: Expr },
     Existence { lhs: Expr },
     OpSearch { a: Expr, b: Expr, c: Expr },
+    System(SolveSystem),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,6 +327,24 @@ pub fn collect_text_literals(expr: &Expr, out: &mut Vec<String>) {
 /// Backwards-compatible helper: collect explicit document reference strings.
 pub fn collect_strings(expr: &Expr, out: &mut Vec<String>) {
     collect_doc_refs(expr, out)
+}
+
+pub fn collect_system_text_literals(system: &SolveSystem, out: &mut Vec<String>) {
+    for e in system.all_exprs() {
+        collect_text_literals(e, out);
+    }
+}
+
+pub fn collect_system_doc_refs(system: &SolveSystem, out: &mut Vec<String>) {
+    for e in system.all_exprs() {
+        collect_doc_refs(e, out);
+    }
+}
+
+pub fn collect_system_idents(system: &SolveSystem, out: &mut Vec<String>) {
+    for e in system.all_exprs() {
+        collect_idents(e, out);
+    }
 }
 
 

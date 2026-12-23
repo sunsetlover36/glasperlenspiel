@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::algebra::{
     self, Crystal, CrystalCore, LawMode, Outcome, Rotor, ScoredBead, Value, WeightedVec,
 };
-use crate::ast::{self, BinOp, Expr, SolveKind, Stmt};
+use crate::ast::{self, BinOp, Expr, SolveConstraint, SolveKind, SolveSystem, Stmt};
 use crate::cartridge::{Cartridge, CartridgeData, NewBead, PoleRow};
 use crate::ingest::{self, LiteralEmbedding};
 use crate::jev;
@@ -78,6 +78,7 @@ pub struct SolveSolution {
 pub struct SolveReport {
     pub kind: String,
     pub equation: String,
+    pub var: String,
     pub solutions: Vec<SolveSolution>,
     pub winner: Value,
     pub scanned: usize,
@@ -113,6 +114,7 @@ struct Candidate {
     label: String,
     value: Value,
     alias_doc: Option<String>,
+    horizon_score: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -323,6 +325,233 @@ fn collect_const_docs_walk(
             collect_const_docs_walk(symbols, rhs, doc_titles, idents, visited);
         }
         _ => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ConstraintScore {
+    Positive(f32),
+    Margin(f32),
+}
+
+fn horizon_tau(mode: LawMode) -> f32 {
+    match mode {
+        LawMode::Glas => algebra::TAU_FLOOR,
+        LawMode::Naive => 0.28,
+    }
+}
+
+fn doc_horizon_score(
+    h: &Crystal,
+    data: &CartridgeData,
+    dk: &str,
+    prep: Option<&algebra::PreparedCenteredCore>,
+    h_naive: Option<&[f32]>,
+    mode: LawMode,
+) -> f32 {
+    if h.from_lens {
+        if let Some(scores) = &h.override_scores {
+            if let Some(doc) = data.centroids.get(dk) {
+                let mut best = 0.0f32;
+                for id in &doc.bead_ids {
+                    if let Some(s) = scores.get(*id) {
+                        best = best.max(*s);
+                    }
+                }
+                return best.clamp(0.0, 1.0);
+            }
+            return 0.0;
+        }
+    }
+    let Some(doc) = data.centroids.get(dk) else {
+        return 0.0;
+    };
+    match mode {
+        LawMode::Glas => match prep {
+            Some(p) => {
+                let centered = algebra::center_and_normalize(&doc.vector, &data.corpus_mean);
+                p.score(&centered).clamp(0.0, 1.0)
+            }
+            None => 0.0,
+        },
+        LawMode::Naive => match h_naive {
+            Some(c) => algebra::dot(&doc.vector, c).max(0.0).clamp(0.0, 1.0),
+            None => 0.0,
+        },
+    }
+}
+
+fn symbol_horizon_score(
+    h: &Crystal,
+    c: &Crystal,
+    data: &CartridgeData,
+    prep: Option<&algebra::PreparedCenteredCore>,
+    h_naive: Option<&[f32]>,
+    mode: LawMode,
+) -> f32 {
+    if h.from_lens {
+        if let Some(scores) = &h.override_scores {
+            let mut best = 0.0f32;
+            for w in &c.witnesses {
+                if let Some(s) = scores.get(w.bead_id) {
+                    best = best.max(*s);
+                }
+            }
+            if best > 0.0 {
+                return best.clamp(0.0, 1.0);
+            }
+        }
+    }
+    match mode {
+        LawMode::Glas => match prep {
+            Some(p) => match algebra::core_summary_centered(data, &c.core) {
+                Some(v) => p.score(&v).clamp(0.0, 1.0),
+                None => match algebra::crystal_pos_centroid(&c.core) {
+                    Some(raw) => {
+                        let v = algebra::center_and_normalize(&raw, &data.corpus_mean);
+                        p.score(&v).clamp(0.0, 1.0)
+                    }
+                    None => 0.0,
+                },
+            },
+            None => 0.0,
+        },
+        LawMode::Naive => match (h_naive, algebra::crystal_centroid(&c.core)) {
+            (Some(hc), Some(cc)) => algebra::dot(&cc, hc).max(0.0).clamp(0.0, 1.0),
+            _ => 0.0,
+        },
+    }
+}
+
+fn eval_side_crystal(ctx: &EvalCtx<'_>, expr: &Expr) -> Option<Crystal> {
+    match eval_expr(ctx, expr).ok()? {
+        Value::Crystal(c) => Some(c),
+        Value::Rotor(r) => Some(r.to),
+    }
+}
+
+fn core_single_doc_key(core: &CrystalCore) -> Option<String> {
+    let mut key: Option<String> = None;
+    for w in core
+        .pos
+        .iter()
+        .chain(core.neg.iter())
+        .chain(core.guard.iter())
+    {
+        match &w.doc_key {
+            Some(dk) => {
+                if let Some(existing) = &key {
+                    if existing != dk {
+                        return None;
+                    }
+                } else {
+                    key = Some(dk.clone());
+                }
+            }
+            None => return None,
+        }
+    }
+    key
+}
+
+fn evaluate_system_constraint(
+    ctx: &EvalCtx<'_>,
+    constraint: &SolveConstraint,
+) -> Option<ConstraintScore> {
+    match constraint {
+        SolveConstraint::Silence { lhs } => {
+            let c = eval_side_crystal(ctx, lhs)?;
+            if !c.is_empty() {
+                return None;
+            }
+            let tau = horizon_tau(ctx.law);
+            let margin = 1.0 - (c.max_score / tau).clamp(0.0, 1.0);
+            Some(ConstraintScore::Margin(margin.clamp(0.0, 1.0)))
+        }
+        SolveConstraint::Existence { lhs } => {
+            let c = eval_side_crystal(ctx, lhs)?;
+            if c.is_empty() {
+                return None;
+            }
+            let fit = c.fit();
+            if !fit.is_finite() || fit <= 0.0 {
+                return None;
+            }
+            Some(ConstraintScore::Positive(fit.clamp(0.0, 1.0)))
+        }
+        SolveConstraint::Equation { lhs, rhs } => {
+            let lc = eval_side_crystal(ctx, lhs)?;
+            let rc = eval_side_crystal(ctx, rhs)?;
+            if lc.is_empty() || rc.is_empty() {
+                return None;
+            }
+            let sim = algebra::crystal_similarity(ctx.data, &lc, &rc);
+            if !sim.is_finite() || sim < 0.10 {
+                return None;
+            }
+            Some(ConstraintScore::Positive(sim.clamp(0.0, 1.0)))
+        }
+        SolveConstraint::NonIdentity { lhs, rhs } => {
+            let lc = eval_side_crystal(ctx, lhs)?;
+            let rc = eval_side_crystal(ctx, rhs)?;
+            if algebra::cores_effectively_equal(&lc.core, &rc.core) {
+                return None;
+            }
+            if let (Some(a), Some(b)) = (
+                core_single_doc_key(&lc.core),
+                core_single_doc_key(&rc.core),
+            ) {
+                if a == b {
+                    return None;
+                }
+            }
+            let sim = algebra::crystal_similarity(ctx.data, &lc, &rc);
+            if !sim.is_finite() || sim >= 0.78 {
+                return None;
+            }
+            let margin = (1.0 - sim).clamp(0.22, 1.0);
+            Some(ConstraintScore::Margin(margin))
+        }
+    }
+}
+
+fn combine_system_scores(
+    pos: &[f32],
+    neg: &[f32],
+    horizon: Option<f32>,
+) -> f32 {
+    let score = if !pos.is_empty() {
+        let min_pos = pos.iter().cloned().fold(f32::INFINITY, f32::min);
+        let sum_log = pos
+            .iter()
+            .map(|s| (*s).max(1e-12).ln())
+            .sum::<f32>();
+        let geo = (sum_log / pos.len() as f32).exp();
+        let pos_combined = 0.65 * min_pos + 0.35 * geo;
+        let mut s = match horizon {
+            Some(h) => 0.85 * pos_combined + 0.15 * h,
+            None => pos_combined,
+        };
+        if !neg.is_empty() {
+            let mean_neg = neg.iter().sum::<f32>() / neg.len() as f32;
+            s *= 0.95 + 0.05 * mean_neg;
+        }
+        s
+    } else {
+        let mean_neg = if neg.is_empty() {
+            0.0
+        } else {
+            neg.iter().sum::<f32>() / neg.len() as f32
+        };
+        match horizon {
+            Some(h) => h * (0.75 + 0.25 * mean_neg),
+            None => mean_neg,
+        }
+    };
+    if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -737,6 +966,14 @@ impl Engine {
                             roots.push(a);
                             roots.push(b);
                             roots.push(c);
+                        }
+                        SolveKind::System(system) => {
+                            if let Some(h) = &system.horizon {
+                                roots.push(h);
+                            }
+                            for c in &system.constraints {
+                                roots.extend(c.exprs());
+                            }
                         }
                     }
                     (roots, true)
@@ -1694,6 +1931,7 @@ impl Engine {
         &self,
         exprs: &[&Expr],
         fixed_point: bool,
+        var: &str,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut docs = BTreeSet::new();
         let mut syms = BTreeSet::new();
@@ -1709,6 +1947,9 @@ impl Engine {
             ast::collect_text_literals(e, &mut texts);
         }
         for name in idents {
+            if name == var || name == "x" && var == "x" {
+                continue;
+            }
             if let Some(sym) = self.symbols.get(&name) {
                 syms.insert(name.clone());
                 match &sym.kind {
@@ -1761,7 +2002,7 @@ impl Engine {
         (docs, syms)
     }
 
-    fn referenced_note_docs(&self, exprs: &[&Expr]) -> BTreeSet<String> {
+    fn referenced_note_docs(&self, exprs: &[&Expr], var: &str) -> BTreeSet<String> {
         let mut notes = BTreeSet::new();
         let mut doc_refs = Vec::new();
         let mut idents = Vec::new();
@@ -1777,6 +2018,9 @@ impl Engine {
             }
         }
         for name in idents {
+            if name == var || name == "x" && var == "x" {
+                continue;
+            }
             if let Some(sym) = self.symbols.get(&name) {
                 if let SymbolKind::Snapshot(core) = &sym.kind {
                     for w in core.pos.iter().chain(core.neg.iter()) {
@@ -1833,21 +2077,10 @@ impl Engine {
         }
     }
 
-    fn build_candidates(
+    fn collect_symbol_candidates(
         &self,
-        kind: &SolveKind,
-    ) -> Result<(Vec<Candidate>, usize)> {
-        let (exprs, fixed): (Vec<&Expr>, bool) = match kind {
-            SolveKind::Equation { lhs, rhs } => {
-                let fixed = ast::contains_ident(lhs, "x") && ast::contains_ident(rhs, "x");
-                (vec![lhs, rhs], fixed)
-            }
-            SolveKind::Existence { lhs } => (vec![lhs], false),
-            SolveKind::OpSearch { .. } => return Ok((Vec::new(), 0)),
-        };
-        let (excl_docs, excl_syms) = self.collect_exclusions(&exprs, fixed);
-        let referenced_notes = self.referenced_note_docs(&exprs);
-
+        excl_syms: &BTreeSet<String>,
+    ) -> (Vec<Candidate>, BTreeSet<String>) {
         let mut symbol_candidates: Vec<Candidate> = Vec::new();
         let mut seen_symbol_cores: Vec<(u64, CrystalCore)> = Vec::new();
         let mut alias_docs: BTreeSet<String> = BTreeSet::new();
@@ -1885,74 +2118,77 @@ impl Engine {
                         label: name,
                         value: val,
                         alias_doc,
+                        horizon_score: None,
                     });
                 }
             }
         }
+        (symbol_candidates, alias_docs)
+    }
 
+    fn coarse_rank_docs(
+        &self,
+        doc_keys: Vec<String>,
+        seed_docs: &BTreeSet<String>,
+        symbol_candidates: &[Candidate],
+    ) -> Vec<String> {
         let data = self.data();
-        let mut doc_keys: Vec<String> = data
-            .centroid_order
-            .iter()
-            .filter(|dk| fixed || !excl_docs.contains(*dk))
-            .filter(|dk| !alias_docs.contains(*dk))
-            .filter(|dk| {
-                !dk.starts_with("note:") || referenced_notes.contains(*dk)
-            })
-            .cloned()
-            .collect();
-        // Deterministic order before coarse ranking and for exact score ties.
-        doc_keys.sort();
-        // Coarse affinity ranking when the pool is large.
-        if symbol_candidates.len() + doc_keys.len() > 400 && !self.solve_full {
-            let mut coarse = vec![0.0f32; data.dim];
-            let mut any = false;
-            for dk in &excl_docs {
-                if let Some(c) = data.centroids.get(dk) {
-                    for d in 0..data.dim {
-                        coarse[d] += c.vector[d];
+        let capacity = 400usize.saturating_sub(symbol_candidates.len());
+        if doc_keys.len() <= capacity {
+            return doc_keys;
+        }
+        let mut coarse = vec![0.0f32; data.dim];
+        let mut any = false;
+        for dk in seed_docs {
+            if let Some(c) = data.centroids.get(dk) {
+                for d in 0..data.dim {
+                    coarse[d] += c.vector[d];
+                }
+                any = true;
+            }
+        }
+        for c in symbol_candidates {
+            if let Value::Crystal(cr) = &c.value {
+                if let Some(cen) = cr.centroid() {
+                    for d in 0..data.dim.min(cen.len()) {
+                        coarse[d] += cen[d];
                     }
                     any = true;
                 }
             }
-            for c in &symbol_candidates {
-                if let Value::Crystal(cr) = &c.value {
-                    if let Some(cen) = cr.centroid() {
-                        for d in 0..data.dim.min(cen.len()) {
-                            coarse[d] += cen[d];
-                        }
-                        any = true;
-                    }
-                }
-            }
-            let coarse = if any {
-                algebra::normalize(&coarse)
-            } else {
-                coarse
-            };
-            let mut ranked: Vec<(f32, String)> = doc_keys
-                .into_iter()
-                .map(|dk| {
-                    let score = data
-                        .centroids
-                        .get(&dk)
-                        .map(|c| algebra::dot(&c.vector, &coarse))
-                        .unwrap_or(0.0);
-                    (score, dk)
-                })
-                .collect();
-            ranked.sort_by(|a, b| {
-                b.0.partial_cmp(&a.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            let capacity = 400usize.saturating_sub(symbol_candidates.len());
-            doc_keys = ranked.into_iter().take(capacity).map(|(_, dk)| dk).collect();
         }
+        let coarse = if any {
+            algebra::normalize(&coarse)
+        } else {
+            coarse
+        };
+        let mut ranked: Vec<(f32, String)> = doc_keys
+            .into_iter()
+            .map(|dk| {
+                let score = data
+                    .centroids
+                    .get(&dk)
+                    .map(|c| algebra::dot(&c.vector, &coarse))
+                    .unwrap_or(0.0);
+                (score, dk)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        ranked
+            .into_iter()
+            .take(capacity)
+            .map(|(_, dk)| dk)
+            .collect()
+    }
 
-        let mut candidates = symbol_candidates;
+    fn build_doc_candidates(&self, doc_keys: Vec<String>) -> Vec<Candidate> {
+        let data = self.data();
         let law = self.law;
-        let doc_candidates: Vec<Candidate> = if law == LawMode::Glas {
+        if law == LawMode::Glas {
             let prepared = prepare_doc_centroids(data);
             doc_keys
                 .into_par_iter()
@@ -1962,6 +2198,7 @@ impl Engine {
                         label: dk,
                         value: Value::Crystal(crystal),
                         alias_doc: None,
+                        horizon_score: None,
                     }
                 })
                 .collect()
@@ -1974,25 +2211,480 @@ impl Engine {
                         label: dk,
                         value: Value::Crystal(crystal),
                         alias_doc: None,
+                        horizon_score: None,
                     }
                 })
                 .collect()
+        }
+    }
+
+    fn build_candidates(
+        &self,
+        kind: &SolveKind,
+    ) -> Result<(Vec<Candidate>, usize)> {
+        let (exprs, fixed): (Vec<&Expr>, bool) = match kind {
+            SolveKind::Equation { lhs, rhs } => {
+                let fixed = ast::contains_ident(lhs, "x") && ast::contains_ident(rhs, "x");
+                (vec![lhs, rhs], fixed)
+            }
+            SolveKind::Existence { lhs } => (vec![lhs], false),
+            SolveKind::OpSearch { .. } | SolveKind::System(_) => return Ok((Vec::new(), 0)),
         };
+        let (excl_docs, excl_syms) = self.collect_exclusions(&exprs, fixed, "x");
+        let referenced_notes = self.referenced_note_docs(&exprs, "x");
+        let (symbol_candidates, alias_docs) = self.collect_symbol_candidates(&excl_syms);
+
+        let data = self.data();
+        let mut doc_keys: Vec<String> = data
+            .centroid_order
+            .iter()
+            .filter(|dk| fixed || !excl_docs.contains(*dk))
+            .filter(|dk| !alias_docs.contains(*dk))
+            .filter(|dk| !dk.starts_with("note:") || referenced_notes.contains(*dk))
+            .cloned()
+            .collect();
+        // Deterministic order before coarse ranking and for exact score ties.
+        doc_keys.sort();
+        // Coarse affinity ranking when the pool is large.
+        if symbol_candidates.len() + doc_keys.len() > 400 && !self.solve_full {
+            doc_keys = self.coarse_rank_docs(doc_keys, &excl_docs, &symbol_candidates);
+        }
+
+        let mut candidates = symbol_candidates;
+        let doc_candidates = self.build_doc_candidates(doc_keys);
         candidates.extend(doc_candidates);
         let scanned = candidates.len();
         Ok((candidates, scanned))
     }
 
+    fn collect_const_docs_for_exprs(
+        &self,
+        exprs: &[&Expr],
+        var: &str,
+    ) -> Result<HashMap<String, Crystal>> {
+        let mut doc_titles = BTreeSet::new();
+        let mut idents = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        for expr in exprs {
+            collect_const_docs_walk(
+                &self.symbols,
+                expr,
+                &mut doc_titles,
+                &mut idents,
+                &mut visited,
+            );
+        }
+        let mut const_docs = HashMap::new();
+        for title in doc_titles {
+            if let Some(dk) = self.data().resolve_title(&title) {
+                if !const_docs.contains_key(&dk) {
+                    let crystal = algebra::doc_crystal(self.data(), &dk, self.law);
+                    const_docs.insert(dk, crystal);
+                }
+            }
+        }
+        for name in idents {
+            if name == var || name == "x" && var == "x" {
+                continue;
+            }
+            if self.symbols.contains_key(&name) || self.lenses.contains_key(&name) {
+                continue;
+            }
+            if let Some(dk) = self.data().resolve_title(&name) {
+                if !const_docs.contains_key(&dk) {
+                    let crystal = algebra::doc_crystal(self.data(), &dk, self.law);
+                    const_docs.insert(dk, crystal);
+                }
+            }
+        }
+        Ok(const_docs)
+    }
+
+    fn build_system_candidates(
+        &self,
+        system: &SolveSystem,
+        horizon_crystal: Option<&Crystal>,
+    ) -> Result<(Vec<Candidate>, usize)> {
+        let data = self.data();
+        let all_exprs = system.all_exprs();
+        let referenced_notes = self.referenced_note_docs(&all_exprs, &system.var);
+
+        if let Some(h) = horizon_crystal {
+            let tau = horizon_tau(self.law);
+            let h_naive = algebra::crystal_centroid(&h.core).map(|v| algebra::normalize(&v));
+            let prep = if self.law == LawMode::Glas {
+                Some(algebra::PreparedCenteredCore::new(&h.core, &data.corpus_mean))
+            } else {
+                None
+            };
+            let h_pos_docs: BTreeSet<String> = h
+                .core
+                .pos
+                .iter()
+                .filter_map(|w| w.doc_key.clone())
+                .collect();
+            let h_neg_docs: BTreeSet<String> = h
+                .core
+                .neg
+                .iter()
+                .filter_map(|w| w.doc_key.clone())
+                .collect();
+            let h_excluded = &h.core.excluded_docs;
+
+            let (symbol_candidates, alias_docs) =
+                self.collect_symbol_candidates(&BTreeSet::new());
+            enum HorizonItem {
+                Symbol(Candidate),
+                Doc(String),
+            }
+            let mut items: Vec<(f32, String, HorizonItem)> = Vec::new();
+            let allow_pos_doc = |dk: &str| -> bool {
+                h_pos_docs.contains(dk)
+                    && !h_neg_docs.contains(dk)
+                    && !h_excluded.contains(dk)
+            };
+
+            for mut cand in symbol_candidates {
+                let hscore = match &cand.value {
+                    Value::Crystal(cr) => symbol_horizon_score(
+                        h,
+                        cr,
+                        data,
+                        prep.as_ref(),
+                        h_naive.as_deref(),
+                        self.law,
+                    ),
+                    Value::Rotor(_) => 0.0,
+                };
+                let allowed_by_source = cand
+                    .alias_doc
+                    .as_deref()
+                    .map(allow_pos_doc)
+                    .unwrap_or(false);
+                if hscore >= tau || allowed_by_source {
+                    cand.horizon_score = Some(hscore);
+                    items.push((hscore, cand.label.clone(), HorizonItem::Symbol(cand)));
+                }
+            }
+
+            for dk in &data.centroid_order {
+                if alias_docs.contains(dk) {
+                    continue;
+                }
+                if dk.starts_with("note:") && !referenced_notes.contains(dk) {
+                    continue;
+                }
+                if h_excluded.contains(dk) {
+                    continue;
+                }
+                if let Some((lo, hi)) = h.core.year {
+                    let in_year = data
+                        .centroids
+                        .get(dk)
+                        .map(|doc| {
+                            doc.bead_ids.iter().any(|id| {
+                                data.beads[*id]
+                                    .year
+                                    .map(|y| y >= lo && y <= hi)
+                                    .unwrap_or(false)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !in_year {
+                        continue;
+                    }
+                }
+                let hscore = doc_horizon_score(
+                    h,
+                    data,
+                    dk,
+                    prep.as_ref(),
+                    h_naive.as_deref(),
+                    self.law,
+                );
+                if hscore >= tau || allow_pos_doc(dk) {
+                    items.push((hscore, dk.clone(), HorizonItem::Doc(dk.clone())));
+                }
+            }
+
+            items.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            if !self.solve_full && items.len() > 400 {
+                items.truncate(400);
+            }
+
+            let selected_docs: Vec<String> = items
+                .iter()
+                .filter_map(|(_, _, item)| match item {
+                    HorizonItem::Doc(dk) => Some(dk.clone()),
+                    _ => None,
+                })
+                .collect();
+            let doc_map: HashMap<String, Crystal> = if selected_docs.is_empty() {
+                HashMap::new()
+            } else if self.law == LawMode::Glas {
+                let prepared = prepare_doc_centroids(data);
+                selected_docs
+                    .into_par_iter()
+                    .map(|dk| {
+                        let crystal = lightweight_doc_crystal(data, &dk, &prepared);
+                        (dk, crystal)
+                    })
+                    .collect()
+            } else {
+                let law = self.law;
+                selected_docs
+                    .into_par_iter()
+                    .map(|dk| {
+                        let crystal = algebra::doc_crystal(data, &dk, law);
+                        (dk, crystal)
+                    })
+                    .collect()
+            };
+
+            let mut out = Vec::with_capacity(items.len());
+            for (hscore, _label, item) in items {
+                match item {
+                    HorizonItem::Symbol(mut cand) => {
+                        cand.horizon_score = Some(hscore);
+                        out.push(cand);
+                    }
+                    HorizonItem::Doc(dk) => {
+                        if let Some(crystal) = doc_map.get(&dk) {
+                            out.push(Candidate {
+                                label: dk,
+                                value: Value::Crystal(crystal.clone()),
+                                alias_doc: None,
+                                horizon_score: Some(hscore),
+                            });
+                        }
+                    }
+                }
+            }
+            let scanned = out.len();
+            return Ok((out, scanned));
+        }
+
+        // Unbounded system: only exclude bare target docs for the trivial
+        // single `x = Target` echo; other constraints gate explicitly.
+        let constraint_exprs: Vec<&Expr> = system
+            .constraints
+            .iter()
+            .flat_map(|c| c.exprs())
+            .collect();
+        let (seed_docs, _) = self.collect_exclusions(&constraint_exprs, false, &system.var);
+        let (excl_docs, excl_syms) = if system.constraints.len() == 1 {
+            match &system.constraints[0] {
+                SolveConstraint::Equation { lhs, rhs }
+                    if matches!(lhs, Expr::Ident(s) if s == &system.var) =>
+                {
+                    if ast::contains_ident(rhs, &system.var) {
+                        (BTreeSet::new(), BTreeSet::new())
+                    } else {
+                        self.collect_exclusions(&[rhs], false, &system.var)
+                    }
+                }
+                _ => (BTreeSet::new(), BTreeSet::new()),
+            }
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
+
+        let (symbol_candidates, alias_docs) = self.collect_symbol_candidates(&excl_syms);
+        let mut doc_keys: Vec<String> = data
+            .centroid_order
+            .iter()
+            .filter(|dk| !excl_docs.contains(*dk))
+            .filter(|dk| !alias_docs.contains(*dk))
+            .filter(|dk| !dk.starts_with("note:") || referenced_notes.contains(*dk))
+            .cloned()
+            .collect();
+        doc_keys.sort();
+        if symbol_candidates.len() + doc_keys.len() > 400 && !self.solve_full {
+            doc_keys = self.coarse_rank_docs(doc_keys, &seed_docs, &symbol_candidates);
+        }
+        let mut candidates = symbol_candidates;
+        let doc_candidates = self.build_doc_candidates(doc_keys);
+        candidates.extend(doc_candidates);
+        let scanned = candidates.len();
+        Ok((candidates, scanned))
+    }
+
+    fn run_solve_system(&mut self, system: &SolveSystem) -> Result<SolveReport> {
+        let equation = system.summary();
+        let all_exprs = system.all_exprs();
+        let const_docs = self.collect_const_docs_for_exprs(&all_exprs, &system.var)?;
+        let horizon_crystal = if let Some(h_expr) = &system.horizon {
+            let mut hctx = self.base_ctx();
+            hctx.const_docs = Some(&const_docs);
+            let value = eval_expr(&hctx, h_expr)?;
+            let crystal = match value {
+                Value::Crystal(c) => c,
+                Value::Rotor(_) => {
+                    return Err(GlasError::msg(
+                        "solve horizon must evaluate to a crystal, not a rotor",
+                    ));
+                }
+            };
+            if !crystal.from_lens
+                && crystal.core.pos.is_empty()
+                && crystal.core.neg.is_empty()
+            {
+                return Err(GlasError::msg(
+                    "solve horizon has neither a lens nor positive/negative poles",
+                ));
+            }
+            Some(crystal)
+        } else {
+            None
+        };
+
+        let (candidates, scanned) =
+            self.build_system_candidates(system, horizon_crystal.as_ref())?;
+        if candidates.is_empty() {
+            return Err(GlasError::msg(format!(
+                "solve found no candidates for system: {}",
+                equation
+            )));
+        }
+        if self.is_interrupted() {
+            return Err(GlasError::msg("interrupted"));
+        }
+
+        let data = self.data().clone();
+        let flag = self.interrupt.clone();
+        let start = Instant::now();
+        let show_progress = io::stderr().is_terminal() || scanned > 50;
+        let progress_visible = AtomicBool::new(false);
+        let done = AtomicUsize::new(0);
+        let report_progress = |done_now: usize| {
+            if show_progress && start.elapsed() >= Duration::from_millis(250) {
+                if !progress_visible.load(Ordering::Relaxed)
+                    || done_now % 16 == 0
+                    || done_now == scanned
+                {
+                    progress_visible.store(true, Ordering::Relaxed);
+                    let mut err = io::stderr();
+                    let _ = write!(err, "\r\x1b[2Ksolving [{}/{}]...", done_now, scanned);
+                    let _ = err.flush();
+                }
+            }
+        };
+
+        let solutions: Vec<SolveSolution> = {
+            let base = EvalCtx {
+                data: &data,
+                law: self.law,
+                symbols: &self.symbols,
+                poles: &self.poles,
+                lenses: &self.lenses,
+                literals: &self.literals,
+                legacy_strings: self.legacy_strings,
+                last: self.last.as_ref(),
+                last_witnesses: &self.last_witnesses,
+                const_docs: Some(&const_docs),
+                locals: HashMap::new(),
+                call_depth: 0,
+            };
+            let results: Vec<(usize, SolveSolution)> = candidates
+                .par_iter()
+                .enumerate()
+                .filter_map(|(idx, cand)| {
+                    if flag.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let outcome: Option<f32> = (|| {
+                        let mut ctx = base.clone();
+                        ctx.locals.insert(system.var.clone(), cand.value.clone());
+                        ctx.call_depth += 1;
+                        let mut pos: Vec<f32> = Vec::new();
+                        let mut neg: Vec<f32> = Vec::new();
+                        for constraint in &system.constraints {
+                            if flag.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let s = evaluate_system_constraint(&ctx, constraint)?;
+                            match s {
+                                ConstraintScore::Positive(p) => pos.push(p),
+                                ConstraintScore::Margin(m) => neg.push(m),
+                            }
+                        }
+                        Some(combine_system_scores(
+                            &pos,
+                            &neg,
+                            cand.horizon_score,
+                        ))
+                    })();
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    report_progress(d);
+                    let score = outcome?;
+                    Some((
+                        idx,
+                        SolveSolution {
+                            label: cand.label.clone(),
+                            score,
+                            value: cand.value.clone(),
+                            alias_doc: cand.alias_doc.clone(),
+                        },
+                    ))
+                })
+                .collect();
+            if progress_visible.swap(false, Ordering::Relaxed) {
+                let mut err = io::stderr();
+                let _ = write!(err, "\r\x1b[2K");
+                let _ = err.flush();
+            }
+            if flag.load(Ordering::Relaxed) {
+                return Err(GlasError::msg("interrupted"));
+            }
+            let mut results = results;
+            results.sort_by(|a, b| {
+                b.1.score
+                    .partial_cmp(&a.1.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            results
+                .into_iter()
+                .take(12)
+                .map(|(_, s)| s)
+                .collect()
+        };
+        if solutions.is_empty() {
+            return Err(GlasError::msg(format!(
+                "solve found no solution: {}",
+                equation
+            )));
+        }
+        let winner = solutions[0].value.clone();
+        Ok(SolveReport {
+            kind: "system".to_string(),
+            equation,
+            var: system.var.clone(),
+            solutions,
+            winner,
+            scanned,
+        })
+    }
+
     fn run_solve(&mut self, kind: &SolveKind) -> Result<SolveReport> {
+        if let SolveKind::System(system) = kind {
+            return self.run_solve_system(system);
+        }
         let equation = match kind {
             SolveKind::Equation { lhs, rhs } => format!("{} = {}", lhs, rhs),
             SolveKind::Existence { lhs } => format!("{} != ∅", lhs),
             SolveKind::OpSearch { a, b, c } => format!("{} ?op {} = {}", a, b, c),
+            SolveKind::System(system) => system.summary(),
         };
         let kind_name = match kind {
             SolveKind::Equation { .. } => "equation",
             SolveKind::Existence { .. } => "existence",
             SolveKind::OpSearch { .. } => "op-search",
+            SolveKind::System(_) => "system",
         };
 
         if let SolveKind::OpSearch { a, b, c } = kind {
@@ -2044,6 +2736,7 @@ impl Engine {
             return Ok(SolveReport {
                 kind: kind_name.to_string(),
                 equation,
+                var: "x".to_string(),
                 solutions: sols,
                 winner,
                 scanned: 5,
@@ -2091,7 +2784,7 @@ impl Engine {
                         &mut visited,
                     );
                 }
-                SolveKind::OpSearch { .. } => {}
+                SolveKind::OpSearch { .. } | SolveKind::System(_) => {}
             }
             for title in doc_titles {
                 if let Some(dk) = self.data().resolve_title(&title) {
@@ -2235,7 +2928,7 @@ impl Engine {
                         ))
                     })
                     .collect(),
-                SolveKind::OpSearch { .. } => unreachable!(),
+                SolveKind::OpSearch { .. } | SolveKind::System(_) => unreachable!(),
             };
             if progress_visible.swap(false, Ordering::Relaxed) {
                 let mut err = io::stderr();
@@ -2269,6 +2962,7 @@ impl Engine {
         Ok(SolveReport {
             kind: kind_name.to_string(),
             equation,
+            var: "x".to_string(),
             solutions,
             winner,
             scanned,

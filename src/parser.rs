@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, Expr, SolveKind, Stmt};
+use crate::ast::{BinOp, Expr, SolveConstraint, SolveKind, SolveSystem, Stmt};
 use crate::{GlasError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +22,10 @@ pub enum Token {
     MinusEq,
     LParen,
     RParen,
+    LBrace,
+    RBrace,
+    Semi,
+    Newline,
     Comma,
     DotDot,
     Underscore,
@@ -35,8 +39,16 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let mut out = Vec::new();
+    let mut brace_depth: i32 = 0;
     while i < chars.len() {
         let c = chars[i];
+        if c == '\n' {
+            if brace_depth > 0 {
+                out.push(Token::Newline);
+            }
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             i += 1;
             continue;
@@ -172,6 +184,20 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
             }
             ')' => {
                 out.push(Token::RParen);
+                i += 1;
+            }
+            '{' => {
+                out.push(Token::LBrace);
+                brace_depth += 1;
+                i += 1;
+            }
+            '}' => {
+                out.push(Token::RBrace);
+                brace_depth = (brace_depth - 1).max(0);
+                i += 1;
+            }
+            ';' => {
+                out.push(Token::Semi);
                 i += 1;
             }
             ',' => {
@@ -391,9 +417,14 @@ impl Parser {
                 }
             }
             Token::LParen => {
-                let e = self.parse_expr_bp(0)?;
-                self.expect(&Token::RParen, "')'")?;
-                Ok(e)
+                if self.peek() == &Token::RParen {
+                    self.next();
+                    Ok(Expr::EmptySet)
+                } else {
+                    let e = self.parse_expr_bp(0)?;
+                    self.expect(&Token::RParen, "')'")?;
+                    Ok(e)
+                }
             }
             Token::Minus => {
                 let e = self.parse_prefix()?;
@@ -505,7 +536,143 @@ impl Parser {
         Ok(e)
     }
 
+    fn skip_separators(&mut self) {
+        while matches!(self.peek(), Token::Newline | Token::Semi) {
+            self.next();
+        }
+    }
+
+    fn try_parse_empty_marker(&mut self) -> bool {
+        match self.peek() {
+            Token::EmptySet => {
+                self.next();
+                true
+            }
+            Token::Ident(s) if s == "empty" || s == "∅" => {
+                self.next();
+                true
+            }
+            Token::LParen if self.peek_at(1) == &Token::RParen => {
+                self.next();
+                self.next();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_system(&mut self, var: String, horizon: Option<Expr>) -> Result<SolveSystem> {
+        self.expect(&Token::LBrace, "'{'")?;
+        let mut constraints: Vec<SolveConstraint> = Vec::new();
+        loop {
+            self.skip_separators();
+            if self.peek() == &Token::RBrace {
+                self.next();
+                break;
+            }
+            let lhs = self.parse_expr_bp(0)?;
+            let constraint = match self.peek().clone() {
+                Token::Assign => {
+                    self.next();
+                    if self.try_parse_empty_marker() {
+                        SolveConstraint::Silence { lhs }
+                    } else {
+                        let rhs = self.parse_expr_bp(0)?;
+                        SolveConstraint::Equation { lhs, rhs }
+                    }
+                }
+                Token::Neq => {
+                    self.next();
+                    if self.try_parse_empty_marker() {
+                        SolveConstraint::Existence { lhs }
+                    } else {
+                        let rhs = self.parse_expr_bp(0)?;
+                        SolveConstraint::NonIdentity { lhs, rhs }
+                    }
+                }
+                other => {
+                    return Err(GlasError::msg(format!(
+                        "expected '=' or '!=' in solve constraint, found {:?}",
+                        other
+                    )));
+                }
+            };
+            constraints.push(constraint);
+            match self.peek() {
+                Token::Newline | Token::Semi => self.skip_separators(),
+                Token::RBrace => {
+                    self.next();
+                    break;
+                }
+                other => {
+                    return Err(GlasError::msg(format!(
+                        "expected constraint separator or '}}' in solve system, found {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        if constraints.is_empty() {
+            return Err(GlasError::msg(
+                "solve system requires at least one constraint inside '{ ... }'",
+            ));
+        }
+        if !constraints.iter().any(|c| {
+            c.exprs()
+                .into_iter()
+                .any(|e| crate::ast::contains_ident(e, &var))
+        }) {
+            return Err(GlasError::msg(format!(
+                "solve variable '{}' is not used in any system constraint",
+                var
+            )));
+        }
+        Ok(SolveSystem {
+            var,
+            horizon,
+            constraints,
+        })
+    }
+
+    fn finish_system(&mut self, system: SolveSystem) -> Result<Stmt> {
+        if self.peek() != &Token::Eof {
+            return Err(GlasError::msg(format!(
+                "unexpected trailing token {:?} in solve",
+                self.peek()
+            )));
+        }
+        Ok(Stmt::Solve(SolveKind::System(system)))
+    }
+
     fn parse_solve(&mut self) -> Result<Stmt> {
+        // `solve { ... }` — implicit unknown `x`, no horizon.
+        if self.peek() == &Token::LBrace {
+            let system = self.parse_system("x".to_string(), None)?;
+            return self.finish_system(system);
+        }
+        // `solve <var> { ... }` or `solve <var>: <horizon> { ... }`.
+        // The colon is a horizon separator only when a `{...}` block follows;
+        // otherwise backtrack and parse legacy `solve x : B = C` (rotor).
+        if let Token::Ident(var) = self.peek().clone() {
+            if self.peek_at(1) == &Token::LBrace {
+                self.next();
+                let system = self.parse_system(var, None)?;
+                return self.finish_system(system);
+            }
+            if self.peek_at(1) == &Token::Colon {
+                let save = self.pos;
+                self.next();
+                self.next();
+                let parsed = self.parse_expr_bp(0);
+                if let Ok(horizon) = parsed {
+                    if self.peek() == &Token::LBrace {
+                        let system = self.parse_system(var, Some(horizon))?;
+                        return self.finish_system(system);
+                    }
+                }
+                self.pos = save;
+            }
+        }
         let a = self.parse_expr_bp(0)?;
         match self.peek().clone() {
             Token::QuestionOp => {
@@ -523,6 +690,19 @@ impl Parser {
             }
             Token::Assign => {
                 self.next();
+                if self.try_parse_empty_marker() {
+                    if self.peek() != &Token::Eof {
+                        return Err(GlasError::msg(format!(
+                            "unexpected trailing token {:?} in solve",
+                            self.peek()
+                        )));
+                    }
+                    return Ok(Stmt::Solve(SolveKind::System(SolveSystem {
+                        var: "x".to_string(),
+                        horizon: None,
+                        constraints: vec![SolveConstraint::Silence { lhs: a }],
+                    })));
+                }
                 let rhs = self.parse_expr_bp(0)?;
                 if self.peek() != &Token::Eof {
                     return Err(GlasError::msg(format!(
@@ -534,26 +714,33 @@ impl Parser {
             }
             Token::Neq => {
                 self.next();
-                match self.next() {
-                    Token::EmptySet => {}
-                    Token::Ident(s) if s == "empty" || s == "∅" => {}
-                    other => {
+                if self.try_parse_empty_marker() {
+                    if self.peek() != &Token::Eof {
                         return Err(GlasError::msg(format!(
-                            "expected ∅ after '!=', found {:?}",
-                            other
+                            "unexpected trailing token {:?} in solve",
+                            self.peek()
                         )));
                     }
+                    return Ok(Stmt::Solve(SolveKind::Existence { lhs: a }));
                 }
+                let rhs = self.parse_expr_bp(0)?;
                 if self.peek() != &Token::Eof {
                     return Err(GlasError::msg(format!(
                         "unexpected trailing token {:?} in solve",
                         self.peek()
                     )));
                 }
-                Ok(Stmt::Solve(SolveKind::Existence { lhs: a }))
+                if rhs == Expr::EmptySet {
+                    return Ok(Stmt::Solve(SolveKind::Existence { lhs: a }));
+                }
+                Ok(Stmt::Solve(SolveKind::System(SolveSystem {
+                    var: "x".to_string(),
+                    horizon: None,
+                    constraints: vec![SolveConstraint::NonIdentity { lhs: a, rhs }],
+                })))
             }
             other => Err(GlasError::msg(format!(
-                "solve expects '=', '!= ∅', or '?op', found {:?}",
+                "solve expects '=', '!=', '?op', or a '{{ ... }}' system, found {:?}",
                 other
             ))),
         }

@@ -95,6 +95,7 @@ Solaris                  # bare identifier: symbols, lenses, then corpus titles
 "Solaris"                # arbitrary natural-language text literal
 
 "Personal craft"         # plain quotes are always arbitrary text
+() | ∅                   # keyboard / Unicode empty crystal (silence)
 @"New Atlantis" | Bensalem | _ | $2
 A + B          # constellation sum
 A - B          # orthogonal rejection
@@ -123,11 +124,26 @@ X * 2.5 | 0.5 * X          # scale weight (cultivation) or operand influence (al
 
 bridge A, B                # structural midpoint maximizing min(s(x,A), s(x,B))
 solve lhs(x) = rhs(x)      # parallel execution-based equation solve
-solve lhs(x) != ∅          # existence study
+solve lhs(x) != ∅          # existence study (also != () / = ())
 solve A ?op B = C          # operator search over + - & >> :
+
+# Systems of constraints with optional unknown and horizon domain
+solve { (atmosphere >> x) = (ars >> x); x != atmosphere; x & ars = () }
+solve r { @"Francis Bacon" >> r = @"New Atlantis" }
+solve x: Religion { x & "personal deity" = () }
+solve x: (ars - me) {
+    (x >> chaos) = (x >> order)
+    x != @"Umberto Eco"
+}
 ```
 
- ### Cultivation weights and idempotence
+Inside `{ ... }`, constraints may be separated by newlines and/or `;`; the REPL uses a
+continuation prompt `..> ` until braces balance, and `:load` / `glas play` / `:save`
+round-trip multi-line blocks. A horizon (`x: H`) evaluates `H` once, scores all
+eligible symbols and documents against it (without excluding `H`'s own constituent
+documents), and restricts the parallel solver to the qualifying horizon members.
+
+### Cultivation weights and idempotence
 
 Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0`. Repeating it with the same polarity
 is a no-op, including when an explicit non-unit weight is already set. Explicit `sym += X * 2.5` assigns `2.5`

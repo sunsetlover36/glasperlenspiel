@@ -9,7 +9,7 @@ use glas::engine::{Engine, RunResult};
 use glas::ingest;
 use glas::jev;
 use glas::parser::parse_expr_str;
-use glas::repl::Session;
+use glas::repl::{run_play, Session};
 
 fn dim() -> usize {
     8
@@ -2814,4 +2814,419 @@ fn integrity_core_similarity_alias_dedup_and_solve_sensitivity() {
         algebra::crystal_similarity(e4.data(), &a, &q).to_bits(),
         algebra::crystal_similarity(e4.data(), &z, &q).to_bits()
     );
+}
+
+#[test]
+fn patch01_empty_set_keyboard_and_existing_syntax() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    assert_eq!(parse_expr_str("()").unwrap(), glas::ast::Expr::EmptySet);
+    assert_eq!(
+        parse_expr_str("∅").unwrap(),
+        glas::ast::Expr::EmptySet
+    );
+    let e_paren = match engine
+        .eval_ast(&parse_expr_str("()").unwrap())
+        .unwrap()
+    {
+        Value::Crystal(c) => c,
+        _ => panic!("expected crystal"),
+    };
+    let e_unicode = match engine
+        .eval_ast(&parse_expr_str("∅").unwrap())
+        .unwrap()
+    {
+        Value::Crystal(c) => c,
+        _ => panic!("expected crystal"),
+    };
+    assert!(e_paren.is_empty());
+    assert!(e_unicode.is_empty());
+    assert_eq!(e_paren.max_score.to_bits(), e_unicode.max_score.to_bits());
+
+    // Zero-arg live function declaration and call remain intact; `()` inside a
+    // body is the empty crystal.
+    engine
+        .execute("let live() = @\"Alpha One\"")
+        .unwrap();
+    engine.execute("let silent() = ()").unwrap();
+    let live = eval_crystal(&mut engine, "live()");
+    assert!(!live.is_empty());
+    let silent = eval_crystal(&mut engine, "silent()");
+    assert!(silent.is_empty());
+
+    // `!= ()` and `!= ∅` produce identical existence solutions.
+    let r_paren = match engine
+        .execute("solve (@\"Alpha One\" >> x) != ()")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    let r_empty = match engine
+        .execute("solve (@\"Alpha One\" >> x) != ∅")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(r_paren.solutions.len(), r_empty.solutions.len());
+    for (a, b) in r_paren.solutions.iter().zip(r_empty.solutions.iter()) {
+        assert_eq!(a.label, b.label);
+        assert_eq!(a.score.to_bits(), b.score.to_bits());
+    }
+
+    // `expr = ()` parses as a silence requirement (single-line and block).
+    let silence = match engine
+        .execute("solve @\"Alpha One\" - @\"Alpha One\" = ()")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(silence.kind, "system");
+    assert!(!silence.solutions.is_empty());
+    let silence_block = match engine
+        .execute("solve x { x & () = () }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(silence_block.kind, "system");
+
+    // Custom unknown variable names and horizon expressions parse only when a
+    // `{ ... }` block follows; otherwise `:` remains the binary rotor.
+    match glas::parser::parse_statement(
+        "solve r { @\"Alpha One\" >> r = @\"Alpha Two\" }",
+    )
+    .unwrap()
+    {
+        glas::ast::Stmt::Solve(glas::ast::SolveKind::System(sys)) => {
+            assert_eq!(sys.var, "r");
+            assert!(sys.horizon.is_none());
+            assert_eq!(sys.constraints.len(), 1);
+        }
+        other => panic!("unexpected parse: {:?}", other),
+    }
+    match glas::parser::parse_statement(
+        "solve x: (@\"Alpha One\" - @\"Gamma One\") { x != () }",
+    )
+    .unwrap()
+    {
+        glas::ast::Stmt::Solve(glas::ast::SolveKind::System(sys)) => {
+            assert_eq!(sys.var, "x");
+            assert!(sys.horizon.is_some());
+        }
+        other => panic!("unexpected parse: {:?}", other),
+    }
+    match glas::parser::parse_statement(
+        "solve x : @\"Alpha One\" = @\"Beta Two\"",
+    )
+    .unwrap()
+    {
+        glas::ast::Stmt::Solve(glas::ast::SolveKind::Equation { .. }) => {}
+        other => panic!("legacy rotor solve should parse as equation: {:?}", other),
+    }
+    assert!(glas::parser::parse_statement("solve { }").is_err());
+    assert!(glas::parser::parse_statement("solve r { x != () }").is_err());
+}
+
+#[test]
+fn patch01_trivial_root_elimination_and_period2_cycle() {
+    // --- Trivial root elimination (Naive fixture gives a clean structural bridge)
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("trivial");
+    let mut items = Vec::new();
+    let unit = |i: usize| {
+        let mut v = vec![0.0f32; 8];
+        v[i] = 1.0;
+        v
+    };
+    let mix = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 8];
+        for (i, w) in parts {
+            v[*i] += *w;
+        }
+        normalize(&v)
+    };
+    add_doc(&mut items, "doc_a", "Doc A", Some(2000), vec![unit(0)]);
+    add_doc(&mut items, "doc_b", "Doc B", Some(2001), vec![unit(1)]);
+    add_doc(
+        &mut items,
+        "doc_c1",
+        "Doc C1",
+        Some(2002),
+        vec![mix(&[(0, 0.6), (1, 0.8)])],
+    );
+    add_doc(
+        &mut items,
+        "doc_c2",
+        "Doc C2",
+        Some(2003),
+        vec![mix(&[(0, 0.62), (1, 0.78)])],
+    );
+    add_doc(&mut items, "bridge_x", "Bridge X", Some(2004), vec![unit(2)]);
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.set_law(LawMode::Naive);
+
+    let equation_only = match engine
+        .execute("solve { (@\"Doc A\" >> x) = (@\"Doc B\" >> x) }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert!(equation_only.solutions.iter().any(|s| s.label == "doc_a"));
+    assert!(equation_only.solutions.iter().any(|s| s.label == "doc_c1"));
+    assert!(equation_only.solutions.iter().any(|s| s.label == "bridge_x"));
+
+    let constrained = match engine
+        .execute(
+            "solve { (@\"Doc A\" >> x) = (@\"Doc B\" >> x); x != @\"Doc A\"; x & @\"Doc B\" = () }",
+        )
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(constrained.kind, "system");
+    assert_eq!(constrained.solutions[0].label, "bridge_x");
+    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_a"));
+    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_b"));
+    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_c1"));
+    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_c2"));
+
+    // --- Period-2 cycle vs fixed point with exact f16-friendly vectors.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dir2 = tmp2.path().join("cycle");
+    let mut items2 = Vec::new();
+    let a = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let b = vec![0.5f32, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
+    let th = 1.0f32.to_radians();
+    let s = th.sin() / 3.0f32.sqrt();
+    let fixed = vec![th.cos(), s, s, s, 0.0, 0.0, 0.0, 0.0];
+    add_doc(&mut items2, "cyc_a", "Cycle A", Some(2000), vec![a]);
+    add_doc(&mut items2, "cyc_b", "Cycle B", Some(2001), vec![b]);
+    add_doc(&mut items2, "fix_f", "Fix F", Some(2002), vec![fixed]);
+    Cartridge::create(&dir2, &items2, &[]).unwrap();
+    let mut e2 = Engine::open(&dir2).unwrap();
+    e2.set_law(LawMode::Naive);
+    e2.execute("let f(x) = @\"Cycle B\" - (x - @\"Cycle A\")")
+        .unwrap();
+
+    // Fixed candidate maps to a crystal that is similar enough to itself that
+    // the `f(x) != x` gate must reject it.
+    let f_fix = eval_crystal(&mut e2, "f(@\"Fix F\")");
+    let fix_doc = eval_crystal(&mut e2, "@\"Fix F\"");
+    assert!(
+        algebra::crystal_similarity(e2.data(), &f_fix, &fix_doc) >= 0.78,
+        "fixture fixed candidate should trigger non-identity gate"
+    );
+
+    let cycle = match e2
+        .execute("solve x { f(f(x)) = x; f(x) != x }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    let labels: Vec<&str> = cycle
+        .solutions
+        .iter()
+        .take(2)
+        .map(|s| s.label.as_str())
+        .collect();
+    assert!(labels.contains(&"cyc_a") && labels.contains(&"cyc_b"));
+    assert!(!cycle.solutions.iter().any(|s| s.label == "fix_f"));
+}
+
+#[test]
+fn patch01_horizon_domains_filtering_and_constituents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("horizon");
+    let mut items = Vec::new();
+    let unit = |i: usize| {
+        let mut v = vec![0.0f32; 8];
+        v[i] = 1.0;
+        v
+    };
+    let neg = |i: usize| {
+        let mut v = vec![0.0f32; 8];
+        v[i] = -1.0;
+        v
+    };
+    let mix = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 8];
+        for (i, w) in parts {
+            v[*i] += *w;
+        }
+        normalize(&v)
+    };
+    add_doc(&mut items, "religion", "Religion", Some(2000), vec![unit(0)]);
+    add_doc(
+        &mut items,
+        "zzz_core",
+        "ZZZ Core",
+        Some(2001),
+        vec![mix(&[(0, 0.98), (3, 0.2)])],
+    );
+    add_doc(
+        &mut items,
+        "peripheral",
+        "Peripheral",
+        Some(2002),
+        vec![mix(&[(0, 0.5), (4, 0.866)])],
+    );
+    add_doc(&mut items, "deity", "Deity", Some(2003), vec![unit(5)]);
+    add_doc(&mut items, "mem_a", "Memory A", Some(2004), vec![unit(1)]);
+    add_doc(&mut items, "mem_b", "Memory B", Some(2005), vec![unit(2)]);
+    // Symmetric +/- distractors keep the corpus mean near zero while pushing
+    // the document count well beyond the global 400-candidate coarse budget.
+    for i in 0..450 {
+        add_doc(
+            &mut items,
+            &format!("noise_{:03}", i),
+            &format!("Noise {}", i),
+            Some(2100 + i as i32),
+            vec![if i % 2 == 0 { unit(6) } else { neg(6) }],
+        );
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    // Unbounded coarse top-400 misses `zzz_core` (alphabetical tie on zero seed).
+    let unbounded = match engine.execute("solve { x != () }").unwrap() {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert!(!unbounded.solutions.iter().any(|s| s.label == "zzz_core"));
+
+    // Horizon scans all documents for horizon affinity and recovers zzz_core.
+    let horizon = match engine
+        .execute("solve x: @\"Religion\" { x != () }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    assert_eq!(horizon.kind, "system");
+    assert_eq!(horizon.var, "x");
+    assert!(
+        horizon.solutions.iter().any(|s| s.label == "zzz_core"),
+        "horizon should recover zzz_core: {:?}",
+        horizon.solutions.iter().map(|s| &s.label).collect::<Vec<_>>()
+    );
+    assert!(horizon.scanned <= 400);
+
+    // Pure-exclusion horizon query ranks prototypical Religion members without
+    // Deity above peripheral members.
+    let excl = match engine
+        .execute("solve x: @\"Religion\" { x & @\"Deity\" = () }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    let pos_core = excl
+        .solutions
+        .iter()
+        .position(|s| s.label == "zzz_core")
+        .expect("zzz_core should be in pure-exclusion horizon results");
+    let pos_peripheral = excl
+        .solutions
+        .iter()
+        .position(|s| s.label == "peripheral")
+        .expect("peripheral should be in pure-exclusion horizon results");
+    assert!(pos_core < pos_peripheral);
+    assert!(!excl.solutions.iter().any(|s| s.label == "deity"));
+    for s in &excl.solutions {
+        assert!(s.score.is_finite() && (0.0..=1.0).contains(&s.score));
+    }
+
+    // `solve x: me` allows me's constituent documents as solutions.
+    engine.execute("let me").unwrap();
+    engine.execute("me += @\"Memory A\"").unwrap();
+    engine.execute("me += @\"Memory B\"").unwrap();
+    let me_rep = match engine
+        .execute("solve x: me { x & @\"Deity\" = () }")
+        .unwrap()
+    {
+        RunResult::Solved(r) => r,
+        other => panic!("expected solve, got {:?}", other),
+    };
+    let labels: Vec<&str> = me_rep.solutions.iter().map(|s| s.label.as_str()).collect();
+    assert!(labels.contains(&"mem_a"));
+    assert!(labels.contains(&"mem_b"));
+    assert!(!labels.contains(&"deity"));
+}
+
+#[test]
+fn patch01_multiline_system_save_load_play_and_accumulation() {
+    let (_tmp, dir) = build_general();
+    let block = "solve x: @\"Alpha One\" {\n    x != ()\n    x != @\"Beta Two\"\n}";
+    // Interactive accumulation uses the same balance helper as run_repl.
+    let lines = block.split('\n');
+    let mut pending = String::new();
+    let mut complete: Option<String> = None;
+    for line in lines {
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(line);
+        let bal = glas::repl::brace_balance_delta(&pending);
+        assert!(bal >= 0);
+        if bal == 0 {
+            complete = Some(std::mem::take(&mut pending));
+        }
+    }
+    assert_eq!(complete.as_deref(), Some(block));
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let out = session.handle_line(&complete.unwrap(), false).unwrap();
+    let text = out.join("\n");
+    assert!(
+        text.contains("solve · system"),
+        "system header missing: {}",
+        text
+    );
+    assert!(
+        text.contains("x: @\"Alpha One\" { 2 constraints }"),
+        "system summary missing: {}",
+        text
+    );
+
+    // Save and reload the multi-line move losslessly into a fresh session.
+    let saved = tempfile::NamedTempFile::new().unwrap();
+    session
+        .handle_line(&format!(":save {}", saved.path().display()), false)
+        .unwrap();
+    let saved_text = std::fs::read_to_string(saved.path()).unwrap();
+    assert!(saved_text.contains("solve x: @\"Alpha One\" {\n"));
+    assert!(saved_text.contains("\n    x != ()\n"));
+    assert!(saved_text.trim_end().ends_with('}'));
+
+    let parsed = glas::repl::collect_script_statements(&saved_text);
+    let solve_stmt = parsed
+        .iter()
+        .find(|(_, s)| s.trim_start().starts_with("solve"))
+        .expect("saved file should contain the solve block");
+    assert_eq!(solve_stmt.0, 2);
+    assert!(solve_stmt.1.contains("\n"));
+
+    let mut loaded = Session::new(Engine::open(&dir).unwrap());
+    let load_out = loaded
+        .handle_line(&format!(":load {}", saved.path().display()), false)
+        .unwrap();
+    let load_text = load_out.join("\n");
+    assert!(load_text.contains("02> solve x: @\"Alpha One\" {"));
+    assert!(load_text.contains("solve · system"));
+    assert!(
+        loaded.nodes.iter().any(|n| n.is_move && n.line.contains('\n')),
+        "loaded multi-line move should remain in the live tree"
+    );
+
+    // Deterministic batch replay handles the multi-line block too.
+    run_play(saved.path(), Engine::open(&dir).unwrap(), false).unwrap();
 }

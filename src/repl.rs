@@ -41,6 +41,85 @@ fn is_legacy_pragma(line: &str) -> bool {
     )
 }
 
+/// Lexer-aware brace balance for `{ ... }` blocks, ignoring braces inside
+/// single/double-quoted strings and `#` / `//` comments.
+pub fn brace_balance_delta(src: &str) -> i32 {
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    let mut bal = 0i32;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let quote = c;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '#' {
+            if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '{' {
+            bal += 1;
+        } else if c == '}' {
+            bal -= 1;
+        }
+        i += 1;
+    }
+    bal
+}
+
+pub fn collect_script_statements(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i].trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let start_line = i + 1;
+        let mut buf = String::from(lines[i]);
+        let mut bal = brace_balance_delta(&buf);
+        while bal > 0 && i + 1 < lines.len() {
+            i += 1;
+            buf.push('\n');
+            buf.push_str(lines[i]);
+            bal = brace_balance_delta(&buf);
+        }
+        out.push((start_line, buf));
+        i += 1;
+    }
+    out
+}
+
+fn compact_line_header(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn truncate(s: &str, max: usize) -> String {
     let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max {
@@ -213,7 +292,13 @@ pub fn render_solve_lines(
         report.scanned,
         law.name()
     )));
-    let label = if report.kind == "op-search" { "op" } else { "x" };
+    let label = if report.kind == "op-search" {
+        "op"
+    } else if report.kind == "system" {
+        report.var.as_str()
+    } else {
+        "x"
+    };
     for (i, sol) in report.solutions.iter().take(4).enumerate() {
         let title = match &sol.value {
             Value::Crystal(c) => c
@@ -614,6 +699,7 @@ impl Session {
                 "       let x = ... | let live() = ... | f(x) = ... | let a | a += #1 | a -= _".into(),
                 "       a += @\"Title\" | a += \"personal note\" | a += X * 2.5 | bridge A, B | solve ...".into(),
                 "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
+                "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> = <rubric> · :quit".into(),
@@ -646,20 +732,21 @@ impl Session {
         let mut streamed: Vec<String> = Vec::new();
         let mut executed = 0usize;
         let mut stopped: Option<String> = None;
-        for raw in text.lines() {
-            let t = raw.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
+        let statements = collect_script_statements(&text);
+        for (start_line, stmt) in statements {
             if self.engine.is_interrupted() || crate::interrupt::is_interrupted() {
                 stopped = Some("interrupted".to_string());
                 break;
             }
-            let header = p.dim(&format!("{:02}> {}", executed + 1, t));
+            let header = p.dim(&format!(
+                "{:02}> {}",
+                executed + 1,
+                compact_line_header(&stmt)
+            ));
             println!("{}", header);
             let _ = io::stdout().flush();
             streamed.push(header);
-            match self.handle_line(t, color) {
+            match self.handle_line(&stmt, color) {
                 Ok(lines) => {
                     for l in lines {
                         println!("{}", l);
@@ -673,7 +760,7 @@ impl Session {
                     let line = if msg == "interrupted" {
                         p.dim("interrupted")
                     } else {
-                        format!("! {}", msg)
+                        format!("! line {}: {}", start_line, msg)
                     };
                     println!("{}", line);
                     let _ = io::stdout().flush();
@@ -1103,18 +1190,51 @@ pub fn run_repl(engine: Engine) -> Result<()> {
         session.engine.law.name(),
         session.engine.data().len()
     );
+    let mut pending = String::new();
     loop {
-        let prompt = session.prompt();
+        let prompt = if pending.is_empty() {
+            session.prompt()
+        } else {
+            "..> ".to_string()
+        };
         match rl.readline(&prompt) {
             Ok(line) => {
-                if !line.trim().is_empty() {
-                    let _ = rl.add_history_entry(line.as_str());
+                if !pending.is_empty()
+                    && (session.engine.is_interrupted() || crate::interrupt::is_interrupted())
+                {
+                    pending.clear();
+                    session.engine.clear_interrupt();
+                    crate::interrupt::clear();
+                    println!("cancelled");
+                    continue;
+                }
+                if pending.is_empty() {
+                    pending.push_str(&line);
+                } else {
+                    pending.push('\n');
+                    pending.push_str(&line);
+                }
+                let bal = brace_balance_delta(&pending);
+                if bal < 0 {
+                    println!("! unbalanced closing brace");
+                    pending.clear();
+                    session.engine.clear_interrupt();
+                    crate::interrupt::clear();
+                    continue;
+                }
+                if bal > 0 {
+                    // Continue reading the multi-line `{ ... }` block.
+                    continue;
+                }
+                let complete = std::mem::take(&mut pending);
+                if !complete.trim().is_empty() {
+                    let _ = rl.add_history_entry(complete.as_str());
                 }
                 session.engine.clear_interrupt();
                 crate::interrupt::clear();
-                let trimmed = line.trim();
+                let trimmed = complete.trim();
                 let is_load = trimmed == ":load" || trimmed.starts_with(":load ");
-                match session.handle_line(&line, color) {
+                match session.handle_line(&complete, color) {
                     Ok(lines) => {
                         if !is_load {
                             for l in lines {
@@ -1140,6 +1260,10 @@ pub fn run_repl(engine: Engine) -> Result<()> {
             Err(ReadlineError::Interrupted) => {
                 session.engine.clear_interrupt();
                 crate::interrupt::clear();
+                if !pending.is_empty() {
+                    pending.clear();
+                    println!("cancelled");
+                }
                 continue;
             }
             Err(ReadlineError::Eof) => break,
@@ -1162,16 +1286,14 @@ pub fn run_play(file: &Path, engine: Engine, color: bool) -> Result<()> {
     }
     engine.begin_replay_scope()?;
     let mut session = Session::new(engine);
-    for (lineno, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        match session.handle_line(trimmed, color) {
+    let statements = collect_script_statements(&text);
+    for (start_line, stmt) in statements {
+        let trimmed = stmt.trim();
+        match session.handle_line(&stmt, color) {
             Ok(lines) => {
                 if trimmed.starts_with(':') || !lines.is_empty() {
                     if trimmed.starts_with(':') {
-                        println!("{}> {}", format!("{:02}", lineno + 1), trimmed);
+                        println!("{}> {}", format!("{:02}", start_line), trimmed);
                     }
                     for l in lines {
                         println!("{}", l);
@@ -1179,7 +1301,7 @@ pub fn run_play(file: &Path, engine: Engine, color: bool) -> Result<()> {
                 }
             }
             Err(e) => {
-                eprintln!("{}:{}: {}", file.display(), lineno + 1, e);
+                eprintln!("{}:{}: {}", file.display(), start_line, e);
                 return Err(e);
             }
         }

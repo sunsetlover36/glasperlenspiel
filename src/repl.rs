@@ -426,6 +426,8 @@ pub struct ParsedAddCommand {
     pub depth: Option<usize>,
     pub max_pages: Option<usize>,
     pub focus: Option<String>,
+    pub rubric: Option<String>,
+    pub min_score: Option<f32>,
     pub no_jev: bool,
     pub yes: bool,
     pub by_expr: Option<String>,
@@ -538,6 +540,8 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
     let mut depth = None;
     let mut max_pages = None;
     let mut focus = None;
+    let mut rubric = None;
+    let mut min_score = None;
     let mut no_jev = false;
     let mut yes = false;
     let mut i = 0usize;
@@ -559,6 +563,25 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
                 let v = tokens.get(i).ok_or_else(|| GlasError::msg("usage: --focus \"<rubric>\""))?;
                 focus = Some(v.clone());
             }
+            "--rubric" => {
+                i += 1;
+                let v = tokens.get(i).ok_or_else(|| GlasError::msg("usage: --rubric \"<rubric>\""))?;
+                if v.trim().is_empty() {
+                    return Err(GlasError::msg("--rubric cannot be empty"));
+                }
+                rubric = Some(v.clone());
+            }
+            "--min-score" => {
+                i += 1;
+                let v = tokens.get(i).ok_or_else(|| GlasError::msg("usage: --min-score <0..1>"))?;
+                let score = v.parse::<f32>().map_err(|_| {
+                    GlasError::msg("--min-score must be a number between 0 and 1")
+                })?;
+                if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                    return Err(GlasError::msg("--min-score must be between 0 and 1"));
+                }
+                min_score = Some(score);
+            }
             "--no-jev" | "--no-jev-gate" => no_jev = true,
             "-y" | "--yes" => yes = true,
             other if other.starts_with("--") => {
@@ -577,7 +600,7 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         i += 1;
     }
     let target = target.ok_or_else(|| {
-        GlasError::msg("usage: :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--no-jev] [-y|--yes] [by <expr>]")
+        GlasError::msg("usage: :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y|--yes] [by <expr>]")
     })?;
     if focus.is_some() && by_expr.is_some() {
         return Err(GlasError::msg(
@@ -595,6 +618,8 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         depth,
         max_pages,
         focus,
+        rubric,
+        min_score,
         no_jev,
         yes,
         by_expr,
@@ -1568,7 +1593,7 @@ impl Session {
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
-                "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--no-jev] [-y] [by <expr>]".into(),
+                "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y] [by <expr>]".into(),
                 "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
                 "     :clear (clear the terminal screen; alias :cls) · :why [<expr>] [\"question\"]".into(),
             ]),
@@ -1633,6 +1658,11 @@ impl Session {
         };
         let gate_enabled = jev_client.is_some();
         let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
+        let rubric = parsed
+            .rubric
+            .clone()
+            .unwrap_or_else(|| prepare::DEFAULT_JEV_RUBRIC.to_string());
+        let min_score = parsed.min_score.unwrap_or(0.35);
 
         let (kept_docs, kept_chunks, rejected_count, top_docs) = if is_url {
             let steer = if let Some(expr) = parsed.by_expr.as_deref() {
@@ -1655,8 +1685,8 @@ impl Session {
                 same_domain: false,
                 skip_existing: true,
                 jev_gate: gate_enabled,
-                rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
-                min_score: 0.35,
+                rubric: rubric.clone(),
+                min_score,
                 focus: parsed.focus.clone(),
                 steer,
                 cache_dir: Some(staging_root.clone()),
@@ -1676,8 +1706,8 @@ impl Session {
                 cartridge: Some(cart_dir.clone()),
                 skip_existing: true,
                 jev_gate: gate_enabled,
-                rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
-                min_score: 0.35,
+                rubric: rubric.clone(),
+                min_score,
                 cache_dir: Some(staging_root.clone()),
             };
             let summary = prepare::prepare_path_optional_llm(

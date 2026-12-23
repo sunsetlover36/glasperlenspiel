@@ -5969,3 +5969,27 @@ fn time_filter_reanchors_core_for_distinct_eras() {
         res.witnesses.iter().map(|w| w.doc_key.clone()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn repl_add_accepts_rubric_and_min_score() {
+    let parsed = glas::repl::parse_add_command(
+        r#"https://example.com/essay --rubric "Only substantive essays" --min-score 0.42 --depth 2"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.rubric.as_deref(), Some("Only substantive essays"));
+    assert_eq!(parsed.min_score, Some(0.42));
+    assert_eq!(parsed.depth, Some(2));
+
+    let local = glas::repl::parse_add_command(
+        r#"essays.txt --rubric "Personal notes" --min-score 0.2 -y"#,
+    )
+    .unwrap();
+    assert_eq!(local.rubric.as_deref(), Some("Personal notes"));
+    assert_eq!(local.min_score, Some(0.2));
+    assert!(local.yes);
+
+    assert!(glas::repl::parse_add_command("https://example.com --min-score 1.5").is_err());
+    assert!(glas::repl::parse_add_command("https://example.com --min-score nope").is_err());
+    assert!(glas::repl::parse_add_command(r#"https://example.com --rubric """#).is_err());
+    assert!(glas::repl::parse_add_command(r#"https://example.com --rubric "" "#).is_err());
+}

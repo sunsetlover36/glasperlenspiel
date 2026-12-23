@@ -155,7 +155,7 @@ Meta-commands (they do not consume moves):
 | `:lens <name> [@ <seed expr>] = "<rubric>"` | Score 120 distinct documents (rubric-guided or seeded) via Jev, cache `jev_scores`, print coverage and Position Card |
 | `:setup [show]` | Configure API keys/default cartridge or show masked config |
 | `:add <path> [-y]` | Prepare a local file/dir, preview kept/rejected, then ingest and hot-reload the live cartridge |
-| `:add <url>` / `:crawl <url>` | Crawl a URL (no LLM), optional `by <expr>` link steering, preview `[Y/n/inspect]`, then hot-reload |
+| `:add <url>` / `:crawl <url>` | Crawl a URL (no LLM), optional `by <expr>` link steering, `--rubric "..."`, `--min-score N`, preview `[Y/n/inspect]`, then hot-reload |
 | `:save <file.glas>`, `:load <file.glas>` | Save/load the current line |
 | `:solve full` | Scan the full candidate pool instead of the coarse top-400 |
 | `:why [<expr>] ["question"]` | Dry read-only explainer: send up to 4 witnesses (full passages) to OpenRouter for concise evidence-grounded bullets or a direct answer; `:why _ "question"` asks about the last result |
@@ -310,7 +310,8 @@ Inside the REPL (outside `:load` replay overlays):
 state — `_`, user symbols, lenses, text literals, functions — to a non-empty `Crystal`, batch-embeds
 outgoing link texts (anchor + surrounding context) into the cartridge's embedding space, and ranks
 which links to follow. Jev page-gating remains active when a Jev key exists in env/config (unless
-`--no-jev`). `--focus` and `by <expr>` cannot be mixed in the same REPL call.
+`--no-jev`); `--rubric "..."` sets the gate rubric and `--min-score N` sets the 0..1 threshold
+(default rubric with 0.35). `--focus` and `by <expr>` cannot be mixed in the same REPL call.
 
 Staging outputs and shared caches live under `<cartridge>/staging/` (`staged.jsonl`,
 `rejected.jsonl`, `crawl_cache.sqlite`, `prepare_cache.sqlite`). Without `-y`, `:add`/`:crawl`

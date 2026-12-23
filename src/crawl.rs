@@ -39,6 +39,176 @@ pub const CRAWL_SKIP_DOMAINS: &[&str] = &[
 
 const MIN_PAGE_WORDS: usize = 150;
 
+const WIKI_SKIP_NAMESPACES: &[&str] = &[
+    "special",
+    "file",
+    "help",
+    "category",
+    "talk",
+    "wikipedia",
+    "template",
+    "portal",
+    "draft",
+    "module",
+    "mediawiki",
+    "user",
+    "book",
+    "timedtext",
+    "media",
+    "gadget",
+    "topic",
+    "wikimedia",
+];
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn urlencode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Returns `(language, title)` when `url` points at a Wikipedia article
+/// (`https://<lang>.wikipedia.org/wiki/<Title>`), excluding project and
+/// special namespaces such as `Special:`, `File:`, `Help:`, `Category:`,
+/// `Talk:` and `Wikipedia:`.
+pub fn wikipedia_article_url(url: &str) -> Option<(String, String)> {
+    let u = Url::parse(url).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let lang_raw = host.strip_suffix(".wikipedia.org")?;
+    let lang = lang_raw.strip_suffix(".m").unwrap_or(lang_raw);
+    if lang.is_empty() || lang.contains('.') {
+        return None;
+    }
+    let mut segs = u.path_segments()?;
+    if segs.next()? != "wiki" {
+        return None;
+    }
+    let rest: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+    if rest.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(&rest.join("/"));
+    let title = decoded.replace('_', " ").trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    if let Some((ns, _)) = title.split_once(':') {
+        let ns = ns.trim().to_ascii_lowercase();
+        if WIKI_SKIP_NAMESPACES.contains(&ns.as_str()) || ns.ends_with(" talk") {
+            return None;
+        }
+    }
+    Some((lang.to_string(), title))
+}
+
+fn wiki_user_agent() -> String {
+    let contact = ["GLAS_WIKI_CONTACT", "WIKI_CONTACT", "GLAS_CONTACT"]
+        .iter()
+        .find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| {
+            "unconfigured; set GLAS_WIKI_CONTACT=you@example.com or your URL".to_string()
+        });
+    std::env::var("GLAS_WIKI_USER_AGENT")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "glas/{} (Glasperlenspiel deterministic web crawler; contact: {})",
+                env!("CARGO_PKG_VERSION"),
+                contact
+            )
+        })
+}
+
+fn fetch_wikipedia_extract(
+    client: &Client,
+    lang: &str,
+    title: &str,
+    original_url: &str,
+) -> Result<FetchedPage> {
+    let api_url = format!(
+        "https://{}.wikipedia.org/w/api.php?action=query&prop=extracts%7Cinfo&explaintext=1&inprop=url&redirects=1&format=json&titles={}",
+        lang,
+        urlencode_component(title)
+    );
+    let resp = client
+        .get(&api_url)
+        .header(reqwest::header::USER_AGENT, wiki_user_agent())
+        .send()?;
+    let status = resp.status().as_u16();
+    let text = resp.text().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Ok(FetchedPage {
+            status,
+            content_type: "text/plain; charset=utf-8".to_string(),
+            final_url: original_url.to_string(),
+            body: String::new(),
+        });
+    }
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let pages = parsed.pointer("/query/pages").and_then(|v| v.as_object());
+    let mut extract = String::new();
+    let mut resolved_url = original_url.to_string();
+    if let Some(obj) = pages {
+        if let Some(page) = obj.values().next() {
+            if let Some(e) = page.get("extract").and_then(|v| v.as_str()) {
+                extract = e.replace("\r\n", "\n");
+            }
+            if let Some(u) = page.get("fullurl").and_then(|v| v.as_str()) {
+                if !u.trim().is_empty() {
+                    resolved_url = u.to_string();
+                }
+            }
+        }
+    }
+    Ok(FetchedPage {
+        status: 200,
+        content_type: "text/plain; charset=utf-8".to_string(),
+        final_url: resolved_url,
+        body: extract,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct SteerTarget {
     pub crystal: Crystal,
@@ -124,6 +294,11 @@ impl ReqwestFetcher {
 
 impl PageFetcher for ReqwestFetcher {
     fn fetch(&self, url: &str) -> Result<FetchedPage> {
+        // Wikipedia article pages are JS-heavy HTML shells for an HTML
+        // scraper; pull clean plain text through the MediaWiki Action API.
+        if let Some((lang, title)) = wikipedia_article_url(url) {
+            return fetch_wikipedia_extract(&self.client, &lang, &title, url);
+        }
         let resp = self.client.get(url).send()?;
         let status = resp.status().as_u16();
         let content_type = resp
@@ -409,6 +584,24 @@ pub fn crawl_url_with_fetcher(
             continue;
         }
 
+        // A Wikipedia article whose normalized title/doc_key already exists in
+        // the cartridge is skipped before spending a fetch on the API.
+        if opts.skip_existing {
+            if let Some((_, wtitle)) = wikipedia_article_url(&url) {
+                if let Some(dk) = existing.by_norm.get(&normalize_ref(&wtitle)) {
+                    rejected.push(RejectedItem {
+                        doc_key: dk.clone(),
+                        title: wtitle,
+                        reason: "existing_doc_key".to_string(),
+                        jev_score: None,
+                        full_text: String::new(),
+                        source_url: url.clone(),
+                    });
+                    continue;
+                }
+            }
+        }
+
         pages_fetched += 1;
         let (page, cached) = match cache.get_http(&url)? {
             Some(p) => (p, true),
@@ -666,7 +859,7 @@ pub fn crawl_url_with_fetcher(
                     let top_trace: Vec<String> = scored
                         .iter()
                         .take(5)
-                        .map(|(score, cand)| format!("{} ({:.2})", cand.anchor_text, score))
+                        .map(|(score, cand)| format!("{} ({:.2})", steer_trace_label(cand), score))
                         .collect();
                     eprintln!("[steer] top links: {}", top_trace.join(", "));
                     candidates = scored.into_iter().take(free).map(|(_, c)| c).collect();
@@ -1231,6 +1424,37 @@ fn normalize_ref(s: &str) -> String {
     out.trim().to_string()
 }
 
+pub fn steer_trace_label(cand: &AnchorCandidate) -> String {
+    let anchor = normalize_inline_ws(&cand.anchor_text);
+    let parsed = Url::parse(&cand.target_url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_string();
+    let path = parsed
+        .as_ref()
+        .map(|u| u.path().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    if anchor.split_whitespace().count() >= 3 {
+        return format!("{} [{}]", anchor, host);
+    }
+    if !path.is_empty() {
+        let short_path = truncate_chars(&path, 40);
+        return format!("{} [{}{}]", anchor, host, short_path);
+    }
+    let ctx = normalize_inline_ws(&cand.surrounding_context);
+    if ctx.split_whitespace().count() >= 3 {
+        return format!("{} [{}]", anchor, truncate_chars(&ctx, 48));
+    }
+    if anchor.is_empty() {
+        format!("[{}]", host)
+    } else {
+        format!("{} [{}]", anchor, host)
+    }
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let collapsed = normalize_inline_ws(s);
     if collapsed.chars().count() <= max_chars {
@@ -1382,4 +1606,32 @@ pub fn parse_rejected_rows(path: &Path) -> Result<Vec<Value>> {
         out.push(serde_json::from_str(t)?);
     }
     Ok(out)
+}
+
+/// Collapse kept JSONL rows into one `(doc_key, title, chunk_count)` entry per
+/// document, preserving first-seen order.
+pub fn group_kept_rows(rows: &[Value]) -> Vec<(String, String, usize)> {
+    let mut order: Vec<(String, String, usize)> = Vec::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    for row in rows {
+        let dk = row
+            .get("doc_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let title = row
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let key = (dk.clone(), title.clone());
+        match index.get(&key) {
+            Some(&i) => order[i].2 += 1,
+            None => {
+                index.insert(key, order.len());
+                order.push((dk, title, 1));
+            }
+        }
+    }
+    order
 }

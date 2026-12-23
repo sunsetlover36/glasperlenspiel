@@ -2123,11 +2123,26 @@ pub fn shuffle_links(
     let mut target_ids: Vec<usize> = Vec::new();
     let mut sources: Vec<usize> = Vec::new();
     let mut seen_src = HashSet::new();
+    // Ingest attaches wikilinks to a document's lead bead, while a non-lead
+    // chunk can surface as the top witness. Expand every witness/fallback bead
+    // to all beads of its doc_key so graph edges are never missed.
+    let push_doc_beads = |id: usize, sources: &mut Vec<usize>, seen: &mut HashSet<usize>| {
+        if seen.insert(id) {
+            sources.push(id);
+        }
+        if let Some(bead) = data.beads.get(id) {
+            if let Some(cent) = data.centroids.get(&bead.doc_key) {
+                for &bid in &cent.bead_ids {
+                    if seen.insert(bid) {
+                        sources.push(bid);
+                    }
+                }
+            }
+        }
+    };
     if !a.witnesses.is_empty() {
         for w in &a.witnesses {
-            if seen_src.insert(w.bead_id) {
-                sources.push(w.bead_id);
-            }
+            push_doc_beads(w.bead_id, &mut sources, &mut seen_src);
         }
     } else {
         // Fallback: top cone beads of A.
@@ -2141,9 +2156,7 @@ pub fn shuffle_links(
                 .then_with(|| x.1.cmp(&y.1))
         });
         for (_, i) in scored.into_iter().take(6) {
-            if seen_src.insert(i) {
-                sources.push(i);
-            }
+            push_doc_beads(i, &mut sources, &mut seen_src);
         }
     }
     for id in sources {

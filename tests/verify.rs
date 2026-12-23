@@ -5189,3 +5189,246 @@ fn repl_add_local_and_crawl_by_expr_hot_reload() {
         assert!(!session.engine.data().centroids.contains_key("beta_child"));
     });
 }
+
+// ----------------------------------------------------------------------
+// Patch 07: shuffle_links doc expansion, inspect grouping, wikipedia URLs,
+// and readable steer trace labels
+// ----------------------------------------------------------------------
+
+#[test]
+fn shuffle_links_finds_lead_bead_links_when_nonlead_chunk_is_witness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let e0 = unit(0);
+    let e5 = unit(5);
+    let linked = mixture(&[(0, 0.7), (6, 0.7)]);
+    add_doc(
+        &mut items,
+        "hub_doc",
+        "Hub Doc",
+        Some(2000),
+        vec![e5, e0.clone(), e0.clone()],
+    );
+    add_doc(
+        &mut items,
+        "target_doc",
+        "Target Doc",
+        Some(2001),
+        vec![linked.clone()],
+    );
+    add_doc(
+        &mut items,
+        "target_doc_2",
+        "Target Doc Two",
+        Some(2001),
+        vec![linked.clone()],
+    );
+    add_doc(
+        &mut items,
+        "origin_doc",
+        "Origin Doc",
+        Some(2002),
+        vec![linked.clone()],
+    );
+    add_doc(
+        &mut items,
+        "origin_doc_2",
+        "Origin Doc Two",
+        Some(2002),
+        vec![linked],
+    );
+    let target_lead = items
+        .iter()
+        .position(|b| b.doc_key == "target_doc")
+        .unwrap();
+    let target2_lead = items
+        .iter()
+        .position(|b| b.doc_key == "target_doc_2")
+        .unwrap();
+    let origin_lead = items
+        .iter()
+        .position(|b| b.doc_key == "origin_doc")
+        .unwrap();
+    let origin2_lead = items
+        .iter()
+        .position(|b| b.doc_key == "origin_doc_2")
+        .unwrap();
+    let links = vec![
+        NewLink {
+            from_id: 0,
+            to_id: target_lead,
+            kind: "wikilink".to_string(),
+        },
+        NewLink {
+            from_id: 0,
+            to_id: target2_lead,
+            kind: "wikilink".to_string(),
+        },
+        NewLink {
+            from_id: origin_lead,
+            to_id: 0,
+            kind: "wikilink".to_string(),
+        },
+        NewLink {
+            from_id: origin2_lead,
+            to_id: 0,
+            kind: "wikilink".to_string(),
+        },
+    ];
+    Cartridge::create(&dir, &items, &links).unwrap();
+
+    let mut engine = Engine::open(&dir).unwrap();
+    // A two-document crystal is needed so Glas materialization does not treat
+    // the query as a single-source silence; hub_doc's witness must be a
+    // non-lead chunk while its wikilinks live on bead 0.
+    let q = eval_crystal(&mut engine, "hub_doc + origin_doc");
+    let hub_w = q
+        .witnesses
+        .iter()
+        .find(|w| w.doc_key == "hub_doc")
+        .expect("hub witness present in query crystal");
+    assert_ne!(
+        hub_w.bead_id, 0,
+        "precondition: non-lead chunk must be hub's witness"
+    );
+
+    let out = eval_crystal(&mut engine, "(hub_doc + origin_doc) >> links");
+    assert!(
+        out.witnesses.iter().any(|w| w.doc_key == "target_doc"),
+        "outgoing links must be found via doc expansion; got {:?}",
+        out.witnesses
+            .iter()
+            .map(|w| w.doc_key.clone())
+            .collect::<Vec<_>>()
+    );
+    let back = eval_crystal(&mut engine, "(hub_doc + origin_doc) >> ~links");
+    assert!(
+        back.witnesses.iter().any(|w| w.doc_key == "origin_doc"),
+        "incoming links must be found via doc expansion; got {:?}",
+        back.witnesses
+            .iter()
+            .map(|w| w.doc_key.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn inspect_groups_multiple_chunks_into_one_document_line() {
+    let rows = vec![
+        serde_json::json!({"doc_key":"gwern","title":"Gwern Essay","section":"Lead","full_text":"a"}),
+        serde_json::json!({"doc_key":"gwern","title":"Gwern Essay","section":"S2","full_text":"b"}),
+        serde_json::json!({"doc_key":"other","title":"Other Doc","section":"Lead","full_text":"c"}),
+        serde_json::json!({"doc_key":"gwern","title":"Gwern Essay","section":"S3","full_text":"d"}),
+    ];
+    let lines = glas::repl::format_kept_inspect_lines(&rows);
+    assert_eq!(lines.len(), 2, "one line per doc_key: {:?}", lines);
+    assert_eq!(lines[0], "  keep  Gwern Essay  (gwern) · 3 chunk(s)");
+    assert_eq!(lines[1], "  keep  Other Doc  (other) · 1 chunk(s)");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let staged = tmp.path().join("staged.jsonl");
+    std::fs::write(
+        &staged,
+        rows.iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let parsed = crawl::parse_rejected_rows(&staged).unwrap();
+    assert_eq!(
+        crawl::group_kept_rows(&parsed),
+        vec![
+            ("gwern".to_string(), "Gwern Essay".to_string(), 3),
+            ("other".to_string(), "Other Doc".to_string(), 1),
+        ]
+    );
+}
+
+#[test]
+fn wikipedia_article_detection_and_existing_skip_before_fetch() {
+    assert_eq!(
+        crawl::wikipedia_article_url("https://en.wikipedia.org/wiki/Project_Xanadu"),
+        Some(("en".to_string(), "Project Xanadu".to_string()))
+    );
+    assert_eq!(
+        crawl::wikipedia_article_url("https://en.wikipedia.org/wiki/Solaris_(novel)"),
+        Some(("en".to_string(), "Solaris (novel)".to_string()))
+    );
+    for u in [
+        "https://en.wikipedia.org/wiki/Special:Search",
+        "https://en.wikipedia.org/wiki/File:Example.png",
+        "https://en.wikipedia.org/wiki/Help:Contents",
+        "https://en.wikipedia.org/wiki/Category:Philosophers",
+        "https://en.wikipedia.org/wiki/Talk:Project_Xanadu",
+        "https://en.wikipedia.org/wiki/Wikipedia:About",
+        "https://example.com/wiki/Project_Xanadu",
+    ] {
+        assert_eq!(crawl::wikipedia_article_url(u), None, "{}", u);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cart_dir = tmp.path().join("cart");
+    let mut items = Vec::new();
+    add_doc(
+        &mut items,
+        "project_xanadu",
+        "Project Xanadu",
+        Some(1960),
+        vec![vec![1.0; ingest::LOCAL_DIM]],
+    );
+    Cartridge::create(&cart_dir, &items, &[]).unwrap();
+
+    struct PanicFetcher;
+    impl crawl::PageFetcher for PanicFetcher {
+        fn fetch(&self, _url: &str) -> glas::Result<crawl::FetchedPage> {
+            panic!("existing wikipedia article must be skipped before fetching");
+        }
+    }
+
+    let out = tmp.path().join("out.jsonl");
+    let mut opts = crawl_opts(out);
+    opts.cartridge = Some(cart_dir);
+    opts.skip_existing = true;
+    opts.max_pages = 3;
+    opts.depth = 0;
+    let summary = crawl::crawl_url_with_fetcher(
+        "https://en.wikipedia.org/wiki/Project_Xanadu",
+        &opts,
+        &PanicFetcher,
+        None,
+    )
+    .unwrap();
+    assert_eq!(summary.pages_fetched, 0);
+    assert_eq!(summary.kept_docs, 0);
+    let rejected = crawl::parse_rejected_rows(&opts.rejected_path()).unwrap();
+    assert!(
+        rejected.iter().any(|r| r["reason"] == "existing_doc_key"),
+        "{:?}",
+        rejected
+    );
+}
+
+#[test]
+fn steer_trace_labels_include_host_for_short_anchors() {
+    let short = crawl::AnchorCandidate {
+        target_url: "https://example.substack.com/p/deep-essay".to_string(),
+        anchor_text: "newsletter".to_string(),
+        surrounding_context: String::new(),
+    };
+    let label = crawl::steer_trace_label(&short);
+    assert!(label.contains("example.substack.com"), "{}", label);
+    assert!(label.contains("/p/deep-essay"), "{}", label);
+
+    let long = crawl::AnchorCandidate {
+        target_url: "https://example.org/x".to_string(),
+        anchor_text: "A long readable essay title here".to_string(),
+        surrounding_context: String::new(),
+    };
+    assert_eq!(
+        crawl::steer_trace_label(&long),
+        "A long readable essay title here [example.org]"
+    );
+}

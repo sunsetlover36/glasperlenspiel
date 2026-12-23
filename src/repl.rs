@@ -175,6 +175,16 @@ pub fn parse_lens_command(arg: &str) -> Result<ParsedLensCommand> {
     })
 }
 
+/// Render kept staged rows grouped by document, one line per `doc_key`.
+pub fn format_kept_inspect_lines(rows: &[serde_json::Value]) -> Vec<String> {
+    crawl::group_kept_rows(rows)
+        .into_iter()
+        .map(|(doc_key, title, chunks)| {
+            format!("  keep  {}  ({}) · {} chunk(s)", title, doc_key, chunks)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedAddCommand {
     pub target: String,
@@ -1404,11 +1414,8 @@ impl Session {
                 "inspect: staged {} doc(s) / {} chunk(s)",
                 kept_docs, kept_chunks
             ))];
-            for row in crawl::parse_rejected_rows(&out_path).unwrap_or_default() {
-                let dk = row.get("doc_key").and_then(|v| v.as_str()).unwrap_or("?");
-                let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("?");
-                out.push(format!("  keep  {}  ({})", title, dk));
-            }
+            let keep_rows = crawl::parse_rejected_rows(&out_path).unwrap_or_default();
+            out.extend(format_kept_inspect_lines(&keep_rows));
             for row in crawl::parse_rejected_rows(&rejected_path).unwrap_or_default() {
                 let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("?");
                 let reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("?");

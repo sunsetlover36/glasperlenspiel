@@ -166,6 +166,12 @@ solve x: (ars - me) {
 every x: Religion { x in "Creator God" }
 every x: me { spark(x) != () }
 every x: Religion { x !in "RDBMS" }
+
+# Chaordic solver: solve an equation from its local seeds into the open web
+:solve crawl x { (x >> ^1) = (x >> ^3); x !in me }
+:solve crawl --max-pages 12 --no-jev --rubric "substantive essay" x: Religion {
+    x = @"Target"
+}
 ```
 
 ---
@@ -191,6 +197,7 @@ Meta-commands do not increment the move counter.
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |
 | `:solve full` / `:solve default` | Scan all candidates instead of the coarse top-400 |
+| `:solve crawl [flags] <solve-body>` | Offline solve → steered crawl of its seed URLs → re-solve with ephemeral `[web]` candidates; `[Y/n/pick]` ingests winners and hot-reloads. Flags: `--max-pages N`, `--depth D`, `--no-jev`, `--rubric "..."`, `--min-score F`, `-y`, `-n` |
 | `:legacy [on\|off]` | Toggle legacy mode where `"Title"` resolves corpus titles |
 | `:clear` / `:cls` | Clear terminal screen and scrollback |
 | `:color [auto\|on\|off]` | Toggle ANSI styling (also honors `NO_COLOR` and `GLAS_COLOR=always\|never`) |

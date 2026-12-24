@@ -86,6 +86,9 @@ pub struct SolveSolution {
     /// When a user symbol is an exact alias of a whole corpus document, this
     /// carries the underlying doc_key without consuming a second solve slot.
     pub alias_doc: Option<String>,
+    /// Set for ephemeral web candidates crawled during `:solve crawl`; the
+    /// document was evaluated in-memory without writing to meta.sqlite.
+    pub web_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +101,73 @@ pub struct SolveReport {
     pub scanned: usize,
     /// `(scored beads, total beads)` when the horizon is a Jev lens.
     pub lens_coverage: Option<(usize, usize)>,
+}
+
+/// Ephemeral in-memory document candidate for `:solve crawl`. Never persisted
+/// to meta.sqlite / vectors.f16 unless the player explicitly ingests it.
+#[derive(Clone, Debug)]
+pub struct WebCandidate {
+    pub doc_key: String,
+    pub title: String,
+    pub source_url: String,
+    pub year: Option<i32>,
+    /// Normalized chunk vectors in the cartridge's embedding space.
+    pub chunks: Vec<Vec<f32>>,
+    /// Ephemeral crystal view of the document (chunks as positive poles).
+    pub crystal: Crystal,
+}
+
+impl WebCandidate {
+    pub fn from_chunks(
+        doc_key: impl Into<String>,
+        title: impl Into<String>,
+        source_url: impl Into<String>,
+        year: Option<i32>,
+        chunks: Vec<Vec<f32>>,
+    ) -> Self {
+        let doc_key = doc_key.into();
+        let title = title.into();
+        let source_url = source_url.into();
+        let mut core = CrystalCore::default();
+        let mut normalized_chunks = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let v = algebra::normalize(&chunk);
+            core.pos.push(WeightedVec {
+                vec: v.clone(),
+                weight: 1.0,
+                doc_key: Some(doc_key.clone()),
+            });
+            normalized_chunks.push(v);
+        }
+        let empty = core.pos.is_empty();
+        let outcome = if empty {
+            Outcome::Empty { max_score: 0.0 }
+        } else {
+            Outcome::Named {
+                title: title.clone(),
+                fit: 1.0,
+                coherence: 0.0,
+            }
+        };
+        let crystal = Crystal {
+            core,
+            witnesses: Vec::new(),
+            outcome,
+            max_score: if empty { 0.0 } else { 1.0 },
+            override_scores: None,
+            peek: Vec::new(),
+            is_probe: false,
+            from_lens: false,
+        };
+        Self {
+            doc_key,
+            title,
+            source_url,
+            year,
+            chunks: normalized_chunks,
+            crystal,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +251,7 @@ struct Candidate {
     value: Value,
     alias_doc: Option<String>,
     horizon_score: Option<f32>,
+    web_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -520,6 +591,100 @@ fn every_doc_horizon_score(
     }
     let top2 = top2_mean_scores(chunk_scores);
     (0.55 * lead_score + 0.45 * top2).clamp(0.0, 1.0)
+}
+
+/// Horizon score for an ephemeral web candidate against `h`: score each
+/// embedded chunk against the prepared horizon core (top-2 mean), matching
+/// `doc_horizon_score` semantics. Lens horizons are honest: web candidates
+/// have no cached Jev scores, so they cannot join a lens horizon.
+fn web_horizon_score(
+    h: &Crystal,
+    cand: &WebCandidate,
+    data: &CartridgeData,
+    prep: Option<&algebra::PreparedCenteredCore>,
+    h_naive: Option<&[f32]>,
+    mode: LawMode,
+) -> f32 {
+    if h.from_lens {
+        return 0.0;
+    }
+    if let Some((lo, hi)) = h.core.year {
+        match cand.year {
+            Some(y) if y >= lo && y <= hi => {}
+            _ => return 0.0,
+        }
+    }
+    if cand.chunks.is_empty() {
+        return 0.0;
+    }
+    match mode {
+        LawMode::Glas => match prep {
+            Some(p) => {
+                let scores: Vec<f32> = cand
+                    .chunks
+                    .iter()
+                    .map(|v| {
+                        p.score(&algebra::center_and_normalize(v, &data.corpus_mean))
+                            .clamp(0.0, 1.0)
+                    })
+                    .collect();
+                top2_mean_scores(scores).clamp(0.0, 1.0)
+            }
+            None => 0.0,
+        },
+        LawMode::Naive => match h_naive {
+            Some(c) => {
+                let scores: Vec<f32> = cand
+                    .chunks
+                    .iter()
+                    .map(|v| algebra::dot(v, c).max(0.0).clamp(0.0, 1.0))
+                    .collect();
+                top2_mean_scores(scores).clamp(0.0, 1.0)
+            }
+            None => 0.0,
+        },
+    }
+}
+
+/// Convert ephemeral web candidates into solver candidates, skipping any whose
+/// `doc_key` already exists locally. When a horizon is supplied, enforce the
+/// same horizon affinity threshold as local documents.
+fn build_extra_candidates(
+    extra: &[WebCandidate],
+    data: &CartridgeData,
+    law: LawMode,
+    horizon: Option<(&Crystal, Option<&algebra::PreparedCenteredCore>, Option<&[f32]>)>,
+) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for wc in extra {
+        if data.centroids.contains_key(&wc.doc_key) {
+            continue;
+        }
+        let horizon_score = match horizon {
+            None => None,
+            Some((h, prep, h_naive)) => {
+                let s = web_horizon_score(h, wc, data, prep, h_naive, law);
+                let tau = horizon_tau(law);
+                let explicit_member = h
+                    .core
+                    .pos
+                    .iter()
+                    .any(|p| p.doc_key.as_deref() == Some(wc.doc_key.as_str()));
+                if s < tau && !explicit_member {
+                    continue;
+                }
+                Some(s)
+            }
+        };
+        out.push(Candidate {
+            label: wc.doc_key.clone(),
+            value: Value::Crystal(wc.crystal.clone()),
+            alias_doc: None,
+            horizon_score,
+            web_url: Some(wc.source_url.clone()),
+        });
+    }
+    out
 }
 
 fn symbol_horizon_score(
@@ -1270,7 +1435,230 @@ fn push_seed_bead(
     }
 }
 
+fn solve_kind_exprs_and_var(kind: &SolveKind) -> (Vec<&Expr>, &str) {
+    match kind {
+        SolveKind::Equation { lhs, rhs } => (vec![lhs, rhs], "x"),
+        SolveKind::Existence { lhs } => (vec![lhs], "x"),
+        SolveKind::OpSearch { a, b, c } => (vec![a, b, c], "x"),
+        SolveKind::System(sys) => (sys.all_exprs(), sys.var.as_str()),
+    }
+}
+
 impl Engine {
+    fn push_doc_seed_url(
+        &self,
+        doc_key: &str,
+        max_seeds: usize,
+        seeds: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if seeds.len() >= max_seeds {
+            return;
+        }
+        let data = self.data();
+        let Some(doc) = data.centroids.get(doc_key) else {
+            return;
+        };
+        for id in &doc.bead_ids {
+            if let Some(url) = crate::crawl::canonicalize_url(&data.beads[*id].source_url) {
+                if seen.insert(url.clone()) {
+                    seeds.push(url);
+                }
+                return;
+            }
+        }
+    }
+
+    fn prepare_solve_literals(&mut self, kind: &SolveKind) -> Result<()> {
+        let (roots, all_functions) = match kind {
+            SolveKind::Equation { lhs, rhs } => (vec![lhs, rhs], true),
+            SolveKind::Existence { lhs } => (vec![lhs], true),
+            SolveKind::OpSearch { a, b, c } => (vec![a, b, c], true),
+            SolveKind::System(system) => {
+                let mut roots = Vec::new();
+                if let Some(h) = &system.horizon {
+                    roots.push(h);
+                }
+                for c in &system.constraints {
+                    roots.extend(c.exprs());
+                }
+                (roots, true)
+            }
+        };
+        self.prepare_literals(&roots, all_functions)
+    }
+
+    /// Run an offline solve for `stmt` without committing `_` / `last_witnesses`.
+    pub fn solve_local(&mut self, stmt: &Stmt) -> Result<SolveReport> {
+        let Stmt::Solve(kind) = stmt else {
+            return Err(GlasError::msg("solve_local expects a solve statement"));
+        };
+        self.prepare_solve_literals(kind)?;
+        algebra::with_peek(false, || self.run_solve(kind))
+    }
+
+    /// Run `stmt` (a `Stmt::Solve`) with additional ephemeral web candidates
+    /// appended to the local candidate pool, and commit the winning solution
+    /// as `_`.
+    pub fn solve_with_extra_candidates(
+        &mut self,
+        stmt: &Stmt,
+        extra: &[WebCandidate],
+    ) -> Result<SolveReport> {
+        let Stmt::Solve(kind) = stmt else {
+            return Err(GlasError::msg(
+                "solve_with_extra_candidates expects a solve statement",
+            ));
+        };
+        self.peek_available = false;
+        self.prepare_solve_literals(kind)?;
+        let report = algebra::with_peek(false, || self.run_solve_with_extra(kind, extra))?;
+        self.last_witnesses = report.winner.witnesses().to_vec();
+        self.last = Some(report.winner.clone());
+        Ok(report)
+    }
+
+    /// Collect up to `max_seeds` canonical http(s) seed URLs for `:solve crawl`:
+    /// first from the top local solutions, then from explicit document
+    /// constants / horizon docs referenced in the solve AST (up to 2 more).
+    pub fn solve_web_seeds(
+        &mut self,
+        stmt: &Stmt,
+        report: Option<&SolveReport>,
+        max_seeds: usize,
+    ) -> Result<Vec<String>> {
+        let Stmt::Solve(kind) = stmt else {
+            return Err(GlasError::msg("solve_web_seeds expects a solve statement"));
+        };
+        let max_seeds = max_seeds.max(1);
+        let mut seeds: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if let Some(rep) = report {
+            let sol_limit = max_seeds.min(4);
+            for sol in &rep.solutions {
+                if seeds.len() >= sol_limit {
+                    break;
+                }
+                let Value::Crystal(c) = &sol.value else {
+                    continue;
+                };
+                let mut docs: Vec<String> = Vec::new();
+                for w in &c.witnesses {
+                    docs.push(w.doc_key.clone());
+                }
+                for p in &c.core.pos {
+                    if let Some(dk) = &p.doc_key {
+                        docs.push(dk.clone());
+                    }
+                }
+                for dk in docs {
+                    if seeds.len() >= sol_limit {
+                        break;
+                    }
+                    self.push_doc_seed_url(&dk, max_seeds, &mut seeds, &mut seen);
+                }
+            }
+        }
+
+        let (exprs, var) = solve_kind_exprs_and_var(kind);
+        let (const_docs, _const_syms) = self.collect_exclusions(&exprs, false, var);
+        let const_cap = max_seeds.min(seeds.len().saturating_add(2));
+        for dk in &const_docs {
+            if seeds.len() >= const_cap {
+                break;
+            }
+            self.push_doc_seed_url(dk, max_seeds, &mut seeds, &mut seen);
+        }
+        if let SolveKind::System(sys) = kind {
+            if let Some(h) = &sys.horizon {
+                let h_docs: Vec<String> = match self.eval_ast(h) {
+                    Ok(Value::Crystal(c)) => {
+                        let mut docs: Vec<String> =
+                            c.witnesses.iter().map(|w| w.doc_key.clone()).collect();
+                        for p in &c.core.pos {
+                            if let Some(dk) = &p.doc_key {
+                                docs.push(dk.clone());
+                            }
+                        }
+                        docs
+                    }
+                    _ => Vec::new(),
+                };
+                for dk in h_docs {
+                    if seeds.len() >= const_cap {
+                        break;
+                    }
+                    self.push_doc_seed_url(&dk, max_seeds, &mut seeds, &mut seen);
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return Err(GlasError::msg(
+                "solve crawl: no http(s) seed URLs found in local solutions or equation constants",
+            ));
+        }
+        Ok(seeds)
+    }
+
+    /// Build a steering crystal for `:solve crawl` from the equation's horizon
+    /// / document constants and top local solutions (summed), falling back to
+    /// the `me` symbol when none of those produce evidence.
+    pub fn solve_steer_crystal(
+        &mut self,
+        stmt: &Stmt,
+        report: Option<&SolveReport>,
+    ) -> Result<Option<Crystal>> {
+        let Stmt::Solve(kind) = stmt else {
+            return Err(GlasError::msg(
+                "solve_steer_crystal expects a solve statement",
+            ));
+        };
+        let (exprs, var) = solve_kind_exprs_and_var(kind);
+        let (const_docs, _const_syms) = self.collect_exclusions(&exprs, false, var);
+        let mut parts: Vec<Crystal> = Vec::new();
+        if let SolveKind::System(sys) = kind {
+            if let Some(h) = &sys.horizon {
+                if let Ok(Value::Crystal(c)) = self.eval_ast(h) {
+                    if !c.is_empty() {
+                        parts.push(c);
+                    }
+                }
+            }
+        }
+        for dk in &const_docs {
+            let c = algebra::doc_crystal(self.data(), dk, self.law);
+            if !c.is_empty() {
+                parts.push(c);
+            }
+        }
+        if let Some(rep) = report {
+            for sol in rep.solutions.iter().take(3) {
+                if let Value::Crystal(c) = &sol.value {
+                    if !c.is_empty() {
+                        parts.push(c.clone());
+                    }
+                }
+            }
+        }
+        let mut acc: Option<Crystal> = None;
+        for c in parts {
+            acc = Some(match acc {
+                None => c,
+                Some(prev) => algebra::add(self.data(), &prev, &c, self.law),
+            });
+        }
+        let mut steer = acc.filter(|c| !c.is_empty());
+        if steer.is_none() && self.symbols.contains_key("me") {
+            if let Ok(Value::Crystal(c)) = self.eval_ast(&Expr::Ident("me".to_string())) {
+                if !c.is_empty() {
+                    steer = Some(c);
+                }
+            }
+        }
+        Ok(steer)
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         let cartridge = Cartridge::open(dir)?;
         Engine::new(cartridge)
@@ -3332,6 +3720,7 @@ impl Engine {
                         value: val,
                         alias_doc,
                         horizon_score: None,
+                        web_url: None,
                     });
                 }
             }
@@ -3413,6 +3802,7 @@ impl Engine {
                             value: Value::Crystal(crystal),
                             alias_doc: None,
                             horizon_score: None,
+                            web_url: None,
                         }
                     })
                 })
@@ -3428,6 +3818,7 @@ impl Engine {
                             value: Value::Crystal(crystal),
                             alias_doc: None,
                             horizon_score: None,
+                            web_url: None,
                         }
                     })
                 })
@@ -3438,6 +3829,7 @@ impl Engine {
     fn build_candidates(
         &self,
         kind: &SolveKind,
+        extra: &[WebCandidate],
     ) -> Result<(Vec<Candidate>, usize)> {
         let (exprs, fixed): (Vec<&Expr>, bool) = match kind {
             SolveKind::Equation { lhs, rhs } => {
@@ -3474,6 +3866,10 @@ impl Engine {
         let mut candidates = symbol_candidates;
         let doc_candidates = self.build_doc_candidates(doc_keys);
         candidates.extend(doc_candidates);
+        if !extra.is_empty() {
+            let extras = build_extra_candidates(extra, data, self.law, None);
+            candidates.extend(extras);
+        }
         let scanned = candidates.len();
         Ok((candidates, scanned))
     }
@@ -3525,6 +3921,7 @@ impl Engine {
         &self,
         system: &SolveSystem,
         horizon_crystal: Option<&Crystal>,
+        extra: &[WebCandidate],
     ) -> Result<(Vec<Candidate>, usize)> {
         let data = self.data();
         let all_exprs = system.all_exprs();
@@ -3688,10 +4085,20 @@ impl Engine {
                                 value: Value::Crystal(crystal.clone()),
                                 alias_doc: None,
                                 horizon_score: Some(hscore),
+                                web_url: None,
                             });
                         }
                     }
                 }
+            }
+            if !extra.is_empty() {
+                let extras = build_extra_candidates(
+                    extra,
+                    data,
+                    self.law,
+                    Some((h, prep.as_ref(), h_naive.as_deref())),
+                );
+                out.extend(extras);
             }
             let scanned = out.len();
             return Ok((out, scanned));
@@ -3740,6 +4147,10 @@ impl Engine {
         let mut candidates = symbol_candidates;
         let doc_candidates = self.build_doc_candidates(doc_keys);
         candidates.extend(doc_candidates);
+        if !extra.is_empty() {
+            let extras = build_extra_candidates(extra, data, self.law, None);
+            candidates.extend(extras);
+        }
         let scanned = candidates.len();
         Ok((candidates, scanned))
     }
@@ -4062,6 +4473,7 @@ impl Engine {
                             value: Value::Crystal(crystal.clone()),
                             alias_doc: None,
                             horizon_score: Some(raw.hscore),
+                            web_url: None,
                         });
                     }
                 }
@@ -4254,7 +4666,11 @@ impl Engine {
         })
     }
 
-    fn run_solve_system(&mut self, system: &SolveSystem) -> Result<SolveReport> {
+    fn run_solve_system_with_extra(
+        &mut self,
+        system: &SolveSystem,
+        extra: &[WebCandidate],
+    ) -> Result<SolveReport> {
         let equation = system.summary();
         let all_exprs = system.all_exprs();
         let const_docs = self.collect_const_docs_for_exprs(&all_exprs, &system.var)?;
@@ -4287,7 +4703,7 @@ impl Engine {
             .as_ref()
             .and_then(lens_override_coverage);
         let (candidates, scanned) =
-            self.build_system_candidates(system, horizon_crystal.as_ref())?;
+            self.build_system_candidates(system, horizon_crystal.as_ref(), extra)?;
         if candidates.is_empty() {
             if let Some((scored, total)) = lens_coverage {
                 return Err(GlasError::msg(format!(
@@ -4380,6 +4796,7 @@ impl Engine {
                             score,
                             value: cand.value.clone(),
                             alias_doc: cand.alias_doc.clone(),
+                            web_url: cand.web_url.clone(),
                         },
                     ))
                 })
@@ -4424,8 +4841,16 @@ impl Engine {
     }
 
     fn run_solve(&mut self, kind: &SolveKind) -> Result<SolveReport> {
+        self.run_solve_with_extra(kind, &[])
+    }
+
+    fn run_solve_with_extra(
+        &mut self,
+        kind: &SolveKind,
+        extra: &[WebCandidate],
+    ) -> Result<SolveReport> {
         if let SolveKind::System(system) = kind {
-            return self.run_solve_system(system);
+            return self.run_solve_system_with_extra(system, extra);
         }
         let equation = match kind {
             SolveKind::Equation { lhs, rhs } => format!("{} = {}", lhs, rhs),
@@ -4474,6 +4899,7 @@ impl Engine {
                         score,
                         value: val,
                         alias_doc: None,
+                        web_url: None,
                     });
                 }
             }
@@ -4497,7 +4923,7 @@ impl Engine {
             });
         }
 
-        let (candidates, scanned) = self.build_candidates(kind)?;
+        let (candidates, scanned) = self.build_candidates(kind, extra)?;
         if candidates.is_empty() {
             return Err(GlasError::msg("solve: no candidate crystals in cartridge"));
         }
@@ -4645,6 +5071,7 @@ impl Engine {
                                 score,
                                 value: cand.value.clone(),
                                 alias_doc: cand.alias_doc.clone(),
+                                web_url: cand.web_url.clone(),
                             },
                         ))
                     })
@@ -4680,6 +5107,7 @@ impl Engine {
                                 score,
                                 value: cand.value.clone(),
                                 alias_doc: cand.alias_doc.clone(),
+                                web_url: cand.web_url.clone(),
                             },
                         ))
                     })

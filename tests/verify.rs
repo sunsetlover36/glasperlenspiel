@@ -7501,3 +7501,351 @@ fn colored_outputs_preserve_plain_text_and_apply_ansi() {
     assert!(c_why.contains("\x1b["), "why should be colored: {}", c_why);
     assert_eq!(strip_ansi_codes(&c_why), p_why);
 }
+
+// ----------------------------------------------------------------------
+// Chaordic solver tests (:solve crawl with ephemeral web candidates)
+// ----------------------------------------------------------------------
+
+fn distinct_word_para(prefix: &str, n: usize) -> String {
+    let mut out = String::new();
+    for i in 0..n {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{}{}", prefix, i));
+    }
+    out
+}
+
+fn orthonormal_pair(h: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let dim = h.len();
+    let mut u = vec![0.0f32; dim];
+    u[0] = 1.0;
+    let p = dot(&u, h);
+    for i in 0..dim {
+        u[i] -= p * h[i];
+    }
+    let n = glas::algebra::norm(&u);
+    if n > 1e-6 {
+        for x in u.iter_mut() {
+            *x /= n;
+        }
+    } else {
+        u = vec![0.0; dim];
+        u[1] = 1.0;
+        let p = dot(&u, h);
+        for i in 0..dim {
+            u[i] -= p * h[i];
+        }
+        let n = glas::algebra::norm(&u);
+        for x in u.iter_mut() {
+            *x /= n;
+        }
+    }
+    let mut v = vec![0.0f32; dim];
+    v[0] = 1.0;
+    for basis in [h, u.as_slice()] {
+        let p = dot(&v, basis);
+        for i in 0..dim {
+            v[i] -= p * basis[i];
+        }
+    }
+    let n = glas::algebra::norm(&v);
+    if n > 1e-6 {
+        for x in v.iter_mut() {
+            *x /= n;
+        }
+    }
+    (u, v)
+}
+
+fn crawl_test_article_html(title: &str, para: &str) -> String {
+    format!(
+        "<!doctype html><html><head><title>{}</title></head><body><article><p>{}</p></article></body></html>",
+        title, para
+    )
+}
+
+fn bead_with_vector(
+    doc_key: &str,
+    title: &str,
+    source_url: &str,
+    dim: usize,
+    vector: Vec<f32>,
+) -> NewBead {
+    NewBead {
+        doc_key: doc_key.to_string(),
+        title: title.to_string(),
+        section: "Lead".to_string(),
+        year: None,
+        source_url: source_url.to_string(),
+        snippet: format!("{} excerpt", title),
+        full_text: format!("{} full text", title),
+        model: format!("local-hash-{}", dim),
+        vector,
+    }
+}
+
+#[test]
+fn solve_crawl_planted_web_solution_ranks_web_and_respects_no_ingest() {
+    with_empty_embedding_keys(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_dir = tmp.path().join("canon");
+        let local_dim = ingest::LOCAL_DIM;
+
+        let b_para = distinct_word_para("bach", 180);
+        let d1_para = distinct_word_para("zeta", 180);
+        let d2_para = distinct_word_para("quux", 180);
+        let h_b = ingest::hash_embed_dim(&b_para, local_dim);
+
+        let seed_html = crawl_html_doc(
+            "Seed Hub",
+            &[distinct_word_para("seedword", 170)],
+            &[
+                ("/b", "Planted Solution"),
+                ("/d1", "Distractor One"),
+                ("/d2", "Distractor Two"),
+            ],
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/seed".to_string(), seed_html);
+        routes.insert(
+            "/b".to_string(),
+            crawl_test_article_html("Planted Solution", &b_para),
+        );
+        routes.insert(
+            "/d1".to_string(),
+            crawl_test_article_html("Distractor One", &d1_para),
+        );
+        routes.insert(
+            "/d2".to_string(),
+            crawl_test_article_html("Distractor Two", &d2_para),
+        );
+        let (seed_url, stop, handle, _log) = spawn_local_http_server(routes);
+
+        let (u, _v) = orthonormal_pair(&h_b);
+        // Zero-mean corpus: pairs of opposite vectors keep the centered geometry
+        // aligned with raw geometry. A moderate neighbor keeps Target's own
+        // materialized crystal non-empty without outranking the web solution.
+        let mut mirror_vec = vec![0.0f32; local_dim];
+        for i in 0..local_dim {
+            mirror_vec[i] = 0.3 * h_b[i] + 0.9539 * u[i];
+        }
+        let mn = glas::algebra::norm(&mirror_vec);
+        for x in mirror_vec.iter_mut() {
+            *x /= mn;
+        }
+        let anti_h: Vec<f32> = h_b.iter().map(|x| -*x).collect();
+        let anti_m: Vec<f32> = mirror_vec.iter().map(|x| -*x).collect();
+        let items = vec![
+            bead_with_vector("target", "Target", &seed_url, local_dim, h_b.clone()),
+            bead_with_vector("mirror", "Mirror", "test://mirror", local_dim, mirror_vec),
+            bead_with_vector("anti_target", "Anti Target", "test://anti_target", local_dim, anti_h),
+            bead_with_vector("anti_mirror", "Anti Mirror", "test://anti_mirror", local_dim, anti_m),
+        ];
+        Cartridge::create(&cart_dir, &items, &[]).unwrap();
+        let meta_path = cart_dir.join("meta.sqlite");
+        let before_bytes = std::fs::read(&meta_path).unwrap();
+
+        let engine = Engine::open(&cart_dir).unwrap();
+        let mut session = Session::new(engine);
+        let base_len = session.engine.data().len();
+
+        let lines = session
+            .handle_line(
+                ":solve crawl --no-jev --max-pages 10 --no-ingest x { x = @\"Target\" }",
+                false,
+            )
+            .unwrap();
+        let solve_block: Vec<String> = lines
+            .iter()
+            .take_while(|l| !l.contains("[solve seeds]") && !l.contains("staged"))
+            .cloned()
+            .collect();
+        let joined = solve_block.join("\n");
+        assert!(
+            solve_block
+                .first()
+                .map(|l| l.starts_with("solve"))
+                .unwrap_or(false),
+            "solve block header missing: {}",
+            joined
+        );
+        assert!(joined.contains("[web]"), "expected [web] winner: {}", joined);
+        assert!(
+            joined.contains("planted_solution"),
+            "expected planted web doc label: {}",
+            joined
+        );
+        let first_sol = solve_block
+            .iter()
+            .find(|l| l.contains("#1 "))
+            .cloned()
+            .expect("solution line #1");
+        assert!(
+            first_sol.contains("planted_solution") && first_sol.contains("[web]"),
+            "planted web doc must rank #1: {}",
+            first_sol
+        );
+        assert!(
+            !joined.contains("distractor_one") && !joined.contains("distractor_two"),
+            "web distractors must not solve the equation: {}",
+            joined
+        );
+        assert!(
+            !joined.contains("anti_target") && !joined.contains("anti_mirror"),
+            "local distractors must not solve the equation: {}",
+            joined
+        );
+
+        // Cancelled / no-ingest run must leave meta.sqlite untouched.
+        let after_bytes = std::fs::read(&meta_path).unwrap();
+        assert_eq!(
+            before_bytes, after_bytes,
+            "meta.sqlite must remain untouched when ingest is skipped/cancelled"
+        );
+        assert_eq!(session.engine.data().len(), base_len);
+
+        // -y ingests the winning web doc and hot-reloads the live cartridge.
+        let ingest_lines = session
+            .handle_line(
+                ":solve crawl --no-jev --max-pages 10 -y x { x = @\"Target\" }",
+                false,
+            )
+            .unwrap();
+        let ingested = ingest_lines.join("\n");
+        assert!(
+            ingested.contains("hot-reloaded"),
+            "expected hot reload output: {}",
+            ingested
+        );
+        assert_eq!(session.engine.data().len(), base_len + 1);
+        assert!(session.engine.data().centroids.contains_key("planted_solution"));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    });
+}
+
+#[test]
+fn solve_crawl_multiline_horizon_filters_web_candidates() {
+    with_empty_embedding_keys(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_dir = tmp.path().join("canon");
+        let local_dim = ingest::LOCAL_DIM;
+
+        let b_para = distinct_word_para("omega", 180);
+        let d1_para = distinct_word_para("sigma", 180);
+        let d2_para = distinct_word_para("gamma", 180);
+        let h_b = ingest::hash_embed_dim(&b_para, local_dim);
+        let (u, _v) = orthonormal_pair(&h_b);
+        // Hdoc lies near h_b (cosine ~0.9) so B passes the horizon and D1/D2 do not.
+        let mut h_doc_vec = vec![0.0f32; local_dim];
+        for i in 0..local_dim {
+            h_doc_vec[i] = 0.9 * h_b[i] + 0.4 * u[i];
+        }
+        let n = glas::algebra::norm(&h_doc_vec);
+        for x in h_doc_vec.iter_mut() {
+            *x /= n;
+        }
+
+        let seed_html = crawl_html_doc(
+            "Seed Hub",
+            &[distinct_word_para("hubword", 170)],
+            &[
+                ("/b", "Planted Solution"),
+                ("/d1", "Distractor One"),
+                ("/d2", "Distractor Two"),
+            ],
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/seed".to_string(), seed_html);
+        routes.insert(
+            "/b".to_string(),
+            crawl_test_article_html("Planted Solution", &b_para),
+        );
+        routes.insert(
+            "/d1".to_string(),
+            crawl_test_article_html("Distractor One", &d1_para),
+        );
+        routes.insert(
+            "/d2".to_string(),
+            crawl_test_article_html("Distractor Two", &d2_para),
+        );
+        let (seed_url, stop, handle, _log) = spawn_local_http_server(routes);
+
+        let mut mirror_vec = vec![0.0f32; local_dim];
+        for i in 0..local_dim {
+            mirror_vec[i] = 0.3 * h_b[i] + 0.9539 * u[i];
+        }
+        let mn = glas::algebra::norm(&mirror_vec);
+        for x in mirror_vec.iter_mut() {
+            *x /= mn;
+        }
+        let anti_h: Vec<f32> = h_b.iter().map(|x| -*x).collect();
+        let anti_m: Vec<f32> = mirror_vec.iter().map(|x| -*x).collect();
+        let anti_hdoc: Vec<f32> = h_doc_vec.iter().map(|x| -*x).collect();
+        let items = vec![
+            bead_with_vector("target", "Target", &seed_url, local_dim, h_b.clone()),
+            bead_with_vector("mirror", "Mirror", "test://mirror", local_dim, mirror_vec),
+            bead_with_vector("hdoc", "Hdoc", &seed_url, local_dim, h_doc_vec),
+            bead_with_vector("anti_target", "Anti Target", "test://anti_target", local_dim, anti_h),
+            bead_with_vector("anti_mirror", "Anti Mirror", "test://anti_mirror", local_dim, anti_m),
+            bead_with_vector("anti_hdoc", "Anti Hdoc", "test://anti_hdoc", local_dim, anti_hdoc),
+        ];
+        Cartridge::create(&cart_dir, &items, &[]).unwrap();
+        let engine = Engine::open(&cart_dir).unwrap();
+        let mut session = Session::new(engine);
+
+        let cmd = ":solve crawl --no-jev --max-pages 10 --no-ingest x: @\"Hdoc\" {\n  x = @\"Target\"\n}";
+        let lines = session.handle_line(cmd, false).unwrap();
+        let solve_block: Vec<String> = lines
+            .iter()
+            .take_while(|l| !l.contains("[solve seeds]") && !l.contains("staged"))
+            .cloned()
+            .collect();
+        let joined = solve_block.join("\n");
+        assert!(
+            solve_block
+                .first()
+                .map(|l| l.starts_with("solve"))
+                .unwrap_or(false),
+            "solve block header missing: {}",
+            joined
+        );
+        assert!(
+            joined.contains("planted_solution") && joined.contains("[web]"),
+            "horizon member web doc should surface: {}",
+            joined
+        );
+        assert!(
+            !joined.contains("distractor_one") && !joined.contains("distractor_two"),
+            "out-of-horizon web candidates must be filtered: {}",
+            joined
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    });
+}
+
+#[test]
+fn parse_solve_crawl_args_handles_flags_and_body() {
+    let parsed = glas::repl::parse_solve_crawl_args(
+        "--max-pages 7 --depth 2 --no-jev --rubric \"essay quality\" --min-score 0.4 x { x != () }",
+    )
+    .unwrap();
+    assert_eq!(parsed.max_pages, Some(7));
+    assert_eq!(parsed.depth, Some(2));
+    assert!(parsed.no_jev);
+    assert_eq!(parsed.rubric.as_deref(), Some("essay quality"));
+    assert_eq!(parsed.min_score, Some(0.4));
+    assert_eq!(parsed.body, "x { x != () }");
+
+    let err = glas::repl::parse_solve_crawl_args("--bogus x { x != () }").unwrap_err();
+    assert!(err.to_string().contains("unknown :solve crawl option"));
+    let err = glas::repl::parse_solve_crawl_args("--depth 0 x { x != () }").unwrap_err();
+    assert!(err.to_string().contains("--depth"));
+    let err = glas::repl::parse_solve_crawl_args("").unwrap_err();
+    assert!(err.to_string().contains("usage: :solve crawl"));
+}

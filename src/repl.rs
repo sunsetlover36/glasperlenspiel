@@ -25,6 +25,7 @@ use crate::config;
 use crate::crawl;
 use crate::engine::{
     CheckMemberReport, Engine, EveryReport, MapClusterSummary, RunResult, SolveReport, SymbolKind,
+    WebCandidate,
 };
 use crate::ingest;
 use crate::jev::JevClient;
@@ -1222,6 +1223,255 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSolveCrawl {
+    pub max_pages: Option<usize>,
+    pub depth: Option<usize>,
+    pub no_jev: bool,
+    pub rubric: Option<String>,
+    pub min_score: Option<f32>,
+    pub yes: bool,
+    pub no_ingest: bool,
+    pub body: String,
+}
+
+fn take_leading_token(input: &str) -> Result<(String, &str)> {
+    let input = input.trim_start();
+    let mut out = String::new();
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    let mut end = input.len();
+    for (i, ch) in input.char_indices() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !double {
+            single = !single;
+            continue;
+        }
+        if ch == '"' && !single {
+            double = !double;
+            continue;
+        }
+        if !single && !double && ch.is_whitespace() {
+            end = i;
+            break;
+        }
+        out.push(ch);
+    }
+    if single || double {
+        return Err(GlasError::msg("unterminated quote in :solve crawl arguments"));
+    }
+    Ok((out, &input[end..]))
+}
+
+/// Parse arguments after `:solve crawl`: leading flags followed by a solve
+/// body (the same body accepted by `solve`, e.g. `x { ... }`, `x: H { ... }`,
+/// `f(x) = x`, `(A >> x) = B`).
+pub fn parse_solve_crawl_args(arg: &str) -> Result<ParsedSolveCrawl> {
+    let mut rest = arg.trim_start();
+    let mut max_pages = None;
+    let mut depth = None;
+    let mut no_jev = false;
+    let mut rubric = None;
+    let mut min_score = None;
+    let mut yes = false;
+    let mut no_ingest = false;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            rest = trimmed;
+            break;
+        }
+        let (tok, after) = take_leading_token(trimmed)?;
+        let after_trim = after.trim_start();
+        match tok.as_str() {
+            "--max-pages" => {
+                let (v, after2) = take_leading_token(after_trim)?;
+                max_pages = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| GlasError::msg("--max-pages must be an integer"))?,
+                );
+                rest = after2;
+            }
+            "--depth" => {
+                let (v, after2) = take_leading_token(after_trim)?;
+                depth = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| GlasError::msg("--depth must be an integer"))?,
+                );
+                rest = after2;
+            }
+            "--rubric" => {
+                let (v, after2) = take_leading_token(after_trim)?;
+                if v.trim().is_empty() {
+                    return Err(GlasError::msg("--rubric cannot be empty"));
+                }
+                rubric = Some(v);
+                rest = after2;
+            }
+            "--min-score" => {
+                let (v, after2) = take_leading_token(after_trim)?;
+                let score = v.parse::<f32>().map_err(|_| {
+                    GlasError::msg("--min-score must be a number between 0 and 1")
+                })?;
+                if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                    return Err(GlasError::msg("--min-score must be between 0 and 1"));
+                }
+                min_score = Some(score);
+                rest = after2;
+            }
+            "--no-jev" | "--no-jev-gate" => {
+                no_jev = true;
+                rest = after;
+            }
+            "-y" | "--yes" => {
+                yes = true;
+                rest = after;
+            }
+            "-n" | "--no-ingest" | "--dry-run" => {
+                no_ingest = true;
+                rest = after;
+            }
+            other if other.starts_with("--")
+                || other == "-y"
+                || other == "-n"
+                || other.starts_with("-y")
+                || other.starts_with("-n") =>
+            {
+                return Err(GlasError::msg(format!(
+                    "unknown :solve crawl option '{}'",
+                    other
+                )));
+            }
+            _ => {
+                rest = trimmed;
+                break;
+            }
+        }
+    }
+    if depth == Some(0) {
+        return Err(GlasError::msg("--depth must be greater than zero"));
+    }
+    if max_pages == Some(0) {
+        return Err(GlasError::msg("--max-pages must be greater than zero"));
+    }
+    let body = rest.trim().to_string();
+    if body.is_empty() {
+        return Err(GlasError::msg(
+            "usage: :solve crawl [--max-pages N] [--depth D] [--no-jev] [--rubric \"...\"] [--min-score F] <solve-body>",
+        ));
+    }
+    Ok(ParsedSolveCrawl {
+        max_pages,
+        depth,
+        no_jev,
+        rubric,
+        min_score,
+        yes,
+        no_ingest,
+        body,
+    })
+}
+
+/// Build ephemeral web candidates from staged crawl JSONL rows, embedding each
+/// kept chunk in a single batch via the cartridge's embedding configuration.
+fn build_web_candidates(
+    cart_dir: &Path,
+    out_path: &Path,
+    dim: usize,
+) -> Result<Vec<WebCandidate>> {
+    let rows = crawl::parse_rejected_rows(out_path).unwrap_or_default();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    struct Group {
+        doc_key: String,
+        title: String,
+        source_url: String,
+        year: Option<i32>,
+        texts: Vec<String>,
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for row in rows {
+        let Some(doc_key) = row.get("doc_key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let title = row
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(doc_key)
+            .to_string();
+        let source_url = row
+            .get("source_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let year = row.get("year").and_then(|v| v.as_i64()).map(|y| y as i32);
+        let full_text = row
+            .get("full_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let entry = groups.entry(doc_key.to_string()).or_insert_with(|| {
+            order.push(doc_key.to_string());
+            Group {
+                doc_key: doc_key.to_string(),
+                title: title.clone(),
+                source_url: source_url.clone(),
+                year,
+                texts: Vec::new(),
+            }
+        });
+        entry.texts.push(full_text);
+    }
+    let mut all_texts: Vec<String> = Vec::new();
+    for dk in &order {
+        if let Some(g) = groups.get(dk) {
+            all_texts.extend(g.texts.iter().cloned());
+        }
+    }
+    let (vectors, _model) = ingest::embed_texts_for_cartridge(cart_dir, dim, &all_texts)
+        .map_err(|e| {
+            GlasError::msg(format!(
+                "solve crawl: embedding crawled chunks failed: {}",
+                e
+            ))
+        })?;
+    let mut it = vectors.into_iter();
+    let mut out = Vec::with_capacity(order.len());
+    for dk in &order {
+        let Some(g) = groups.get(dk) else {
+            continue;
+        };
+        let mut chunks = Vec::with_capacity(g.texts.len());
+        for _ in 0..g.texts.len() {
+            if let Some(v) = it.next() {
+                chunks.push(v);
+            }
+        }
+        if chunks.is_empty() {
+            continue;
+        }
+        out.push(WebCandidate::from_chunks(
+            g.doc_key.clone(),
+            g.title.clone(),
+            g.source_url.clone(),
+            g.year,
+            chunks,
+        ));
+    }
+    Ok(out)
+}
+
 struct Paint {
     color: bool,
 }
@@ -1682,11 +1932,15 @@ pub fn render_solve_lines(
     };
     for (i, sol) in report.solutions.iter().take(4).enumerate() {
         let title = match &sol.value {
-            Value::Crystal(c) => c
-                .witnesses
-                .first()
-                .map(|w| format!("  \"{}\"", truncate(&w.title, 40)))
-                .unwrap_or_default(),
+            Value::Crystal(c) => {
+                if let Some(w) = c.witnesses.first() {
+                    format!("  \"{}\"", truncate(&w.title, 40))
+                } else if let Outcome::Named { title, .. } = &c.outcome {
+                    format!("  \"{}\"", truncate(title, 40))
+                } else {
+                    String::new()
+                }
+            }
             Value::Rotor(r) => format!("  → {}", crystal_label(&r.to)),
         };
         let alias = sol
@@ -1694,11 +1948,17 @@ pub fn render_solve_lines(
             .as_ref()
             .map(|d| format!("  [@\"{}\"]", d))
             .unwrap_or_default();
+        let web = sol
+            .web_url
+            .as_ref()
+            .map(|_| format!("  {}", p.cyan("[web]")))
+            .unwrap_or_default();
         lines.push(format!(
-            "  {}  {} = {}   {}{}{}",
+            "  {}  {} = {}{}   {}{}{}",
             p.cyan(&format!("#{}", i + 1)),
             label,
             sol.label,
+            web,
             p.cyan(&format!("{:.2}", sol.score)),
             p.dim(&alias),
             p.dim(&title)
@@ -2568,6 +2828,14 @@ impl Session {
                 Ok(out)
             }
             ":solve" => {
+                if arg == "crawl"
+                    || arg.starts_with("crawl ")
+                    || arg.starts_with("crawl\n")
+                    || arg.starts_with("crawl\t")
+                {
+                    let after = arg.strip_prefix("crawl").unwrap_or("").trim_start();
+                    return self.handle_solve_crawl(line, after, color);
+                }
                 if arg == "full" {
                     self.engine.solve_full = true;
                     Ok(vec![format!(
@@ -2587,7 +2855,9 @@ impl Session {
                         })
                     )])
                 } else {
-                    Err(GlasError::msg("usage: :solve full | :solve default"))
+                    Err(GlasError::msg(
+                        "usage: :solve full | :solve default | :solve crawl [flags] <solve-body>",
+                    ))
                 }
             }
             ":help" | ":?" => {
@@ -2608,6 +2878,8 @@ impl Session {
                     "     :crawl <url-or-expr> ... (URL, #1, _, ^1, %4#2, @\"Title\", symbol; hot-reloads after ingest)".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
                     "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
+                    "     :solve crawl [--max-pages N] [--depth D] [--no-jev] [--rubric \"...\"] [--min-score F] [-y|--yes] [-n|--no-ingest] <solve-body>".into(),
+                    "       offline solve first, then steered crawl from its seed URLs, re-solve with [web] candidates + ingest".into(),
                 ];
                 let lines = raw
                     .into_iter()
@@ -2633,6 +2905,198 @@ impl Session {
                 other
             ))),
         }
+    }
+
+    /// `:solve crawl [flags] <solve-body>` — three-phase chaordic solve:
+    ///   1. offline local solve + seed URL extraction,
+    ///   2. steered crawl of those seeds into staging,
+    ///   3. re-solve with ephemeral `[web]` candidates and offer to ingest.
+    fn handle_solve_crawl(
+        &mut self,
+        raw_line: &str,
+        after_crawl: &str,
+        color: bool,
+    ) -> Result<Vec<String>> {
+        if self.engine.is_replay_scope() {
+            return Err(GlasError::msg(
+                ":solve crawl is disabled during a :load replay overlay (it is session-only and read-only). Finish or :load from the prompt instead.",
+            ));
+        }
+        let p = Paint { color };
+        let parsed = parse_solve_crawl_args(after_crawl)?;
+        let stmt_src = format!("solve {}", parsed.body);
+        let stmt = parser::parse_statement(&stmt_src)?;
+        if !matches!(stmt, Stmt::Solve(_)) {
+            return Err(GlasError::msg(
+                ":solve crawl expects a solve body (e.g. x { ... }, x: H { ... }, (A >> x) = B)",
+            ));
+        }
+
+        // Phase 1: offline local hypothesis (a missing local solution is fine —
+        // document constants / horizon docs may still provide crawl seeds).
+        let local_report = match self.engine.solve_local(&stmt) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.starts_with("solve found no solution")
+                    || msg.starts_with("solve found no candidates")
+                    || msg.starts_with("solve horizon lens")
+                    || msg.starts_with("solve: no candidate")
+                {
+                    None
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        let seeds = self.engine.solve_web_seeds(&stmt, local_report.as_ref(), 6)?;
+        let steer_crystal = self.engine.solve_steer_crystal(&stmt, local_report.as_ref())?;
+
+        // Phase 2: steered crawl into <cartridge>/staging/<ts>/.
+        let cart_dir = self.engine.cartridge.dir.clone();
+        let staging_root = cart_dir.join("staging");
+        fs::create_dir_all(&staging_root)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = now.as_secs();
+        let mut stage_dir = staging_root.join(format!("{}", secs));
+        let mut suffix = 1usize;
+        while stage_dir.exists() {
+            stage_dir = staging_root.join(format!("{}-{}", secs, suffix));
+            suffix += 1;
+        }
+        fs::create_dir_all(&stage_dir)?;
+        let out_path = stage_dir.join("staged.jsonl");
+        let rejected_path = stage_dir.join("rejected.jsonl");
+
+        let jev_client = if parsed.no_jev {
+            None
+        } else {
+            JevClient::from_env().ok()
+        };
+        let gate_enabled = jev_client.is_some();
+        let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
+        let rubric = parsed
+            .rubric
+            .clone()
+            .unwrap_or_else(|| prepare::DEFAULT_JEV_RUBRIC.to_string());
+        let min_score = parsed.min_score.unwrap_or(0.35);
+        let steer = steer_crystal.map(|crystal| crawl::SteerTarget {
+            crystal,
+            data: self.engine.cartridge.data.clone(),
+            mode: self.engine.law,
+            cartridge_dir: cart_dir.clone(),
+        });
+        let opts = crawl::CrawlOptions {
+            out: out_path.clone(),
+            rejected_out: Some(rejected_path.clone()),
+            cartridge: Some(cart_dir.clone()),
+            depth: parsed.depth.unwrap_or(1),
+            max_pages: parsed.max_pages.unwrap_or(12),
+            same_domain: false,
+            skip_existing: true,
+            jev_gate: gate_enabled,
+            rubric,
+            min_score,
+            focus: None,
+            steer,
+            cache_dir: Some(staging_root.clone()),
+            quiet: false,
+            verbose: false,
+        };
+        let summary = crawl::crawl_urls(&seeds, &opts, scorer)?;
+
+        // Phase 3: embed staged chunks, re-evaluate the equation over the
+        // combined local + ephemeral `[web]` candidate pool.
+        let dim = self.engine.data().dim;
+        let web_candidates = build_web_candidates(&cart_dir, &out_path, dim)?;
+        let report = self.engine.solve_with_extra_candidates(&stmt, &web_candidates)?;
+
+        let mut lines = render_solve_lines(&report, self.engine.data(), self.engine.law, color);
+        lines.push(format!(
+            "{} {}",
+            p.cyan("[solve seeds]"),
+            p.dim(&seeds.join(", "))
+        ));
+        lines.push(format!(
+            "{} {}",
+            p.cyan("staged"),
+            p.bold(&format!(
+                "{} chunk(s) from {} doc(s) -> {}",
+                summary.kept_chunks,
+                summary.kept_docs,
+                out_path.display()
+            ))
+        ));
+        for (idx, (title, jev_score, steer_score)) in summary.top_docs.iter().take(5).enumerate() {
+            let score = if let Some(s) = steer_score {
+                p.dim(&format!("  [steer {:.2}]", s))
+            } else if let Some(j) = jev_score {
+                p.dim(&format!("  [jev {:.2}]", j))
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "  {}  {}{}",
+                p.cyan(&format!("#{}", idx + 1)),
+                truncate(title, 64),
+                score
+            ));
+        }
+        if summary.rejected > 0 {
+            lines.push(format!(
+                "  {} {}  ({}) -> {}",
+                p.yellow("rejected"),
+                p.dim(&summary.rejected.to_string()),
+                p.dim(&rejected_path.display().to_string()),
+                p.dim("inspect rejected to list")
+            ));
+        }
+        let witnesses = self.engine.last_witnesses().to_vec();
+        self.push_node(
+            raw_line,
+            lines.clone(),
+            Some(report.winner.clone()),
+            witnesses,
+            true,
+        );
+
+        if web_candidates.is_empty() || parsed.no_ingest {
+            return Ok(lines);
+        }
+
+        // Order the winning web documents by solve rank; they are the default
+        // selection for bare `y`/Enter in the staging prompt.
+        let keep_rows = crawl::parse_rejected_rows(&out_path).unwrap_or_default();
+        let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
+        let inspect_items = build_inspect_items(&keep_rows, &rejected_rows);
+        let mut default_ids: BTreeSet<String> = BTreeSet::new();
+        for sol in &report.solutions {
+            if sol.web_url.is_none() {
+                continue;
+            }
+            if let Some(item) = inspect_items
+                .iter()
+                .find(|it| it.kept && it.doc_key == sol.label)
+            {
+                default_ids.insert(item.id.clone());
+            }
+        }
+        let default_ids = if default_ids.is_empty() {
+            None
+        } else {
+            Some(default_ids)
+        };
+        let print_inline = io::stdout().is_terminal();
+        self.run_staging_prompt(
+            &stage_dir,
+            lines,
+            default_ids,
+            parsed.yes,
+            print_inline,
+            color,
+        )
     }
 
     fn handle_add(&mut self, cmd: &str, arg: &str, color: bool) -> Result<Vec<String>> {
@@ -2823,9 +3287,36 @@ impl Session {
             return Ok(lines);
         }
 
+        let header_lines = lines;
+        self.run_staging_prompt(&stage_dir, header_lines, None, parsed.yes, true, color)
+    }
+
+    /// Interactive staging confirmation shared by `:add` / `:crawl` and
+    /// `:solve crawl`. `default_ids` picks which kept docs are ingested on a
+    /// bare `y`/Enter (None = all kept docs). When stdin reaches EOF (e.g.
+    /// non-interactive scripts or tests) the prompt cancels cleanly.
+    fn run_staging_prompt(
+        &mut self,
+        stage_dir: &Path,
+        header_lines: Vec<String>,
+        default_ids: Option<BTreeSet<String>>,
+        parsed_yes: bool,
+        print_inline: bool,
+        color: bool,
+    ) -> Result<Vec<String>> {
+        let p = Paint { color };
+        let cart_dir = self.engine.cartridge.dir.clone();
+        let out_path = stage_dir.join("staged.jsonl");
+        let rejected_path = stage_dir.join("rejected.jsonl");
         let keep_rows = crawl::parse_rejected_rows(&out_path).unwrap_or_default();
         let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
         let inspect_items = build_inspect_items(&keep_rows, &rejected_rows);
+        let kept_docs = inspect_items.iter().filter(|it| it.kept).count();
+        let kept_chunks: usize = inspect_items
+            .iter()
+            .filter(|it| it.kept)
+            .map(|it| it.chunks)
+            .sum();
         let inspect_lines = |mode: &str| -> Vec<String> {
             let kept_count = inspect_items.iter().filter(|it| it.kept).count();
             let rejected_count = inspect_items.len().saturating_sub(kept_count);
@@ -2966,30 +3457,54 @@ impl Session {
             ])
         };
 
-        if parsed.yes {
-            let mut all = lines;
-            all.extend(do_ingest(&out_path)?);
+        if parsed_yes {
+            let mut all = header_lines;
+            let target = match &default_ids {
+                Some(ids) if !ids.is_empty() => write_selected_rows(ids)?,
+                _ => Some(out_path.clone()),
+            };
+            if let Some(target) = target {
+                all.extend(do_ingest(&target)?);
+            }
             return Ok(all);
         }
 
-        {
+        let mut collected = if print_inline {
             let mut handle = io::stdout().lock();
-            for l in &lines {
+            for l in &header_lines {
                 writeln!(handle, "{}", l)?;
             }
             handle.flush()?;
-        }
+            Vec::new()
+        } else {
+            header_lines
+        };
+        let effective_defaults = default_ids.as_ref().filter(|ids| !ids.is_empty());
+        let prompt_docs = effective_defaults
+            .map(|ids| ids.len())
+            .unwrap_or(kept_docs);
+        let prompt_chunks = effective_defaults
+            .map(|ids| selection_stats(ids).1)
+            .unwrap_or(kept_chunks);
         let mut selected_ids: Option<BTreeSet<String>> = None;
         loop {
             print!(
                 "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect/pick/show/open] ",
-                kept_chunks,
-                kept_docs,
+                prompt_chunks,
+                prompt_docs,
                 cart_dir.display()
             );
             let _ = io::stdout().flush();
             let mut answer = String::new();
-            io::stdin().read_line(&mut answer)?;
+            let n = io::stdin().read_line(&mut answer)?;
+            if n == 0 {
+                let cancel = p.dim("cancelled");
+                if print_inline {
+                    return Ok(vec![cancel]);
+                }
+                collected.push(cancel);
+                return Ok(collected);
+            }
             let trimmed_answer = answer.trim();
             let mut parts = trimmed_answer.splitn(2, char::is_whitespace);
             let cmd = parts
@@ -3006,7 +3521,7 @@ impl Session {
                                 continue;
                             }
                             Some(ids) => Some(ids.clone()),
-                            None => None,
+                            None => default_ids.clone().filter(|ids| !ids.is_empty()),
                         }
                     } else {
                         match parse_pick_selection(rest, &inspect_items) {
@@ -3030,9 +3545,21 @@ impl Session {
                     } else {
                         out_path.clone()
                     };
-                    return do_ingest(&target);
+                    let result = do_ingest(&target)?;
+                    if print_inline {
+                        return Ok(result);
+                    }
+                    collected.extend(result);
+                    return Ok(collected);
                 }
-                "n" | "no" => return Ok(vec![p.dim("cancelled")]),
+                "n" | "no" => {
+                    let cancel = p.dim("cancelled");
+                    if print_inline {
+                        return Ok(vec![cancel]);
+                    }
+                    collected.push(cancel);
+                    return Ok(collected);
+                }
                 "i" | "inspect" => {
                     let mode = match rest.to_ascii_lowercase().as_str() {
                         "" | "kept" | "keep" | "k" => "kept",

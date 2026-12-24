@@ -4717,6 +4717,77 @@ fn crawl_jev_gate_caches_and_focus_prioritizes_links() {
 }
 
 #[test]
+fn crawl_jev_rejected_hub_still_traverses_gold_child_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("crawl.jsonl");
+    let mut opts = crawl_opts(out.clone());
+    opts.depth = 2;
+    opts.max_pages = 3;
+    opts.jev_gate = true;
+    opts.min_score = 0.35;
+
+    let hub_html = crawl_html_doc(
+        "Hub Index",
+        &[crawl_long_para("Hub index navigation.", 170)],
+        &[("https://gold.example/essay", "Gold Essay")],
+    );
+    let child_html = crawl_html_doc(
+        "Gold Essay",
+        &[crawl_long_para("Gold essay.", 170)],
+        &[],
+    );
+    let fetcher = CrawlFakeFetcher::new(vec![
+        (
+            "https://hub.example/index",
+            200,
+            "text/html",
+            "https://hub.example/index",
+            hub_html,
+        ),
+        (
+            "https://gold.example/essay",
+            200,
+            "text/html",
+            "https://gold.example/essay",
+            child_html,
+        ),
+    ]);
+    let mut scores = HashMap::new();
+    scores.insert("Hub Index".to_string(), 0.0f32);
+    scores.insert("Gold Essay".to_string(), 0.90f32);
+    let jev = PrepareFakeJev::new(scores);
+
+    let summary = crawl::crawl_url_with_fetcher(
+        "https://hub.example/index",
+        &opts,
+        &fetcher,
+        Some(&jev),
+    )
+    .unwrap();
+
+    assert_eq!(summary.kept_docs, 1, "only the gold child should be ingested");
+    assert!(
+        fetcher.calls.lock().unwrap().iter().any(|u| u == "https://gold.example/essay"),
+        "Jev-rejected hub must still enqueue its outgoing links"
+    );
+    let clean = std::fs::read_to_string(&out).unwrap();
+    let rows: Vec<serde_json::Value> = clean
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["title"], "Gold Essay");
+    let rejected_text = std::fs::read_to_string(opts.rejected_path()).unwrap();
+    let rejected: Vec<serde_json::Value> = rejected_text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(rejected
+        .iter()
+        .any(|r| r["title"] == "Hub Index" && r["reason"] == "jev_below_threshold"));
+}
+
+#[test]
 fn crawl_output_roundtrips_through_ingest_link_graph() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("crawl.jsonl");

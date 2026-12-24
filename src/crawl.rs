@@ -715,6 +715,7 @@ pub fn crawl_url_with_fetcher(
         }
 
         let mut jev_score: Option<f32> = None;
+        let mut jev_rejected: Option<f32> = None;
         if opts.jev_gate {
             let scorer = jev.expect("checked above");
             let rubric = opts.rubric.trim();
@@ -739,27 +740,19 @@ pub fn crawl_url_with_fetcher(
                 jev_checked, source_url, score
             );
             if score < opts.min_score {
-                rejected.push(RejectedItem {
-                    doc_key,
-                    title,
-                    reason: "jev_below_threshold".to_string(),
-                    jev_score: Some(score),
-                    full_text: extracted.full_text,
-                    source_url,
-                });
-                continue;
+                jev_rejected = Some(score);
+            } else {
+                jev_score = Some(score);
             }
-            jev_score = Some(score);
         }
 
-        used_doc_keys.insert(doc_key.to_lowercase());
-        let anchors = extracted.anchors;
-
         // Enqueue links up to the remaining page budget (and rank by --focus if tight).
+        // A hub/index page rejected by the Jev gate is not kept as a document, but its
+        // outgoing links are still traversed so valuable references are not lost.
         if depth < opts.depth {
             let mut candidates: Vec<AnchorCandidate> = Vec::new();
             let mut local_seen: HashSet<String> = HashSet::new();
-            for a in &anchors {
+            for a in &extracted.anchors {
                 let target = match canonicalize_url(&a.target_url) {
                     Some(t) => t,
                     None => continue,
@@ -916,6 +909,20 @@ pub fn crawl_url_with_fetcher(
             }
         }
 
+        if let Some(score) = jev_rejected {
+            rejected.push(RejectedItem {
+                doc_key,
+                title,
+                reason: "jev_below_threshold".to_string(),
+                jev_score: Some(score),
+                full_text: extracted.full_text,
+                source_url,
+            });
+            continue;
+        }
+
+        used_doc_keys.insert(doc_key.to_lowercase());
+        let anchors = extracted.anchors;
         let steer_score = steer_scores_by_url.get(&source_url).copied();
         docs.push(CrawledDoc {
             doc_key,

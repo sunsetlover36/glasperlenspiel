@@ -193,6 +193,7 @@ Meta-commands do not increment the move counter.
 | `:law [glas\|naive]` | Inspect or hot-swap the algebra physics (`glas` subspace vs `naive` centroid baseline) |
 | `:tree`, `:goto <n>`, `:back` | Inspect and branch the move tree chess-style |
 | `:symbols` | List cultivated personal symbols and Jev lenses |
+| `:delete <name> [name...]` | Remove personal symbol(s) and/or Jev lens(es) from `meta.sqlite` (aliases: `:del`, `:forget`, `:rm`; disabled inside `:load` overlay) |
 | `:lens <name> [@ <seed>] = "<rubric>"` | Score 120 distinct docs via Typesafe Jev, cache `jev_scores`, show coverage & card |
 | `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl` (file or dir), preview kept/rejected, ingest & hot-reload. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
 | `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`show`, hot-reload |

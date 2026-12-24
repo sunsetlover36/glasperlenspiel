@@ -2698,6 +2698,32 @@ impl Session {
             }
             ":unfold" => self.handle_unfold(arg, color),
             ":symbols" => self.render_symbols(color),
+            ":delete" | ":del" | ":forget" | ":rm" => {
+                let names: Vec<&str> = arg.split_whitespace().collect();
+                if names.is_empty() {
+                    return Err(GlasError::msg(
+                        "usage: :delete <name> [name...]  (removes personal symbols / Jev lenses)",
+                    ));
+                }
+                let mut out = Vec::new();
+                for name in names {
+                    let rep = self.engine.delete_personal(name)?;
+                    let mut what = Vec::new();
+                    if rep.removed_symbol {
+                        what.push(format!("symbol ({} pole(s))", rep.removed_poles));
+                    }
+                    if rep.removed_lens {
+                        what.push("lens + cached scores".to_string());
+                    }
+                    out.push(format!(
+                        "{} {}  {}",
+                        p.red("deleted"),
+                        p.bold(&rep.name),
+                        p.dim(&what.join(" · "))
+                    ));
+                }
+                Ok(out)
+            }
             ":tree" => Ok(self.render_tree(color)),
             ":goto" => {
                 let id: usize = arg
@@ -2867,7 +2893,7 @@ impl Session {
                     "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
                     "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
                     "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
-                    "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
+                    "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :delete <name> · :tree".into(),
                     "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                     "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                     "     :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y]  (local .md/.txt/.jsonl only)".into(),

@@ -56,6 +56,14 @@ impl LensDef {
 }
 
 #[derive(Clone, Debug)]
+pub struct DeleteReport {
+    pub name: String,
+    pub removed_symbol: bool,
+    pub removed_lens: bool,
+    pub removed_poles: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct LensCompileReport {
     pub name: String,
     pub model: String,
@@ -3228,6 +3236,49 @@ impl Engine {
         Ok(RunResult::Cultivated {
             name: name.to_string(),
             detail,
+        })
+    }
+
+
+    /// Delete a personal symbol and/or Jev lens by name from memory and
+    /// `meta.sqlite`. Corpus beads, cached text embeddings and the current
+    /// move tree are left untouched. Disallowed inside a `:load` replay scope.
+    pub fn delete_personal(&mut self, name: &str) -> Result<DeleteReport> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(GlasError::msg("usage: :delete <name> [name...]"));
+        }
+        if self.overlay_active {
+            return Err(GlasError::msg(
+                ":delete is disabled during :load replay scope (session-only overlay)",
+            ));
+        }
+        let has_symbol = self.symbols.contains_key(name);
+        let has_lens = self.lenses.contains_key(name);
+        if !has_symbol && !has_lens {
+            return Err(GlasError::msg(format!(
+                "no symbol or lens named '{}'",
+                name
+            )));
+        }
+        let removed_poles = if has_symbol {
+            let n = self.poles.get(name).map(|v| v.len()).unwrap_or(0);
+            self.cartridge.delete_symbol(name)?;
+            self.symbols.remove(name);
+            self.poles.remove(name);
+            n
+        } else {
+            0
+        };
+        if has_lens {
+            self.cartridge.delete_jev_lens(name)?;
+            self.lenses.remove(name);
+        }
+        Ok(DeleteReport {
+            name: name.to_string(),
+            removed_symbol: has_symbol,
+            removed_lens: has_lens,
+            removed_poles,
         })
     }
 

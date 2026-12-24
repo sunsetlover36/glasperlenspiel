@@ -878,6 +878,17 @@ impl Cartridge {
         Ok(())
     }
 
+    /// Remove a compiled Jev lens together with all of its cached scores.
+    pub fn delete_jev_lens(&self, lens: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GlasError::msg("cartridge connection lock poisoned"))?;
+        conn.execute("DELETE FROM jev_scores WHERE lens=?1", params![lens])?;
+        conn.execute("DELETE FROM jev_lenses WHERE name=?1", params![lens])?;
+        Ok(())
+    }
+
     /// Atomically replace every cached score for a lens after a rubric/model
     /// change or complete recompile.
     pub fn replace_jev_scores(

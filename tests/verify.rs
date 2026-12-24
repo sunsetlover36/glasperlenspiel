@@ -8209,3 +8209,89 @@ fn solve_web_seeds_round_robins_solutions_and_ignores_negated_symbols() {
         seeds
     );
 }
+
+#[test]
+fn repl_delete_removes_symbols_and_lenses_persistently() {
+    let (_tmp, dir) = build_lens_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let id_a = data.centroids["doc_a"].bead_ids[0];
+    engine.cartridge.set_jev_score("lens", id_a, 0.9).unwrap();
+    engine
+        .cartridge
+        .upsert_jev_lens("lens", "R", "jev-latest", 1)
+        .unwrap();
+    drop(engine);
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("let trash", false).unwrap();
+    session.handle_line("trash += @\"Doc A\"", false).unwrap();
+    let symbols = session.handle_line(":symbols", false).unwrap().join("\n");
+    assert!(symbols.contains("trash"), "{}", symbols);
+    assert!(symbols.contains("lens"), "{}", symbols);
+
+    let out = session
+        .handle_line(":delete trash lens", false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("deleted"), "{}", out);
+    assert!(out.contains("trash"), "{}", out);
+    assert!(out.contains("lens"), "{}", out);
+    assert!(session.engine.symbol("trash").is_none());
+    assert!(session.engine.lens("lens").is_none());
+
+    let symbols2 = session.handle_line(":symbols", false).unwrap().join("\n");
+    assert!(!symbols2.contains("trash"), "{}", symbols2);
+    assert!(!symbols2.contains("lens"), "{}", symbols2);
+
+    let err = session
+        .handle_line(":delete trash", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no symbol or lens named 'trash'"), "{}", err);
+
+    // Deletion persists across restart and removes all related SQLite rows.
+    let engine2 = Engine::open(&dir).unwrap();
+    assert!(engine2.symbol("trash").is_none());
+    assert!(engine2.lens("lens").is_none());
+    let conn = rusqlite::Connection::open(dir.join("meta.sqlite")).unwrap();
+    let sym_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM symbols WHERE name='trash'", [], |r| r.get(0))
+        .unwrap();
+    let pole_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_poles WHERE symbol='trash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let lens_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jev_lenses WHERE name='lens'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let score_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jev_scores WHERE lens='lens'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (sym_count, pole_count, lens_count, score_count),
+        (0, 0, 0, 0)
+    );
+
+    // Overlay replay scope refuses destructive deletion.
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("let keep", false).unwrap();
+    session.engine.begin_replay_scope().unwrap();
+    let err = session
+        .handle_line(":delete keep", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(":load replay scope"), "{}", err);
+    assert!(session.engine.symbol("keep").is_some());
+}

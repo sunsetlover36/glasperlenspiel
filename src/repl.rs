@@ -3176,7 +3176,11 @@ impl Session {
 pub const CLEAR_SCREEN: &str = "\x1b[2J\x1b[3J\x1b[H";
 
 fn repl_color_auto() -> bool {
-    if env::var_os("NO_COLOR").is_some() {
+    if env::var_os("NO_COLOR").is_some()
+        || env::var("TERM")
+            .map(|t| t.eq_ignore_ascii_case("dumb"))
+            .unwrap_or(false)
+    {
         return false;
     }
     match env::var("GLAS_COLOR").ok().as_deref() {

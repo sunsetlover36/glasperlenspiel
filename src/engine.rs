@@ -2258,7 +2258,6 @@ impl Engine {
                         (vec![rhs], false)
                     }
                 }
-                Stmt::Bridge { a, b } => (vec![a, b], false),
                 Stmt::Solve(kind) => {
                     let mut roots = Vec::new();
                     match kind {
@@ -2392,18 +2391,6 @@ impl Engine {
                 }
             }
             Stmt::Cultivate { name, sign, rhs } => self.cultivate(&name, sign, &rhs),
-            Stmt::Bridge { a, b } => {
-                let (va, vb) = {
-                    let ctx = self.base_ctx();
-                    (eval_expr(&ctx, &a)?, eval_expr(&ctx, &b)?)
-                };
-                let ca = va.into_crystal().map_err(GlasError::msg)?;
-                let cb = vb.into_crystal().map_err(GlasError::msg)?;
-                let res = algebra::bridge(self.data(), &ca, &cb, self.law);
-                let value = Value::Crystal(res);
-                self.set_last_value(value.clone());
-                Ok(RunResult::Value(value))
-            }
             Stmt::Solve(kind) => {
                 let report = algebra::with_peek(false, || self.run_solve(&kind))?;
                 self.last_witnesses = report.winner.witnesses().to_vec();

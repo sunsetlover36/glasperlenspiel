@@ -287,10 +287,6 @@ pub enum Stmt {
         sign: i8,
         rhs: Expr,
     },
-    Bridge {
-        a: Expr,
-        b: Expr,
-    },
     Solve(SolveKind),
     Every(EverySystem),
     CheckMember {

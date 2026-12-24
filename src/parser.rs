@@ -973,19 +973,6 @@ impl Parser {
                     Ok(Stmt::LetStatic { name, expr })
                 }
             }
-            Token::Ident(kw) if kw == "bridge" && *self.peek_at(1) != Token::LParen => {
-                self.next();
-                let a = self.parse_expr_bp(0)?;
-                self.expect(&Token::Comma, "','")?;
-                let b = self.parse_expr_bp(0)?;
-                if self.peek() != &Token::Eof {
-                    return Err(GlasError::msg(format!(
-                        "unexpected trailing token {:?}",
-                        self.peek()
-                    )));
-                }
-                Ok(Stmt::Bridge { a, b })
-            }
             Token::Ident(kw) if kw == "solve" => {
                 self.next();
                 self.parse_solve()

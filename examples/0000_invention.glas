@@ -33,7 +33,7 @@ canon >> ?
 
 # Directed transitions and structural midpoints.
 @"Augmenting Human Intellect" >> (@"The Glass Bead Game" : @"The WELL")
-bridge @"Solaris (novel)", @"TempleOS"
+bridge(@"Solaris (novel)", @"TempleOS")
 
 # Real execution-based solve: fixed point and equation.
 let castalia = @"Castalia" + @"The Glass Bead Game"

@@ -78,7 +78,7 @@ First moves to try inside the REPL:
 (@"The Glass Bead Game" >> @"Douglas Engelbart") - @"Douglas Engelbart"
 @"Francis Bacon" : @"New Atlantis" :: @"Douglas Engelbart" : ?
 ("Personal computing" @ 1960..1978) - ("Personal computing" @ 2005..2025)
-bridge @"Solaris (novel)", @"TempleOS"
+bridge(@"Solaris (novel)", @"TempleOS")
 ```
 
 Use `:open 1` to read the full passage and links of witness `#1`, `:help` for commands, and `Tab` to autocomplete your `let` symbols and lenses. ANSI styling is automatic on terminals; set `NO_COLOR=1` or use `:color off` to disable it.
@@ -146,7 +146,7 @@ me += @"Solaris" * 2.5                 # explicit pole weight (`* 1` resets)
 ### Equations, Bridges & Universal Claims (`solve`, `bridge`, `every`)
 
 ```text
-bridge @"Lenin" @ 1960..1990, @"Communism" @ 1960..1990
+bridge(@"Lenin" @ 1960..1990, @"Communism" @ 1960..1990)
 solve (Solaris >> x) >> TempleOS != ∅
 solve x - @"Francis Bacon" + @"Hermann Hesse" = @"Castalia"
 solve A ?op B = C                      # operator search over + - & >> :
@@ -161,8 +161,7 @@ solve x: (ars - me) {
     x != @"Umberto Eco"
 }
 
-# bridge is both a statement and a first-class expression:
-#   bridge A, B  (alias)   |   bridge(A, B)   (composable)
+# bridge(A, B) is a first-class expression, composable like any crystal:
 let mid = bridge(@"Lenin", @"Communism")
 bridge(^1, ^7) @ 1960..1990
 

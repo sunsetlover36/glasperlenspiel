@@ -504,7 +504,7 @@ fn determinism_bit_identical_across_runs() {
         "a >> b",
         "b >> a",
         "ortho_a1 & ortho_b1",
-        "bridge alpha_1, beta_1",
+        "bridge(alpha_1, beta_1)",
         "alpha_1 @ 1900",
     ];
     let out1 = run_script(&dir, &script);
@@ -6767,7 +6767,7 @@ fn map_clusters_agglomerate_cross_pollinate_and_freeze() {
 
     let cross = session.handle_line("^1 >> ^2", false).unwrap().join("\n");
     assert!(cross.contains("[fit") || cross.contains("∅"), "cross card: {}", cross);
-    let bridge = session.handle_line("bridge ^1, ^2", false).unwrap().join("\n");
+    let bridge = session.handle_line("bridge(^1, ^2)", false).unwrap().join("\n");
     assert!(bridge.contains("[fit") || bridge.contains("∅"), "bridge card: {}", bridge);
 
     session.handle_line("let saved = ^1", false).unwrap();
@@ -7456,7 +7456,7 @@ fn colored_outputs_preserve_plain_text_and_apply_ansi() {
         "let me = @\"Alpha One\" + @\"Beta One\"",
         "@\"Alpha One\"",
         ":open 1",
-        "bridge @\"Alpha One\", @\"Beta One\"",
+        "bridge(@\"Alpha One\", @\"Beta One\")",
         "solve x { x = @\"Alpha One\" }",
         "every x: me { x != () }",
         "me in @\"Beta Two\"",
@@ -7855,16 +7855,13 @@ fn bridge_is_a_composable_expression() {
     let (_tmp, dir) = build_general();
     let mut engine = Engine::open(&dir).unwrap();
     let c_call = eval_crystal(&mut engine, "bridge(alpha_1, beta_1)");
-    engine
-        .execute("bridge alpha_1, beta_1")
-        .expect("bridge statement alias still works");
-    let c_alias = eval_crystal(&mut engine, "_");
-    assert_eq!(c_call.core.pos.len(), c_alias.core.pos.len());
     assert!(
         !c_call.core.pos.is_empty(),
         "bridge should surface midpoint core evidence"
     );
-    for (a, b) in c_call.core.pos.iter().zip(c_alias.core.pos.iter()) {
+    let c_again = eval_crystal(&mut engine, "bridge(alpha_1, beta_1)");
+    assert_eq!(c_call.core.pos.len(), c_again.core.pos.len());
+    for (a, b) in c_call.core.pos.iter().zip(c_again.core.pos.iter()) {
         assert_eq!(a.doc_key, b.doc_key);
         assert!(a
             .vec
@@ -7872,8 +7869,11 @@ fn bridge_is_a_composable_expression() {
             .zip(b.vec.iter())
             .all(|(x, y)| x.to_bits() == y.to_bits()));
     }
-    assert_eq!(c_call.max_score.to_bits(), c_alias.max_score.to_bits());
+    assert_eq!(c_call.max_score.to_bits(), c_again.max_score.to_bits());
 
+    engine
+        .execute("bridge(alpha_1, beta_1)")
+        .expect("bridge call as top-level expression move");
     engine
         .execute("let m = bridge(alpha_1, beta_1)")
         .expect("bridge call inside let");
@@ -7897,6 +7897,12 @@ fn bridge_is_a_composable_expression() {
     assert!(
         err.to_string().contains("bridge(A, B) expects 2"),
         "unexpected error: {}",
+        err
+    );
+    let err = engine.execute("bridge alpha_1, beta_1").unwrap_err();
+    assert!(
+        err.to_string().contains("unexpected trailing token"),
+        "old bridge statement alias should be gone: {}",
         err
     );
 }

@@ -2227,10 +2227,6 @@ fn why_collect_stmt_meta(
             cluster_refs,
             &mut nested_underscore,
         ),
-        Stmt::Bridge { a, b } => {
-            why_collect_meta(a, idents, move_refs, cluster_refs, &mut nested_underscore);
-            why_collect_meta(b, idents, move_refs, cluster_refs, &mut nested_underscore);
-        }
         Stmt::CheckMember { lhs, rhs, .. } => {
             why_collect_meta(lhs, idents, move_refs, cluster_refs, &mut nested_underscore);
             why_collect_meta(rhs, idents, move_refs, cluster_refs, &mut nested_underscore);
@@ -2865,7 +2861,7 @@ impl Session {
                     "moves: A + B | A - B | A & B | A >> B | A : B | A >> links | A >> ~links".to_string(),
                     "       A @ 1960..1980 | @\"Title\" | \"arbitrary text\" | ?A | A >> ?".into(),
                     "       let x = ... | let live() = ... | f(x) = ... | let a | a += #1 | a -= _".into(),
-                    "       a += @\"Title\" | a += \"personal note\" | a += X * 2.5 | bridge A, B | solve ...".into(),
+                    "       a += @\"Title\" | a += \"personal note\" | a += X * 2.5 | bridge(A, B) | solve ...".into(),
                     "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
                     "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
                     "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
@@ -2877,7 +2873,7 @@ impl Session {
                     "     :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y]  (local .md/.txt/.jsonl only)".into(),
                     "     :crawl <url-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
                     "       :crawl accepts a URL or a glas expression (#1, _, ^1, %4#2, @\"Title\", symbol); hot-reloads after ingest".into(),
-                    "       bridge A, B | bridge(A, B) midpoint between two crystals; both are usable inside larger expressions".into(),
+                    "       bridge(A, B) midpoint between two crystals; composable in any expression".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
                     "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
                     "     :solve crawl [--max-pages N] [--depth D] [--no-jev] [--rubric \"...\"] [--min-score F] [-y|--yes] [-n|--no-ingest] <solve-body>".into(),

@@ -2544,9 +2544,26 @@ impl Engine {
                 targets[0].3
             )
         } else {
-            let titles: Vec<String> = targets.iter().map(|(_, _, _, t, _)| t.clone()).collect();
+            let mut grouped: Vec<(String, usize)> = Vec::new();
+            for (_, _, _, t, _) in &targets {
+                if let Some((_, count)) = grouped.iter_mut().find(|(title, _)| title == t) {
+                    *count += 1;
+                } else {
+                    grouped.push((t.clone(), 1));
+                }
+            }
+            let titles: Vec<String> = grouped
+                .into_iter()
+                .map(|(title, count)| {
+                    if count > 1 {
+                        format!("{} (×{})", title, count)
+                    } else {
+                        title
+                    }
+                })
+                .collect();
             format!(
-                "{} {} {} bead(s){}{}",
+                "{} {} {} bead(s){}  {}",
                 name,
                 verb,
                 targets.len(),
@@ -2582,7 +2599,9 @@ impl Engine {
     fn rank_by_crystal(&self, crystal: &Crystal, limit: usize) -> Vec<usize> {
         let data = self.data();
         let n = data.len();
+        let scorer = algebra::PreparedCrystalScorer::new(crystal, data, self.law);
         let mut ranked: Vec<(f32, usize)> = (0..n)
+            .into_par_iter()
             .filter(|&i| {
                 let dk = &data.beads[i].doc_key;
                 if !dk.starts_with("note:") {
@@ -2595,7 +2614,7 @@ impl Engine {
                     .chain(crystal.core.neg.iter())
                     .any(|w| w.doc_key.as_deref() == Some(dk.as_str()))
             })
-            .map(|i| (algebra::score_crystal_mode(crystal, data, i, self.law), i))
+            .map(|i| (scorer.score(data, i), i))
             .collect();
         ranked.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)

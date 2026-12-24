@@ -6136,3 +6136,89 @@ fn crawl_title_decodes_percent_encoded_url_segments() {
     assert_eq!(article.title, "Amdahl's law");
     assert_eq!(ingest::slug(&article.title), "amdahl_s_law");
 }
+
+#[test]
+fn cultivation_summary_groups_duplicate_titles_with_clean_spacing() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let me").unwrap();
+    let res = engine.execute("me += @\"Alpha One\"").unwrap();
+    let RunResult::Cultivated { detail, .. } = res else {
+        panic!("expected Cultivated result");
+    };
+    assert!(detail.contains("bead(s)  Alpha One (×3)"), "{}", detail);
+    assert!(!detail.contains("bead(s)Alpha"), "{}", detail);
+}
+
+#[test]
+fn prepared_crystal_scorer_matches_score_crystal_mode() {
+    let (_tmp, dir) = build_general();
+    let cart = Cartridge::open(&dir).unwrap();
+    let data = &cart.data;
+    let doc_vecs = |doc_key: &str, weight: f32| -> Vec<WeightedVec> {
+        data.centroids[doc_key]
+            .bead_ids
+            .iter()
+            .map(|&id| WeightedVec {
+                vec: data.vector(id).to_vec(),
+                weight,
+                doc_key: Some(doc_key.to_string()),
+            })
+            .collect()
+    };
+    let mut pos = doc_vecs("alpha_1", 2.0);
+    pos.extend(doc_vecs("beta_1", 1.0));
+    pos.extend(doc_vecs("alpha_2", 0.5));
+    let neg = doc_vecs("gamma_1", 1.5);
+    let core = CrystalCore {
+        pos,
+        neg,
+        guard: Vec::new(),
+        excluded_docs: Default::default(),
+        year: None,
+        outer_scale: 1.0,
+        sum_operands: Vec::new(),
+    };
+    let crystal = Crystal {
+        core,
+        witnesses: Vec::new(),
+        outcome: Outcome::Empty { max_score: 0.0 },
+        max_score: 0.0,
+        override_scores: None,
+        peek: Vec::new(),
+        is_probe: false,
+        from_lens: false,
+    };
+    for mode in [LawMode::Glas, LawMode::Naive] {
+        let scorer = algebra::PreparedCrystalScorer::new(&crystal, data, mode);
+        for i in 0..data.len() {
+            let expected = algebra::score_crystal_mode(&crystal, data, i, mode);
+            let actual = scorer.score(data, i);
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "mode {:?} bead {}: actual {} expected {}",
+                mode,
+                i,
+                actual,
+                expected
+            );
+        }
+    }
+
+    let mut lens = crystal.clone();
+    lens.from_lens = true;
+    lens.core.outer_scale = 1.5;
+    let mut scores = vec![f32::NAN; data.len()];
+    scores[0] = 0.0;
+    scores[1] = 0.9;
+    scores[2] = 0.25;
+    lens.override_scores = Some(scores);
+    for mode in [LawMode::Glas, LawMode::Naive] {
+        let scorer = algebra::PreparedCrystalScorer::new(&lens, data, mode);
+        for i in 0..data.len() {
+            let expected = algebra::score_crystal_mode(&lens, data, i, mode);
+            let actual = scorer.score(data, i);
+            assert_eq!(actual, expected, "lens mode {:?} bead {}", mode, i);
+        }
+    }
+}

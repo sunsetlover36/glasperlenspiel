@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::cartridge::{CartridgeData, Bead};
@@ -1115,6 +1116,67 @@ pub fn score_crystal_mode(c: &Crystal, data: &CartridgeData, bead_id: usize, mod
     score_crystal_prepared_all(c, data, bead_id, mode, None)
 }
 
+/// Precomputed scorer for scanning many beads against the same crystal.
+/// Mirrors `score_crystal_mode`: override scores, lens outer scale, prepared
+/// centered scoring for `Glas`, and a precomputed centroid for `Naive`.
+pub struct PreparedCrystalScorer<'a> {
+    override_scores: Option<&'a [f32]>,
+    outer_scale: Option<f32>,
+    prepared: Option<PreparedCenteredCore>,
+    naive_centroid: Option<Vec<f32>>,
+}
+
+impl<'a> PreparedCrystalScorer<'a> {
+    pub fn new(c: &'a Crystal, data: &CartridgeData, mode: LawMode) -> Self {
+        let override_scores = c.override_scores.as_deref();
+        let outer_scale = if c.from_lens {
+            let f = c.core.outer_scale;
+            if f.is_finite() && f > 0.0 {
+                Some(f)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let prepared = if override_scores.is_none() && mode == LawMode::Glas {
+            Some(PreparedCenteredCore::new(&c.core, &data.corpus_mean))
+        } else {
+            None
+        };
+        let naive_centroid = if override_scores.is_none() && mode == LawMode::Naive {
+            crystal_centroid(&c.core)
+        } else {
+            None
+        };
+        Self {
+            override_scores,
+            outer_scale,
+            prepared,
+            naive_centroid,
+        }
+    }
+
+    #[inline]
+    pub fn score(&self, data: &CartridgeData, bead_id: usize) -> f32 {
+        let raw = if let Some(ov) = self.override_scores {
+            raw_override_probability(ov, bead_id)
+        } else {
+            match &self.prepared {
+                Some(p) => p.score(data.centered_vector(bead_id)),
+                None => match &self.naive_centroid {
+                    Some(cen) => dot(data.vector(bead_id), cen).max(0.0),
+                    None => 0.0,
+                },
+            }
+        };
+        match self.outer_scale {
+            Some(f) => raw * f,
+            None => raw,
+        }
+    }
+}
+
 fn score_crystal_prepared_all_raw(
     c: &Crystal,
     data: &CartridgeData,
@@ -2211,6 +2273,7 @@ pub fn shuffle_links(
             }
         }
     };
+    let scorer = PreparedCrystalScorer::new(a, data, mode);
     if !a.witnesses.is_empty() {
         for w in &a.witnesses {
             push_doc_beads(w.bead_id, &mut sources, &mut seen_src);
@@ -2218,8 +2281,9 @@ pub fn shuffle_links(
     } else {
         // Fallback: top cone beads of A.
         let mut scored: Vec<(f32, usize)> = (0..n)
+            .into_par_iter()
             .filter(|&i| !is_unreferenced_note(&data.beads[i], &a.core))
-            .map(|i| (score_crystal_mode(a, data, i, mode), i))
+            .map(|i| (scorer.score(data, i), i))
             .collect();
         scored.sort_by(|x, y| {
             y.0.partial_cmp(&x.0)
@@ -2250,9 +2314,19 @@ pub fn shuffle_links(
         excluded_docs.insert(dk);
     }
     let mut scores = vec![0.0f32; n];
-    for &i in &target_ids {
-        if i < n && !excluded_docs.contains(&data.beads[i].doc_key) {
-            scores[i] = score_crystal_mode(a, data, i, mode);
+    let target_scores: Vec<f32> = target_ids
+        .par_iter()
+        .map(|&i| {
+            if i < n && !excluded_docs.contains(&data.beads[i].doc_key) {
+                scorer.score(data, i)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    for (&i, &score) in target_ids.iter().zip(target_scores.iter()) {
+        if i < n {
+            scores[i] = score;
         }
     }
     let mut core = CrystalCore::default();
@@ -2266,9 +2340,11 @@ pub fn shuffle_links(
 
 pub fn shuffle_unknown(data: &CartridgeData, a: &Crystal, mode: LawMode) -> Crystal {
     let n = data.len();
+    let scorer = PreparedCrystalScorer::new(a, data, mode);
     let mut scored: Vec<(f32, usize)> = (0..n)
+        .into_par_iter()
         .filter(|&i| !is_unreferenced_note(&data.beads[i], &a.core))
-        .map(|i| (score_crystal_mode(a, data, i, mode), i))
+        .map(|i| (scorer.score(data, i), i))
         .collect();
     scored.sort_by(|x, y| {
         y.0.partial_cmp(&x.0)
@@ -2310,33 +2386,35 @@ pub fn shuffle_unknown(data: &CartridgeData, a: &Crystal, mode: LawMode) -> Crys
     } else {
         None
     };
-    let mut scores = vec![0.0f32; n];
-    for i in 0..n {
-        let bead = &data.beads[i];
-        if excluded.contains(&bead.doc_key) {
-            continue;
-        }
-        if is_unreferenced_note(bead, &a.core) {
-            continue;
-        }
-        if let Some((lo, hi)) = a.core.year {
-            match bead.year {
-                Some(y) if y >= lo && y <= hi => {}
-                _ => continue,
+    let scores: Vec<f32> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let bead = &data.beads[i];
+            if excluded.contains(&bead.doc_key) {
+                return 0.0;
             }
-        }
-        scores[i] = if a.from_lens && a.override_scores.is_some() {
-            score_crystal_mode(a, data, i, mode)
-        } else {
-            match mode {
-                LawMode::Glas => match &prep_secondary {
-                    Some(p) => p.score(data.centered_vector(i)),
-                    None => score_bead_centered(data, i, &secondary),
-                },
-                LawMode::Naive => score_crystal_mode(a, data, i, mode),
+            if is_unreferenced_note(bead, &a.core) {
+                return 0.0;
             }
-        };
-    }
+            if let Some((lo, hi)) = a.core.year {
+                match bead.year {
+                    Some(y) if y >= lo && y <= hi => {}
+                    _ => return 0.0,
+                }
+            }
+            if a.from_lens && a.override_scores.is_some() {
+                scorer.score(data, i)
+            } else {
+                match mode {
+                    LawMode::Glas => match &prep_secondary {
+                        Some(p) => p.score(data.centered_vector(i)),
+                        None => score_bead_centered(data, i, &secondary),
+                    },
+                    LawMode::Naive => scorer.score(data, i),
+                }
+            }
+        })
+        .collect();
     let mut core = CrystalCore::default();
     core.excluded_docs = excluded;
     core.year = a.core.year;

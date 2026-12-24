@@ -4,6 +4,7 @@
 
 # Live cartridges, caches, and local databases
 /cartridges/
+/prepared/
 *.sqlite
 *.sqlite-*
 *.f16
@@ -22,5 +23,5 @@
 !SPEC.md
 prompts/
 glas-integrity-patch.md
-/0001.glas
-/0002.glas
+*.glas
+!examples/*.glas

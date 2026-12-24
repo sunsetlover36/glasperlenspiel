@@ -20,7 +20,7 @@
 *.txt
 *.md
 !README.md
-!SPEC.md
+SPEC.md
 prompts/
 glas-integrity-patch.md
 *.glas

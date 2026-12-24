@@ -185,7 +185,8 @@ Meta-commands do not increment the move counter.
 | `:symbols` | List cultivated personal symbols and Jev lenses |
 | `:lens <name> [@ <seed>] = "<rubric>"` | Score 120 distinct docs via Typesafe Jev, cache `jev_scores`, show coverage & card |
 | `:add <path> [-y]` | Stage local `.md`/`.txt`/`.jsonl`, preview kept/rejected, ingest & hot-reload |
-| `:add <url>` / `:crawl <url>` | Crawl URLs (no LLM) with optional `by <expr>` algebra steering, `--rubric`, `--min-score`, `pick`/`show` staging, hot-reload |
+| `:add <url\|expr>` / `:crawl <url\|expr>` | Crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--rubric`, `--min-score`, `pick`/`show` staging, hot-reload |
+| `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
 | `:why [<expr>] ["question"]` | Optional dry OpenRouter explainer: sends up to 4 witnesses (`full_text`) for concise grounded bullets |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |
@@ -255,6 +256,18 @@ Or live inside the REPL without leaving your game:
 ```text
 :crawl https://example.com/essay --max-pages 20 by me - "crypto casino"
 ```
+
+You can also crawl directly from the current board — `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any crystal expression resolves its stored `source_url`s into up to 4 seeds:
+
+```text
+TempleOS >> "Socrates"
+:links #1 by me                         # preview uncrawled outbound links first
+:crawl #1 --max-pages 15 by me          # launch from the surfaced document(s)
+:crawl ^1 --max-pages 25 by me          # launch from a whole :map cluster
+:crawl (#1 + #2) --max-pages 15 by ^1   # quoted/parenthesized expressions work too
+```
+
+`:links` does not write to the cartridge, staging output, or move counter. Existing seed pages are traversed (not re-ingested) when `--depth > 0`, so hubs already in your cartridge remain launch points for new material.
 
 When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Interactive terminals show a single live spinner status line; `-q/--quiet` keeps only the final summary, while `-v/--verbose` prints per-page and link-steering traces. On completion, preview `[Y/n/inspect/pick/show/open]` lets you inspect `K1..` (kept by default; `inspect rejected` / `inspect all` show rejected lists), view details with `show K1` / `show K1-K3` or `open K1`, select a subset with `pick K1 K3` or `pick K1-K3` (rejected `R*` are never ingestible), then `y` to ingest the selection and hot-reload the live cartridge in place without losing your move tree, `_`, symbols, or law mode.
 

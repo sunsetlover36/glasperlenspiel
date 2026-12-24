@@ -644,17 +644,7 @@ impl ExistingIndex {
     }
 }
 
-pub fn crawl_url(url: &str, opts: &CrawlOptions, jev: Option<&dyn JevScorer>) -> Result<CrawlSummary> {
-    let fetcher = ReqwestFetcher::new()?;
-    crawl_url_with_fetcher(url, opts, &fetcher, jev)
-}
-
-pub fn crawl_url_with_fetcher(
-    seed_url: &str,
-    opts: &CrawlOptions,
-    fetcher: &dyn PageFetcher,
-    jev: Option<&dyn JevScorer>,
-) -> Result<CrawlSummary> {
+fn validate_crawl_opts(opts: &CrawlOptions, jev: Option<&dyn JevScorer>) -> Result<()> {
     if opts.max_pages == 0 {
         return Err(GlasError::msg("--max-pages must be greater than zero"));
     }
@@ -668,12 +658,109 @@ pub fn crawl_url_with_fetcher(
             "JEV_API_KEY (or TYPESAFE_API_KEY) is required for --focus link prioritization",
         ));
     }
+    Ok(())
+}
 
-    let seed = canonicalize_url(seed_url)
-        .ok_or_else(|| GlasError::msg(format!("invalid seed URL: {}", seed_url)))?;
-    let seed_url_parsed =
-        Url::parse(&seed).map_err(|e| GlasError::msg(format!("invalid seed URL: {}", e)))?;
-    let seed_host = seed_url_parsed.host_str().unwrap_or("").to_lowercase();
+fn canonicalize_crawl_seeds(seeds: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in seeds {
+        if raw.starts_with("glas://") || raw.starts_with("file://") {
+            continue;
+        }
+        let Some(canon) = canonicalize_url(raw) else {
+            continue;
+        };
+        if is_filtered_url(&canon) {
+            continue;
+        }
+        if seen.insert(canon.clone()) {
+            out.push(canon);
+        }
+    }
+    if out.is_empty() {
+        return Err(GlasError::msg(
+            "no crawlable http(s) seed URLs after filtering",
+        ));
+    }
+    Ok(out)
+}
+
+fn anchor_embed_text(cand: &AnchorCandidate) -> String {
+    let ctx = truncate_chars(&cand.surrounding_context, 240);
+    let raw = if ctx.trim().is_empty() {
+        cand.anchor_text.clone()
+    } else {
+        format!("{} — {}", cand.anchor_text, ctx)
+    };
+    truncate_chars(&raw, 420)
+}
+
+fn score_anchors_with_steer(
+    candidates: Vec<AnchorCandidate>,
+    steer: &SteerTarget,
+) -> Result<Vec<(f32, AnchorCandidate)>> {
+    let texts: Vec<String> = candidates.iter().map(anchor_embed_text).collect();
+    let (vecs, _model) =
+        ingest::embed_texts_for_cartridge(&steer.cartridge_dir, steer.data.dim, &texts)?;
+    if vecs.len() != candidates.len() {
+        return Err(GlasError::msg(format!(
+            "link steer embedding returned {} vector(s) for {} link(s)",
+            vecs.len(),
+            candidates.len()
+        )));
+    }
+    let mut scored: Vec<(f32, AnchorCandidate)> = Vec::with_capacity(candidates.len());
+    for (cand, vec) in candidates.into_iter().zip(vecs.iter()) {
+        let score =
+            algebra::score_external_vector(&steer.crystal, &steer.data, vec, steer.mode);
+        scored.push((score, cand));
+    }
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.target_url.cmp(&b.1.target_url))
+    });
+    Ok(scored)
+}
+
+pub fn crawl_url(url: &str, opts: &CrawlOptions, jev: Option<&dyn JevScorer>) -> Result<CrawlSummary> {
+    crawl_urls(&[url.to_string()], opts, jev)
+}
+
+pub fn crawl_urls(
+    seeds: &[String],
+    opts: &CrawlOptions,
+    jev: Option<&dyn JevScorer>,
+) -> Result<CrawlSummary> {
+    let fetcher = ReqwestFetcher::new()?;
+    crawl_urls_with_fetcher(seeds, opts, &fetcher, jev)
+}
+
+pub fn crawl_url_with_fetcher(
+    seed_url: &str,
+    opts: &CrawlOptions,
+    fetcher: &dyn PageFetcher,
+    jev: Option<&dyn JevScorer>,
+) -> Result<CrawlSummary> {
+    crawl_urls_with_fetcher(&[seed_url.to_string()], opts, fetcher, jev)
+}
+
+pub fn crawl_urls_with_fetcher(
+    seeds: &[String],
+    opts: &CrawlOptions,
+    fetcher: &dyn PageFetcher,
+    jev: Option<&dyn JevScorer>,
+) -> Result<CrawlSummary> {
+    validate_crawl_opts(opts, jev)?;
+    let seeds = canonicalize_crawl_seeds(seeds)?;
+    let mut seed_hosts: HashSet<String> = HashSet::new();
+    for seed in &seeds {
+        let parsed =
+            Url::parse(seed).map_err(|e| GlasError::msg(format!("invalid seed URL: {}", e)))?;
+        seed_hosts.insert(parsed.host_str().unwrap_or("").to_lowercase());
+    }
+    let seed = seeds[0].clone();
 
     if let Some(parent) = opts.out.parent() {
         if !parent.as_os_str().is_empty() {
@@ -706,28 +793,30 @@ pub fn crawl_url_with_fetcher(
     let mut focus_checked = 0usize;
     let mut steer_scores_by_url: HashMap<String, f32> = HashMap::new();
 
-    if opts.skip_existing {
-        if let Some((dk, title)) = existing.urls.get(&seed) {
-            if opts.depth > 0 && opts.max_pages > 1 {
-                // Existing hub/index pages still need to be traversed so their
-                // outgoing links can surface new articles.
-                seen_urls.insert(seed.clone());
-                queue.push_back((seed.clone(), 0));
-            } else {
-                rejected.push(RejectedItem {
-                    doc_key: dk.clone(),
-                    title: title.clone(),
-                    reason: "existing_source_url".to_string(),
-                    jev_score: None,
-                    full_text: String::new(),
-                    source_url: seed.clone(),
-                });
-            }
-        } else {
-            seen_urls.insert(seed.clone());
-            queue.push_back((seed.clone(), 0));
+    for seed in &seeds {
+        if seen_urls.contains(seed) {
+            continue;
         }
-    } else {
+        if opts.skip_existing {
+            if let Some((dk, title)) = existing.urls.get(seed) {
+                if opts.depth > 0 && opts.max_pages > 1 {
+                    // Existing hub/index pages still need to be traversed so their
+                    // outgoing links can surface new articles.
+                    seen_urls.insert(seed.clone());
+                    queue.push_back((seed.clone(), 0));
+                } else {
+                    rejected.push(RejectedItem {
+                        doc_key: dk.clone(),
+                        title: title.clone(),
+                        reason: "existing_source_url".to_string(),
+                        jev_score: None,
+                        full_text: String::new(),
+                        source_url: seed.clone(),
+                    });
+                }
+                continue;
+            }
+        }
         seen_urls.insert(seed.clone());
         queue.push_back((seed.clone(), 0));
     }
@@ -967,7 +1056,7 @@ pub fn crawl_url_with_fetcher(
                 }
                 if opts.same_domain {
                     if let Ok(u) = Url::parse(&target) {
-                        if u.host_str().unwrap_or("").to_lowercase() != seed_host {
+                        if !seed_hosts.contains(&u.host_str().unwrap_or("").to_lowercase()) {
                             continue;
                         }
                     }
@@ -1005,46 +1094,10 @@ pub fn crawl_url_with_fetcher(
                 .saturating_sub(pages_fetched + queue.len());
             if free > 0 && !candidates.is_empty() {
                 if let Some(steer) = &opts.steer {
-                    let texts: Vec<String> = candidates
-                        .iter()
-                        .map(|cand| {
-                            let ctx = truncate_chars(&cand.surrounding_context, 240);
-                            let raw = if ctx.trim().is_empty() {
-                                cand.anchor_text.clone()
-                            } else {
-                                format!("{} — {}", cand.anchor_text, ctx)
-                            };
-                            truncate_chars(&raw, 420)
-                        })
-                        .collect();
-                    let (vecs, _model) = ingest::embed_texts_for_cartridge(
-                        &steer.cartridge_dir,
-                        steer.data.dim,
-                        &texts,
-                    )?;
-                    if vecs.len() != candidates.len() {
-                        return Err(GlasError::msg(format!(
-                            "link steer embedding returned {} vector(s) for {} link(s)",
-                            vecs.len(),
-                            candidates.len()
-                        )));
+                    let scored = score_anchors_with_steer(candidates, steer)?;
+                    for (score, cand) in &scored {
+                        steer_scores_by_url.insert(cand.target_url.clone(), *score);
                     }
-                    let mut scored: Vec<(f32, AnchorCandidate)> = Vec::with_capacity(candidates.len());
-                    for (cand, vec) in candidates.into_iter().zip(vecs.iter()) {
-                        let score = algebra::score_external_vector(
-                            &steer.crystal,
-                            &steer.data,
-                            vec,
-                            steer.mode,
-                        );
-                        steer_scores_by_url.insert(cand.target_url.clone(), score);
-                        scored.push((score, cand));
-                    }
-                    scored.sort_by(|a, b| {
-                        b.0.partial_cmp(&a.0)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| a.1.target_url.cmp(&b.1.target_url))
-                    });
                     let top_trace: Vec<String> = scored
                         .iter()
                         .take(5)
@@ -1281,6 +1334,113 @@ pub fn crawl_url_with_fetcher(
         summary.links_resolved,
     );
     Ok(summary)
+}
+
+/// Inspect uncrawled outbound links from one or more seed URLs without writing
+/// staged documents. Cached HTTP responses under `crawl_cache.sqlite` are
+/// reused; only missing seeds are fetched.
+pub fn discover_links(
+    seeds: &[String],
+    opts: &CrawlOptions,
+    fetcher: &dyn PageFetcher,
+) -> Result<Vec<(AnchorCandidate, Option<f32>)>> {
+    let seeds = canonicalize_crawl_seeds(seeds)?;
+    let mut seed_hosts: HashSet<String> = HashSet::new();
+    for seed in &seeds {
+        if let Ok(u) = Url::parse(seed) {
+            seed_hosts.insert(u.host_str().unwrap_or("").to_lowercase());
+        }
+    }
+    let cache = CrawlCache::open(&opts.cache_path())?;
+    let existing = ExistingIndex::load(opts.cartridge.as_deref())?;
+    let mut candidates: Vec<AnchorCandidate> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut seen_seeds: HashSet<String> = HashSet::new();
+
+    for seed in seeds {
+        if !seen_seeds.insert(seed.clone()) {
+            continue;
+        }
+        let cached_page = cache.get_http(&seed)?;
+        let page = match cached_page {
+            Some(p) if !(wikipedia_article_url(&seed).is_some() && p.extra_anchors.is_empty()) => p,
+            _ => {
+                let fetched = match fetcher.fetch(&seed) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                cache.put_http(&seed, &fetched)?;
+                fetched
+            }
+        };
+        if !(200..300).contains(&page.status) {
+            continue;
+        }
+        let mime = effective_content_type(&page.content_type, &page.final_url, &page.body);
+        if mime != "text/html" && mime != "text/plain" {
+            continue;
+        }
+        let mut extracted = if mime == "text/plain" {
+            extract_plain_text(&page.body, &page.final_url)
+        } else {
+            extract_html_article(&page.body, &page.final_url)
+        };
+        if !page.extra_anchors.is_empty() {
+            extracted.anchors.extend(page.extra_anchors.clone());
+        }
+        let source_url = extracted
+            .canonical_url
+            .clone()
+            .and_then(|u| canonicalize_url(&u))
+            .unwrap_or_else(|| canonicalize_url(&page.final_url).unwrap_or(page.final_url.clone()));
+
+        for a in extracted.anchors {
+            let Some(target) = canonicalize_url(&a.target_url) else {
+                continue;
+            };
+            if target == source_url || target == seed {
+                continue;
+            }
+            if is_filtered_url(&target) {
+                continue;
+            }
+            if opts.same_domain {
+                if let Ok(u) = Url::parse(&target) {
+                    if !seed_hosts.contains(&u.host_str().unwrap_or("").to_lowercase()) {
+                        continue;
+                    }
+                }
+            }
+            if !seen_targets.insert(target.clone()) {
+                continue;
+            }
+            if opts.skip_existing {
+                if existing.urls.contains_key(&target) {
+                    continue;
+                }
+                if let Some((_, wtitle)) = wikipedia_article_url(&target) {
+                    if existing.by_norm.contains_key(&normalize_ref(&wtitle)) {
+                        continue;
+                    }
+                }
+            }
+            candidates.push(AnchorCandidate {
+                target_url: target,
+                anchor_text: a.anchor_text,
+                surrounding_context: a.surrounding_context,
+            });
+        }
+    }
+
+    if let Some(steer) = &opts.steer {
+        let scored = score_anchors_with_steer(candidates, steer)?;
+        return Ok(scored
+            .into_iter()
+            .map(|(score, cand)| (cand, Some(score)))
+            .collect());
+    }
+    candidates.sort_by(|a, b| a.target_url.cmp(&b.target_url));
+    Ok(candidates.into_iter().map(|c| (c, None)).collect())
 }
 
 #[derive(Clone, Debug)]

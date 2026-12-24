@@ -1246,6 +1246,30 @@ fn every_lead_bead(data: &CartridgeData, item: &EveryItem) -> Option<ScoredBead>
     })
 }
 
+fn push_seed_bead(
+    data: &CartridgeData,
+    bead_id: usize,
+    max_seeds: usize,
+    seeds: &mut Vec<String>,
+    seen_urls: &mut std::collections::HashSet<String>,
+    seen_docs: &mut std::collections::HashSet<String>,
+) {
+    if seeds.len() >= max_seeds || bead_id >= data.len() {
+        return;
+    }
+    let bead = data.bead(bead_id);
+    let Some(url) = crate::crawl::canonicalize_url(&bead.source_url) else {
+        return;
+    };
+    let doc_key = bead.doc_key.to_lowercase();
+    if !doc_key.is_empty() && !seen_docs.insert(doc_key) {
+        return;
+    }
+    if seen_urls.insert(url.clone()) {
+        seeds.push(url);
+    }
+}
+
 impl Engine {
     pub fn open(dir: &Path) -> Result<Self> {
         let cartridge = Cartridge::open(dir)?;
@@ -1271,6 +1295,86 @@ impl Engine {
                 expr_src.trim()
             ))),
         }
+    }
+
+    /// Resolve a crystal/witness expression to distinct http(s) `source_url`s
+    /// already stored in the cartridge, preserving witness priority order.
+    pub fn resolve_crawl_seeds(
+        &mut self,
+        expr_src: &str,
+        max_seeds: usize,
+    ) -> Result<(String, Vec<String>)> {
+        let label = expr_src.trim().to_string();
+        if label.is_empty() {
+            return Err(GlasError::msg(
+                "expected a glas expression that resolves to corpus source URLs",
+            ));
+        }
+        let expr = parser::parse_expr_str(&label)
+            .map_err(|e| GlasError::msg(format!("invalid crawl seed expression '{}': {}", label, e)))?;
+        let value = self.eval_ast(&expr)?;
+        let crystal = match value {
+            Value::Crystal(c) => c,
+            Value::Rotor(_) => {
+                return Err(GlasError::msg(format!(
+                    "crawl seed expression '{}' must evaluate to a Crystal, not a Rotor",
+                    label
+                )))
+            }
+        };
+        let max_seeds = max_seeds.max(1);
+        let mut seeds: Vec<String> = Vec::new();
+        let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_docs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let data = &self.cartridge.data;
+            for w in &crystal.witnesses {
+                if seeds.len() >= max_seeds {
+                    break;
+                }
+                push_seed_bead(
+                    data,
+                    w.bead_id,
+                    max_seeds,
+                    &mut seeds,
+                    &mut seen_urls,
+                    &mut seen_docs,
+                );
+            }
+            if seeds.len() < max_seeds {
+                for wv in &crystal.core.pos {
+                    if seeds.len() >= max_seeds {
+                        break;
+                    }
+                    let Some(dk) = wv.doc_key.as_deref() else {
+                        continue;
+                    };
+                    let Some(doc) = data.centroids.get(dk) else {
+                        continue;
+                    };
+                    for id in doc.bead_ids.iter().take(4) {
+                        push_seed_bead(
+                            data,
+                            *id,
+                            max_seeds,
+                            &mut seeds,
+                            &mut seen_urls,
+                            &mut seen_docs,
+                        );
+                        if seeds.len() >= max_seeds {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return Err(GlasError::msg(format!(
+                "crystal '{}' has no http(s) source_urls to crawl from",
+                label
+            )));
+        }
+        Ok((label, seeds))
     }
 
     /// Hot-reload the cartridge from disk after an ingest. Existing symbols,

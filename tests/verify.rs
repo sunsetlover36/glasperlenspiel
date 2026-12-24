@@ -6761,6 +6761,340 @@ fn why_expands_cluster_refs_with_source_summaries() {
 }
 
 #[test]
+fn expression_crawl_target_parsing_preserves_quotes_and_parens() {
+    let quoted = glas::repl::parse_add_command(r#"@"The WELL" by me"#).unwrap();
+    assert_eq!(quoted.target, r#"@"The WELL""#);
+    assert_eq!(quoted.by_expr.as_deref(), Some("me"));
+
+    let paren = glas::repl::parse_add_command(r#"(#1 + #2) --max-pages 15 by ^1"#).unwrap();
+    assert_eq!(paren.target, "(#1 + #2)");
+    assert_eq!(paren.max_pages, Some(15));
+    assert_eq!(paren.by_expr.as_deref(), Some("^1"));
+
+    let direct = glas::repl::parse_add_command(r#"_ --depth 2 -y"#).unwrap();
+    assert_eq!(direct.target, "_");
+    assert_eq!(direct.depth, Some(2));
+    assert!(direct.yes);
+}
+
+#[test]
+fn multi_seed_crawl_traverses_existing_seed_and_ranks_by_steer() {
+    with_empty_embedding_keys(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_dir = tmp.path().join("multi-cart");
+        let dim = 64usize;
+        let alpha_text = "Alpha Signal — Alpha Signal";
+        let beta_text = "Beta Signal — Beta Signal";
+        let alpha_vec = ingest::hash_embed_dim(alpha_text, dim);
+        let beta_vec = ingest::hash_embed_dim(beta_text, dim);
+        let mut items = Vec::new();
+        items.push(NewBead {
+            doc_key: "alpha_doc".to_string(),
+            title: "Alpha Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha".to_string(),
+            snippet: "alpha".to_string(),
+            full_text: "alpha doc".to_string(),
+            model: "local-hash-64".to_string(),
+            vector: alpha_vec.clone(),
+        });
+        items.push(NewBead {
+            doc_key: "alpha_doc_2".to_string(),
+            title: "Alpha Doc Two".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha2".to_string(),
+            snippet: "alpha2".to_string(),
+            full_text: "alpha doc two".to_string(),
+            model: "local-hash-64".to_string(),
+            vector: alpha_vec.clone(),
+        });
+        items.push(NewBead {
+            doc_key: "beta_doc".to_string(),
+            title: "Beta Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://beta".to_string(),
+            snippet: "beta".to_string(),
+            full_text: "beta doc".to_string(),
+            model: "local-hash-64".to_string(),
+            vector: beta_vec.clone(),
+        });
+        for i in 10..16usize {
+            let mut v = vec![0.0f32; dim];
+            v[i] = 1.0;
+            items.push(NewBead {
+                doc_key: format!("distractor_{}", i),
+                title: format!("Distractor {}", i),
+                section: "Lead".to_string(),
+                year: None,
+                source_url: format!("test://d/{}", i),
+                snippet: "distractor".to_string(),
+                full_text: format!("distractor {}", i),
+                model: "local-hash-64".to_string(),
+                vector: v,
+            });
+        }
+        let seed1 = "https://seed1.example/hub";
+        let seed2 = "https://seed2.example/page";
+        items.push(NewBead {
+            doc_key: "existing_seed".to_string(),
+            title: "Existing Seed".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: seed1.to_string(),
+            snippet: "existing".to_string(),
+            full_text: "existing seed".to_string(),
+            model: "local-hash-64".to_string(),
+            vector: ingest::hash_embed_dim("Existing Seed", dim),
+        });
+        Cartridge::create(&cart_dir, &items, &[]).unwrap();
+        let mut engine = Engine::open(&cart_dir).unwrap();
+        engine
+            .execute("let me = @\"Alpha Doc\" + @\"Alpha Doc Two\"")
+            .unwrap();
+        engine.execute("let B = @\"Beta Doc\"").unwrap();
+        let crystal = engine.eval_steer_crystal("me - B").unwrap();
+        let steer = crawl::SteerTarget {
+            crystal,
+            data: engine.cartridge.data.clone(),
+            mode: engine.law,
+            cartridge_dir: cart_dir.clone(),
+        };
+
+        let seed1_html = format!(
+            "<!doctype html><html><head><title>Existing Seed</title></head><body><article><h1>Existing Seed</h1>\
+             <p>{}</p><p><a href=\"https://alpha.example/a\">Alpha Signal</a></p>\
+             <p><a href=\"https://beta.example/b\">Beta Signal</a></p></article></body></html>",
+            crawl_long_para("Existing hub prose.", 170)
+        );
+        let seed2_html = crawl_html_doc(
+            "Second Seed",
+            &[crawl_long_para("Second seed prose.", 170)],
+            &[],
+        );
+        let alpha_html = crawl_html_doc(
+            "Alpha Child",
+            &[crawl_long_para("Alpha child prose.", 170)],
+            &[],
+        );
+        let beta_html = crawl_html_doc(
+            "Beta Child",
+            &[crawl_long_para("Beta child prose.", 170)],
+            &[],
+        );
+        let fetcher = CrawlFakeFetcher::new(vec![
+            (seed1, 200, "text/html", seed1, seed1_html),
+            (seed2, 200, "text/html", seed2, seed2_html),
+            (
+                "https://alpha.example/a",
+                200,
+                "text/html",
+                "https://alpha.example/a",
+                alpha_html,
+            ),
+            (
+                "https://beta.example/b",
+                200,
+                "text/html",
+                "https://beta.example/b",
+                beta_html,
+            ),
+        ]);
+        let out = tmp.path().join("multi.jsonl");
+        let mut opts = crawl_opts(out.clone());
+        opts.cartridge = Some(cart_dir.clone());
+        opts.depth = 1;
+        opts.max_pages = 3;
+        opts.skip_existing = true;
+        opts.steer = Some(steer);
+        let seeded = vec![seed1.to_string(), seed2.to_string()];
+        let summary =
+            crawl::crawl_urls_with_fetcher(&seeded, &opts, &fetcher, None).unwrap();
+        assert_eq!(summary.pages_fetched, 3);
+        assert_eq!(summary.kept_docs, 2);
+        let calls = fetcher.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|u| u == seed1), "existing seed must be traversed: {:?}", calls);
+        assert!(calls.iter().any(|u| u == seed2), "second seed must be fetched: {:?}", calls);
+        assert!(calls.iter().any(|u| u == "https://alpha.example/a"));
+        assert!(
+            !calls.iter().any(|u| u == "https://beta.example/b"),
+            "steer must pick alpha over beta: {:?}",
+            calls
+        );
+        let rows: Vec<serde_json::Value> =
+            crawl::parse_rejected_rows(&out).unwrap();
+        assert!(rows.iter().any(|r| r["doc_key"] == "alpha_child"));
+        assert!(rows.iter().any(|r| r["doc_key"] == "second_seed"));
+        assert!(!rows.iter().any(|r| r["doc_key"] == "existing_seed"));
+    });
+}
+
+#[test]
+fn repl_links_preview_and_crawl_from_witness_expression() {
+    with_empty_embedding_keys(|| {
+        let seed_html = format!(
+            "<!doctype html><html><head><title>Seed Page</title></head><body><article><h1>Seed Page</h1>\
+             <p>{}</p><p><a href=\"/alpha\">Alpha Signal</a></p>\
+             <p><a href=\"/beta\">Beta Signal</a></p></article></body></html>",
+            crawl_long_para("Seed page prose.", 170)
+        );
+        let alpha_html = crawl_html_doc(
+            "Alpha Child",
+            &[crawl_long_para("Alpha child prose.", 170)],
+            &[],
+        );
+        let beta_html = crawl_html_doc(
+            "Beta Child",
+            &[crawl_long_para("Beta child prose.", 170)],
+            &[],
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/seed".to_string(), seed_html);
+        routes.insert("/alpha".to_string(), alpha_html);
+        routes.insert("/beta".to_string(), beta_html);
+        let (seed_url, stop, handle, log) = spawn_local_http_server(routes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_dir = tmp.path().join("expr-crawl-cart");
+        let dim = ingest::LOCAL_DIM;
+        let model = format!("local-hash-{}", dim);
+        let alpha_vec = ingest::hash_embed_dim("Alpha Signal — Alpha Signal", dim);
+        let beta_vec = ingest::hash_embed_dim("Beta Signal — Beta Signal", dim);
+        let mut items = Vec::new();
+        items.push(NewBead {
+            doc_key: "seed_doc".to_string(),
+            title: "Seed Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: seed_url.clone(),
+            snippet: "seed".to_string(),
+            full_text: "seed doc".to_string(),
+            model: model.clone(),
+            vector: alpha_vec.clone(),
+        });
+        items.push(NewBead {
+            doc_key: "alpha_doc".to_string(),
+            title: "Alpha Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha".to_string(),
+            snippet: "alpha".to_string(),
+            full_text: "alpha doc".to_string(),
+            model: model.clone(),
+            vector: alpha_vec.clone(),
+        });
+        items.push(NewBead {
+            doc_key: "alpha_doc_2".to_string(),
+            title: "Alpha Doc Two".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha2".to_string(),
+            snippet: "alpha2".to_string(),
+            full_text: "alpha doc two".to_string(),
+            model: model.clone(),
+            vector: alpha_vec.clone(),
+        });
+        items.push(NewBead {
+            doc_key: "beta_doc".to_string(),
+            title: "Beta Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://beta".to_string(),
+            snippet: "beta".to_string(),
+            full_text: "beta doc".to_string(),
+            model: model.clone(),
+            vector: beta_vec.clone(),
+        });
+        for i in 10..16usize {
+            let mut v = vec![0.0f32; dim];
+            v[i] = 1.0;
+            items.push(NewBead {
+                doc_key: format!("distractor_{}", i),
+                title: format!("Distractor {}", i),
+                section: "Lead".to_string(),
+                year: None,
+                source_url: format!("test://d/{}", i),
+                snippet: "distractor".to_string(),
+                full_text: format!("distractor {}", i),
+                model: model.clone(),
+                vector: v,
+            });
+        }
+        Cartridge::create(&cart_dir, &items, &[]).unwrap();
+        let mut session = Session::new(Engine::open(&cart_dir).unwrap());
+        session
+            .handle_line("let me = @\"Alpha Doc\" + @\"Alpha Doc Two\"", false)
+            .unwrap();
+        let seed_out = session
+            .handle_line("@\"Seed Doc\" + @\"Alpha Doc\"", false)
+            .unwrap();
+        assert!(
+            seed_out.join("\n").contains("Seed Doc"),
+            "seed move must surface Seed Doc: {:?}",
+            seed_out
+        );
+        let nodes_before = session.nodes.len();
+        let current_before = session.current;
+        let data_before = session.engine.data().len();
+
+        let links_lines = session
+            .handle_line(":links #1 by me", false)
+            .unwrap()
+            .join("\n");
+        assert!(links_lines.contains("[crawl seeds]"), "got: {}", links_lines);
+        assert!(links_lines.contains(&seed_url), "got: {}", links_lines);
+        assert!(links_lines.contains("/alpha"), "got: {}", links_lines);
+        assert!(links_lines.contains("/beta"), "got: {}", links_lines);
+        let alpha_pos = links_lines.find("/alpha").unwrap();
+        let beta_pos = links_lines.find("/beta").unwrap();
+        assert!(
+            alpha_pos < beta_pos,
+            "steer should rank alpha first: {}",
+            links_lines
+        );
+        assert_eq!(session.nodes.len(), nodes_before, ":links must not add moves");
+        assert_eq!(session.current, current_before);
+        assert_eq!(session.engine.data().len(), data_before, ":links must not mutate cartridge");
+
+        let crawl_lines = session
+            .handle_line(":crawl #1 --max-pages 2 -y by me", false)
+            .unwrap()
+            .join("\n");
+        assert!(crawl_lines.contains(&seed_url), "got: {}", crawl_lines);
+        assert!(crawl_lines.contains("hot-reloaded"), "got: {}", crawl_lines);
+        assert!(
+            session.engine.data().centroids.contains_key("alpha_child")
+                || session.engine.data().centroids.contains_key("alpha_child_2")
+                || session
+                    .engine
+                    .data()
+                    .centroids
+                    .keys()
+                    .any(|k| k.contains("alpha")),
+            "alpha child must be ingested: {:?}",
+            session.engine.data().centroids.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !session
+                .engine
+                .data()
+                .centroids
+                .keys()
+                .any(|k| k.contains("beta_child")),
+            "beta child must not be fetched with max-pages=2: {:?}",
+            session.engine.data().centroids.keys().collect::<Vec<_>>()
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let paths = log.lock().unwrap().clone();
+        assert!(paths.iter().any(|p| p == "/alpha"), "{:?}", paths);
+        assert!(!paths.iter().any(|p| p == "/beta"), "{:?}", paths);
+    });
+}
+
+#[test]
 fn map_dense_cluster_guarantees_external_pulls() {
     let (_tmp, dir) = build_dense_pull_fixture();
     let mut session = Session::new(Engine::open(&dir).unwrap());

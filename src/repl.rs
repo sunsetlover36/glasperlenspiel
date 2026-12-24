@@ -1039,10 +1039,97 @@ fn shell_tokens(input: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+fn take_add_target_prefix(input: &str) -> Result<(String, String)> {
+    let input = input.trim_start();
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut end = 0usize;
+    for (i, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            end = i + ch.len_utf8();
+            continue;
+        }
+        if double && ch == '\\' {
+            escaped = true;
+            end = i + ch.len_utf8();
+            continue;
+        }
+        if ch == '\'' && !double {
+            single = !single;
+            end = i + ch.len_utf8();
+            continue;
+        }
+        if ch == '"' && !single {
+            double = !double;
+            end = i + ch.len_utf8();
+            continue;
+        }
+        if !single && !double {
+            if ch == '(' {
+                depth += 1;
+                end = i + ch.len_utf8();
+                continue;
+            }
+            if ch == ')' {
+                depth = depth.saturating_sub(1);
+                end = i + ch.len_utf8();
+                continue;
+            }
+            if depth == 0 && ch.is_whitespace() {
+                break;
+            }
+        }
+        end = i + ch.len_utf8();
+    }
+    if single || double {
+        return Err(GlasError::msg("unterminated quote in :add/:crawl arguments"));
+    }
+    if end == 0 {
+        return Err(GlasError::msg(
+            "usage: :add <url-or-path> [options] [by <expr>] · :crawl <url-or-expr> [options] [by <expr>]",
+        ));
+    }
+    let target = input[..end].trim().to_string();
+    let rest = input[end..].trim().to_string();
+    Ok((target, rest))
+}
+
+fn unquote_add_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if (first == '"' || first == '\'') && trimmed.len() >= 2 && trimmed.ends_with(first) {
+        let inner = &trimmed[first.len_utf8()..trimmed.len() - first.len_utf8()];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        if escaped {
+            out.push('\\');
+        }
+        return out;
+    }
+    trimmed.to_string()
+}
+
 pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
     let (left, by_expr) = split_standalone_by(arg)?;
-    let tokens = shell_tokens(&left)?;
-    let mut target: Option<String> = None;
+    let (parsed_target, rest) = take_add_target_prefix(&left)?;
+    let tokens = shell_tokens(&rest)?;
+    let target = Some(parsed_target);
     let mut depth = None;
     let mut max_pages = None;
     let mut focus = None;
@@ -1098,13 +1185,10 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
                 return Err(GlasError::msg(format!("unknown :add/:crawl option '{}'", other)));
             }
             other => {
-                if target.is_some() {
-                    return Err(GlasError::msg(format!(
-                        "unexpected extra argument '{}' (quote paths containing spaces)",
-                        other
-                    )));
-                }
-                target = Some(other.to_string());
+                return Err(GlasError::msg(format!(
+                    "unexpected extra argument '{}' (quote paths or expressions containing spaces)",
+                    other
+                )));
             }
         }
         i += 1;
@@ -2083,6 +2167,7 @@ impl Session {
             }
             ":add" => self.handle_add(":add", arg, color),
             ":crawl" => self.handle_add(":crawl", arg, color),
+            ":links" => self.handle_links(arg, color),
             ":why" => self.handle_why(arg, color),
             ":map" => self.handle_map(arg, color),
             ":law" => {
@@ -2281,8 +2366,9 @@ impl Session {
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
-                "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
-                "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
+                "     :add <url-or-path-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
+                "     :crawl <url-or-expr> ... (URL, #1, _, ^1, %4#2, @\"Title\", symbol; hot-reloads after ingest)".into(),
+                "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
                 "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
             ]),
             ":clear" | ":cls" => Ok(vec![CLEAR_SCREEN.to_string()]),
@@ -2305,23 +2391,28 @@ impl Session {
             )));
         }
         let parsed = parse_add_command(arg)?;
-        let is_url = parsed.target.starts_with("http://") || parsed.target.starts_with("https://");
-        if cmd == ":crawl" && !is_url {
-            return Err(GlasError::msg(
-                ":crawl requires an http:// or https:// URL (use :add <path> for local files)",
-            ));
-        }
-        if !is_url
-            && (parsed.depth.is_some()
-                || parsed.max_pages.is_some()
-                || parsed.focus.is_some()
-                || parsed.by_expr.is_some())
-        {
+        let p = Paint { color };
+        let raw_target = parsed.target.clone();
+        let normalized_target = unquote_add_target(&raw_target);
+        let is_url = normalized_target.starts_with("http://")
+            || normalized_target.starts_with("https://");
+        let local_path_exists = !is_url && Path::new(&normalized_target).exists();
+        let crawl_options_present = parsed.depth.is_some()
+            || parsed.max_pages.is_some()
+            || parsed.focus.is_some()
+            || parsed.by_expr.is_some();
+        if !is_url && local_path_exists && crawl_options_present {
             return Err(GlasError::msg(
                 "URL crawl options (--depth, --max-pages, --focus, by <expr>) cannot be used with a local path",
             ));
         }
-        let p = Paint { color };
+        if cmd == ":crawl" && local_path_exists {
+            return Err(GlasError::msg(
+                ":crawl requires an http(s) URL or a glas expression (use :add <path> for local files)",
+            ));
+        }
+        let expression_mode =
+            !is_url && !local_path_exists && (cmd == ":crawl" || crawl_options_present);
         let cart_dir = self.engine.cartridge.dir.clone();
         let staging_root = cart_dir.join("staging");
         fs::create_dir_all(&staging_root)?;
@@ -2352,7 +2443,8 @@ impl Session {
             .unwrap_or_else(|| prepare::DEFAULT_JEV_RUBRIC.to_string());
         let min_score = parsed.min_score.unwrap_or(0.35);
 
-        let (kept_docs, kept_chunks, rejected_count, top_docs) = if is_url {
+        let mut extra_lines: Vec<String> = Vec::new();
+        let (kept_docs, kept_chunks, rejected_count, top_docs) = if is_url || expression_mode {
             let steer = if let Some(expr) = parsed.by_expr.as_deref() {
                 let crystal = self.engine.eval_steer_crystal(expr)?;
                 Some(crawl::SteerTarget {
@@ -2381,7 +2473,14 @@ impl Session {
                 quiet: parsed.quiet,
                 verbose: parsed.verbose,
             };
-            let summary = crawl::crawl_url(&parsed.target, &opts, scorer)?;
+            let summary = if is_url {
+                extra_lines.push(p.dim(&format!("[crawl seeds] {}", normalized_target)));
+                crawl::crawl_url(&normalized_target, &opts, scorer)?
+            } else {
+                let (_, seeds) = self.engine.resolve_crawl_seeds(&raw_target, 4)?;
+                extra_lines.push(p.dim(&format!("[crawl seeds] {}", seeds.join(", "))));
+                crawl::crawl_urls(&seeds, &opts, scorer)?
+            };
             (
                 summary.kept_docs,
                 summary.kept_chunks,
@@ -2401,7 +2500,7 @@ impl Session {
                 cache_dir: Some(staging_root.clone()),
             };
             let summary = prepare::prepare_path_optional_llm(
-                Path::new(&parsed.target),
+                Path::new(&normalized_target),
                 &opts,
                 llm.as_ref().map(|c| c as &dyn ChatCompleter),
                 scorer,
@@ -2414,12 +2513,13 @@ impl Session {
             )
         };
 
-        let mut lines = vec![p.bold(&format!(
+        let mut lines = extra_lines;
+        lines.push(p.bold(&format!(
             "staged {} chunk(s) from {} doc(s) -> {}",
             kept_chunks,
             kept_docs,
             out_path.display()
-        ))];
+        )));
         for (idx, (title, jev_score, steer_score)) in top_docs.iter().take(5).enumerate() {
             let score = if let Some(s) = steer_score {
                 format!("  [steer {:.2}]", s)
@@ -2991,6 +3091,78 @@ impl Session {
             return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
         }
         self.explain_why_with_chat(&prepared, color, chat)
+    }
+
+    fn handle_links(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
+        let (left, by_expr) = split_standalone_by(arg)?;
+        let expr_src = if left.trim().is_empty() {
+            "_".to_string()
+        } else {
+            left.trim().to_string()
+        };
+        let p = Paint { color };
+        let cart_dir = self.engine.cartridge.dir.clone();
+        let staging_root = cart_dir.join("staging");
+        fs::create_dir_all(&staging_root)?;
+        let steer = if let Some(expr) = by_expr.as_deref() {
+            let crystal = self.engine.eval_steer_crystal(expr)?;
+            Some(crawl::SteerTarget {
+                crystal,
+                data: self.engine.cartridge.data.clone(),
+                mode: self.engine.law,
+                cartridge_dir: cart_dir.clone(),
+            })
+        } else {
+            None
+        };
+        let (label, seeds) = self.engine.resolve_crawl_seeds(&expr_src, 4)?;
+        let opts = crawl::CrawlOptions {
+            out: staging_root.join("links_preview.jsonl"),
+            rejected_out: None,
+            cartridge: Some(cart_dir.clone()),
+            depth: 1,
+            max_pages: 1,
+            same_domain: false,
+            skip_existing: true,
+            jev_gate: false,
+            rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
+            min_score: 0.35,
+            focus: None,
+            steer,
+            cache_dir: Some(staging_root.clone()),
+            quiet: true,
+            verbose: false,
+        };
+        let fetcher = crawl::ReqwestFetcher::new()?;
+        let links = crawl::discover_links(&seeds, &opts, &fetcher)?;
+        let mut lines = vec![p.dim(&format!("[crawl seeds] {}", seeds.join(", ")))];
+        let mut header = format!(
+            ":links {}  [{} uncrawled link(s) · {} seed(s)",
+            label,
+            links.len(),
+            seeds.len()
+        );
+        if let Some(expr) = by_expr.as_deref() {
+            header.push_str(&format!(" · by {}", expr.trim()));
+        }
+        header.push(']');
+        lines.push(p.bold(&header));
+        for (i, (cand, score)) in links.iter().take(15).enumerate() {
+            let score_s = score
+                .map(|s| format!("{:.2}", s))
+                .unwrap_or_else(|| "--".to_string());
+            lines.push(format!(
+                "  #{}  {}  {}  {}",
+                i + 1,
+                score_s,
+                truncate(&cand.anchor_text, 60),
+                cand.target_url
+            ));
+        }
+        if links.is_empty() {
+            lines.push(p.dim("  no uncrawled outbound links"));
+        }
+        Ok(lines)
     }
 
     fn handle_map(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {

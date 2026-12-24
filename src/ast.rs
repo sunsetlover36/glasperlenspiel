@@ -74,6 +74,8 @@ pub enum Expr {
     MoveRef(usize),
     /// Witness `%N#K` (1-based move and witness index on the active branch).
     MoveWitnessRef(usize, usize),
+    /// Ephemeral cluster reference `^N` (1-based index in the last `:map`).
+    ClusterRef(usize),
     EmptySet,
     QuestionMark,
     Call {
@@ -116,6 +118,7 @@ impl fmt::Display for Expr {
             Expr::BeadRef(n) => write!(f, "${}", n),
             Expr::MoveRef(n) => write!(f, "%{}", n),
             Expr::MoveWitnessRef(n, k) => write!(f, "%{}#{}", n, k),
+            Expr::ClusterRef(n) => write!(f, "^{}", n),
             Expr::EmptySet => write!(f, "∅"),
             Expr::QuestionMark => write!(f, "?"),
             Expr::Call { name, args } => {
@@ -385,6 +388,35 @@ pub fn contains_move_ref(expr: &Expr) -> bool {
             contains_move_ref(e)
         }
         Expr::Binary { lhs, rhs, .. } => contains_move_ref(lhs) || contains_move_ref(rhs),
+        _ => false,
+    }
+}
+
+/// True when an expression contains an ephemeral cluster reference (`^N`).
+pub fn contains_cluster_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::ClusterRef(_) => true,
+        Expr::Call { args, .. } => args.iter().any(contains_cluster_ref),
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            contains_cluster_ref(e)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            contains_cluster_ref(lhs) || contains_cluster_ref(rhs)
+        }
+        _ => false,
+    }
+}
+
+/// True when an expression contains a session-ephemeral reference
+/// (`%N` / `%N#K` or `^N`) that must not be captured inside persisted function bodies.
+pub fn contains_ephemeral_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::MoveRef(_) | Expr::MoveWitnessRef(_, _) | Expr::ClusterRef(_) => true,
+        Expr::Call { args, .. } => args.iter().any(contains_ephemeral_ref),
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            contains_ephemeral_ref(e)
+        }
+        Expr::Binary { lhs, rhs, .. } => contains_ephemeral_ref(lhs) || contains_ephemeral_ref(rhs),
         _ => false,
     }
 }

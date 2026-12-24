@@ -102,6 +102,7 @@ fn token_source(token: &Token) -> Option<String> {
         Token::BeadRef(n) => format!("${}", n),
         Token::MoveRef(n) => format!("%{}", n),
         Token::MoveWitnessRef(n, k) => format!("%{}#{}", n, k),
+        Token::ClusterRef(n) => format!("^{}", n),
         Token::EmptySet => "∅".into(),
         Token::Eof => return None,
     })
@@ -162,6 +163,7 @@ fn token_can_end_expr(token: &Token) -> bool {
             | Token::BeadRef(_)
             | Token::MoveRef(_)
             | Token::MoveWitnessRef(_, _)
+            | Token::ClusterRef(_)
             | Token::EmptySet
             | Token::Question
     )
@@ -213,6 +215,68 @@ pub fn parse_why_command(arg: &str) -> Result<ParsedWhyCommand> {
     Ok(ParsedWhyCommand {
         expr_source,
         question,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedMapCommand {
+    pub expr_source: String,
+    pub threshold: Option<f32>,
+}
+
+/// Parse `:map [<expr>] [threshold]`.
+///
+/// A trailing numeric token is treated as a threshold only when it follows a
+/// complete expression (or is the sole argument). This keeps infix, time-slice,
+/// and reference expressions intact.
+pub fn parse_map_command(arg: &str) -> Result<ParsedMapCommand> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedMapCommand {
+            expr_source: "_".to_string(),
+            threshold: None,
+        });
+    }
+    let tokens = parser::lex(trimmed)?;
+    let end = if matches!(tokens.last(), Some(Token::Eof)) {
+        tokens.len().saturating_sub(1)
+    } else {
+        tokens.len()
+    };
+    if end == 0 {
+        return Ok(ParsedMapCommand {
+            expr_source: "_".to_string(),
+            threshold: None,
+        });
+    }
+    let mut expr_end = end;
+    let mut threshold = None;
+    if let Some(Token::Number(n)) = tokens.get(end - 1) {
+        let is_trailing_threshold = end == 1 || token_can_end_expr(&tokens[end - 2]);
+        if is_trailing_threshold {
+            let f = *n as f32;
+            if !f.is_finite() || f <= 0.0 || f >= 1.0 {
+                return Err(GlasError::msg(
+                    ":map threshold must be strictly between 0 and 1",
+                ));
+            }
+            threshold = Some(f);
+            expr_end = end - 1;
+        }
+    }
+    let expr_source = if expr_end == 0 {
+        "_".to_string()
+    } else {
+        tokens_to_source(&tokens[..expr_end])
+    };
+    if expr_source.trim().is_empty() {
+        return Err(GlasError::msg("usage: :map [<expr>] [threshold]"));
+    }
+    parser::parse_expr_str(&expr_source)
+        .map_err(|e| GlasError::msg(format!("invalid :map expression: {}", e)))?;
+    Ok(ParsedMapCommand {
+        expr_source,
+        threshold,
     })
 }
 
@@ -1074,6 +1138,53 @@ pub fn render_value_lines(
     lines
 }
 
+pub fn render_map_lines(
+    report: &crate::algebra::MapClusterReport,
+    expr_source: &str,
+    color: bool,
+) -> Vec<String> {
+    let p = Paint { color };
+    let mut header = format!(
+        "map · {}  [{} source(s) · {} cluster(s) · thr {:.2}",
+        expr_source, report.total_sources, report.cluster_count, report.threshold
+    );
+    if report.neg_count > 0 {
+        header.push_str(&format!(" · {} neg", report.neg_count));
+    }
+    header.push(']');
+    let mut lines = vec![p.bold(&header)];
+    for cluster in &report.clusters {
+        let mut list: Vec<String> = cluster.sources.iter().take(5).cloned().collect();
+        if cluster.sources.len() > 5 {
+            list.push(format!("+{} more", cluster.sources.len() - 5));
+        }
+        let meta = if cluster.singleton {
+            format!(
+                "{} src · {:.0}% · singleton · coh {:.2}",
+                cluster.source_count, cluster.share_percent, cluster.coherence
+            )
+        } else {
+            format!(
+                "{} src · {:.0}% · coh {:.2}",
+                cluster.source_count, cluster.share_percent, cluster.coherence
+            )
+        };
+        lines.push(format!(
+            "  ^{}  [{}]  {}",
+            cluster.index,
+            meta,
+            list.join(", ")
+        ));
+        if !cluster.external_pulls.is_empty() {
+            lines.push(p.dim(&format!(
+                "        → pulls: {}",
+                cluster.external_pulls.join(", ")
+            )));
+        }
+    }
+    lines
+}
+
 pub fn render_solve_lines(
     report: &SolveReport,
     _data: &CartridgeData,
@@ -1582,6 +1693,7 @@ impl Session {
             ":add" => self.handle_add(":add", arg, color),
             ":crawl" => self.handle_add(":crawl", arg, color),
             ":why" => self.handle_why(arg, color),
+            ":map" => self.handle_map(arg, color),
             ":law" => {
                 if arg.is_empty() {
                     return Ok(vec![format!("law mode: {}", self.engine.law.name())]);
@@ -1774,13 +1886,13 @@ impl Session {
                 "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
                 "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
                 "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
-                "       %N result of move N on active branch · %N#K witness K of move N".into(),
+                "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                 "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y] [by <expr>]".into(),
                 "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
-                "     :clear (clear the terminal screen; alias :cls) · :why [<expr>] [\"question\"]".into(),
+                "     :clear (clear the terminal screen; alias :cls) · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
             ]),
             ":clear" | ":cls" => Ok(vec![CLEAR_SCREEN.to_string()]),
             ":quit" | ":q" | ":exit" => {
@@ -2349,6 +2461,53 @@ impl Session {
             return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
         }
         self.explain_why_with_chat(&prepared, color, chat)
+    }
+
+    fn handle_map(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
+        let parsed = parse_map_command(arg)?;
+        let expr = parser::parse_expr_str(&parsed.expr_source)
+            .map_err(|e| GlasError::msg(format!("invalid :map expression: {}", e)))?;
+        let value = match self.engine.eval_ast(&expr) {
+            Ok(v) => v,
+            Err(e) if parsed.expr_source == "_" => {
+                return Err(GlasError::msg(format!(
+                    ":map: nothing to map yet ({})",
+                    e
+                )))
+            }
+            Err(e) => return Err(e),
+        };
+        let crystal = match value {
+            Value::Crystal(c) => c,
+            Value::Rotor(_) => {
+                return Err(GlasError::msg(
+                    ":map requires a Crystal (expression produced a Rotor)",
+                ))
+            }
+        };
+        if crystal.is_empty() {
+            return Err(GlasError::msg("nothing to map (empty / silence)"));
+        }
+        let threshold = parsed.threshold.unwrap_or(0.26);
+        let law = self.engine.law;
+        let report = crate::algebra::cluster_crystal(
+            self.engine.data(),
+            &crystal,
+            law,
+            threshold,
+        );
+        if report.clusters.is_empty() {
+            return Err(GlasError::msg(
+                "nothing to map (crystal has no positive sources)",
+            ));
+        }
+        let clusters: Vec<Crystal> = report
+            .clusters
+            .iter()
+            .map(|c| c.crystal.clone())
+            .collect();
+        self.engine.set_map_clusters(clusters);
+        Ok(render_map_lines(&report, &parsed.expr_source, color))
     }
 
     fn handle_load(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {

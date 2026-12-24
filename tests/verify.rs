@@ -6222,3 +6222,242 @@ fn prepared_crystal_scorer_matches_score_crystal_mode() {
         }
     }
 }
+
+fn build_map_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("map_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let vec8 = |xs: [f32; 8]| normalize(&xs.to_vec());
+    add_doc(
+        &mut items,
+        "topic_a1",
+        "Topic A1",
+        Some(1901),
+        vec![vec8([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "topic_a2",
+        "Topic A2",
+        Some(1902),
+        vec![vec8([1.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "topic_a3",
+        "Topic A3",
+        Some(1903),
+        vec![vec8([0.9, 1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "topic_b1",
+        "Topic B1",
+        Some(1911),
+        vec![vec8([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "topic_b2",
+        "Topic B2",
+        Some(1912),
+        vec![vec8([0.1, 0.0, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "topic_b3",
+        "Topic B3",
+        Some(1913),
+        vec![vec8([0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "ortho_c",
+        "Ortho C",
+        Some(1920),
+        vec![vec8([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "external_a",
+        "External A",
+        Some(1930),
+        vec![vec8([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3])],
+    );
+    add_doc(
+        &mut items,
+        "external_b",
+        "External B",
+        Some(1931),
+        vec![vec8([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.3, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "bridge_ab",
+        "Bridge AB",
+        Some(1932),
+        vec![vec8([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "filler_1",
+        "Filler One",
+        Some(1940),
+        vec![vec8([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "filler_2",
+        "Filler Two",
+        Some(1941),
+        vec![vec8([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "filler_3",
+        "Filler Three",
+        Some(1942),
+        vec![vec8([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+#[test]
+fn cluster_ref_lex_parse_and_function_body_guard() {
+    assert!(glas::parser::lex("^").is_err());
+    assert!(glas::parser::lex("^0").is_err());
+    let tokens = glas::parser::lex("^2").unwrap();
+    assert_eq!(
+        tokens,
+        vec![glas::parser::Token::ClusterRef(2), glas::parser::Token::Eof]
+    );
+    assert_eq!(parse_expr_str("^2").unwrap(), glas::ast::Expr::ClusterRef(2));
+    assert_eq!(parse_expr_str("^2").unwrap().to_string(), "^2");
+
+    let (_tmp, dir) = build_map_fixture();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let err = session
+        .handle_line("let f(x) = x >> ^1", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("session history") || err.contains("^N"), "got: {}", err);
+    let err = session
+        .handle_line("let live() = ^1", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("session history") || err.contains("^N"), "got: {}", err);
+    let err = session.handle_line("^1", false).unwrap_err().to_string();
+    assert!(err.contains("cluster ^1 out of range"), "got: {}", err);
+}
+
+#[test]
+fn map_clusters_agglomerate_cross_pollinate_and_freeze() {
+    let (_tmp, dir) = build_map_fixture();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    for line in [
+        "let wing",
+        "wing += @\"Topic A1\"",
+        "wing += @\"Topic A2\"",
+        "wing += @\"Topic A3\"",
+        "wing += @\"Topic B1\"",
+        "wing += @\"Topic B2\"",
+        "wing += @\"Topic B3\"",
+        "wing += @\"Ortho C\"",
+    ] {
+        session.handle_line(line, false).unwrap();
+    }
+
+    let wing_crystal = match session
+        .engine
+        .eval_ast(&parse_expr_str("wing").unwrap())
+        .unwrap()
+    {
+        Value::Crystal(c) => c,
+        _ => panic!("wing must be a crystal"),
+    };
+    let report = {
+        let data = session.engine.data();
+        algebra::cluster_crystal(data, &wing_crystal, session.engine.law, 0.26)
+    };
+    assert_eq!(report.total_sources, 7);
+    assert_eq!(report.cluster_count, 3, "expected A/B clusters + ortho singleton: {:?}", report.clusters.iter().map(|c| (&c.sources, c.source_count)).collect::<Vec<_>>());
+    assert!(report.clusters.iter().any(|c| c.singleton && c.sources.iter().any(|s| s.contains("Ortho"))));
+    assert!(report.clusters.iter().any(|c| c.source_count == 3 && c.sources.iter().any(|s| s.contains("Topic A"))));
+    assert!(report.clusters.iter().any(|c| c.source_count == 3 && c.sources.iter().any(|s| s.contains("Topic B"))));
+    assert!(report.clusters.iter().any(|c| c.coherence > 0.10));
+    assert!(report.clusters.iter().any(|c| !c.external_pulls.is_empty()), "expected at least one outward pull");
+
+    let strict = {
+        let data = session.engine.data();
+        algebra::cluster_crystal(data, &wing_crystal, session.engine.law, 0.9999)
+    };
+    assert!(strict.cluster_count > report.cluster_count, "higher threshold must split clusters");
+
+    let move_card = session.handle_line("wing", false).unwrap().join("\n");
+    let prompt_before = session.prompt();
+    let map_lines = session.handle_line(":map wing", false).unwrap().join("\n");
+    assert!(map_lines.contains("map · wing"), "got: {}", map_lines);
+    assert!(map_lines.contains("source(s)"), "got: {}", map_lines);
+    assert!(map_lines.contains("cluster(s)"), "got: {}", map_lines);
+    assert!(map_lines.contains("^1"), "got: {}", map_lines);
+    assert_eq!(session.prompt(), prompt_before, ":map must not consume a move");
+    let after_card = session.handle_line("_", false).unwrap().join("\n");
+    assert_eq!(after_card, move_card, ":map must not change _");
+    assert_eq!(session.engine.map_clusters().len(), report.cluster_count);
+
+    // Custom threshold via REPL syntax (trailing numeric token).
+    let strict_lines = session.handle_line(":map wing 0.9999", false).unwrap().join("\n");
+    assert!(strict_lines.contains(&format!("{} cluster(s)", strict.cluster_count)), "got: {}", strict_lines);
+    // Restore default map for cross-pollination tests.
+    session.handle_line(":map wing", false).unwrap();
+
+    let cross = session.handle_line("^1 >> ^2", false).unwrap().join("\n");
+    assert!(cross.contains("[fit") || cross.contains("∅"), "cross card: {}", cross);
+    let bridge = session.handle_line("bridge ^1, ^2", false).unwrap().join("\n");
+    assert!(bridge.contains("[fit") || bridge.contains("∅"), "bridge card: {}", bridge);
+
+    session.handle_line("let saved = ^1", false).unwrap();
+    let syms = session.handle_line(":symbols", false).unwrap().join("\n");
+    assert!(syms.contains("saved"));
+    assert!(!syms.contains("^1"), "^N must be ephemeral, not listed as a symbol");
+    assert!(!session.engine.map_clusters().is_empty());
+
+    // A fresh engine starts with no ephemeral clusters, while `saved` survives.
+    let fresh = Engine::open(&dir).unwrap();
+    assert!(fresh.map_clusters().is_empty());
+    let mut fresh_session = Session::new(fresh);
+    let err = fresh_session.handle_line("^1", false).unwrap_err().to_string();
+    assert!(err.contains("cluster ^1 out of range"), "got: {}", err);
+    let saved_card = fresh_session.handle_line("saved", false).unwrap().join("\n");
+    assert!(saved_card.contains("[fit") || saved_card.contains("●") || saved_card.contains("◇") || saved_card.contains("∅"), "saved card: {}", saved_card);
+}
+
+#[test]
+fn map_command_parser_handles_thresholds_and_infix_expressions() {
+    use glas::repl::parse_map_command;
+    let p = parse_map_command("").unwrap();
+    assert_eq!(p.expr_source, "_");
+    assert_eq!(p.threshold, None);
+
+    let p = parse_map_command("me + ars 0.35").unwrap();
+    assert_eq!(p.expr_source, "me + ars");
+    assert_eq!(p.threshold, Some(0.35));
+
+    let p = parse_map_command("me @ 1960..1980").unwrap();
+    assert!(p.expr_source.contains("me"));
+    assert!(p.expr_source.contains("1960"));
+    assert_eq!(p.threshold, None);
+
+    let p = parse_map_command("0.35").unwrap();
+    assert_eq!(p.expr_source, "_");
+    assert_eq!(p.threshold, Some(0.35));
+
+    let p = parse_map_command("^1 0.4").unwrap();
+    assert_eq!(p.expr_source, "^1");
+    assert_eq!(p.threshold, Some(0.4));
+
+    assert!(parse_map_command("me 0").is_err());
+    assert!(parse_map_command("me 1").is_err());
+    assert!(parse_map_command("me 2").is_err());
+}

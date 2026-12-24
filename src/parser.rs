@@ -35,6 +35,7 @@ pub enum Token {
     BeadRef(usize),
     MoveRef(usize),
     MoveWitnessRef(usize, usize),
+    ClusterRef(usize),
     EmptySet,
     Eof,
 }
@@ -138,6 +139,28 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                 } else {
                     out.push(Token::MoveRef(n));
                 }
+            }
+            '^' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if start == i {
+                    return Err(GlasError::msg(
+                        "expected cluster number after ^ (use ^1, ^2, ...)",
+                    ));
+                }
+                let s: String = chars[start..i].iter().collect();
+                let n: usize = s
+                    .parse()
+                    .map_err(|_| GlasError::msg(format!("bad cluster ref ^{}", s)))?;
+                if n == 0 {
+                    return Err(GlasError::msg(
+                        "cluster references are 1-based (^1 is the first cluster)",
+                    ));
+                }
+                out.push(Token::ClusterRef(n));
             }
             '~' => {
                 i += 1;
@@ -460,6 +483,7 @@ impl Parser {
             Token::BeadRef(n) => Ok(Expr::BeadRef(n)),
             Token::MoveRef(n) => Ok(Expr::MoveRef(n)),
             Token::MoveWitnessRef(n, k) => Ok(Expr::MoveWitnessRef(n, k)),
+            Token::ClusterRef(n) => Ok(Expr::ClusterRef(n)),
             Token::EmptySet => Ok(Expr::EmptySet),
             Token::Question => {
                 if matches!(

@@ -159,6 +159,7 @@ Meta-commands (they do not consume moves):
 | `:save <file.glas>`, `:load <file.glas>` | Save/load the current line |
 | `:solve full` | Scan the full candidate pool instead of the coarse top-400 |
 | `:why [<expr>] ["question"]` | Dry read-only explainer: send up to 4 witnesses (full passages) to OpenRouter for concise evidence-grounded bullets or a direct answer; `:why _ "question"` asks about the last result |
+| `:map [<expr>] [thr]` | Deterministically cluster a crystal's positive sources (average-linkage cosine; default threshold 0.26) and expose clusters as ephemeral `^1..^K` operands |
 | `:clear` / `:cls` | Clear the terminal screen and scrollback |
 
 ## Moves
@@ -173,6 +174,7 @@ Solaris                  # bare identifier: symbols, lenses, then exact title/do
 @"New Atlantis" | Bensalem | _ | $2 | %2 | %2#3
 %N             # result of move N on the active branch (matches 01>, 02>, ...)
 %N#K           # witness K (1-based) of move N on the active branch
+^N             # ephemeral cluster N from the last :map (not persisted in meta.sqlite)
 A + B          # constellation sum
 A - B          # orthogonal rejection
 A & B          # harmonic resonance
@@ -245,6 +247,21 @@ Move references `%N` and `%N#K` resolve against the active branch's move history
 Move references are valid in top-level moves, `let x = %N` snapshots, and `:why`, but
 are rejected inside `let f(x) = ...` / `let live() = ...` function bodies.
 
+`:map` clusters a crystal's positive sources by average-linkage cosine similarity
+(default threshold `0.26`, optional trailing numeric threshold):
+```text
+:map                           # cluster current _
+:map me                        # cluster symbol me read-only
+:map me + ars 0.35             # explicit threshold after any complete expression
+:map ^1 >> ^2                  # works on cluster operands too
+let saved = ^1                 # freeze a cluster into a normal snapshot symbol
+```
+It prints `^k  [S src · P% · coh C]` per cluster (or `singleton`), source titles, and
+up to two outward `→ pulls`. Cluster references `^N` are ephemeral session operands:
+they are never written to `meta.sqlite`, cleared on a fresh engine, and rejected inside
+function bodies, but usable in any algebra, `bridge`, `solve`, `every`, `:why`,
+cultivation, and `:crawl ... by ^N`.
+
 `A in B` / `A !in B` are first-class membership relations meaning the same thing at
 the prompt, in `solve`, and in `every`: unlike corpus-wide harmonic `A & B`, membership
 audits `A`'s own constituent evidence against `B` (`tau_in` = 0.18 Glas / 0.28 Naive),
@@ -253,6 +270,17 @@ exclusion, and Jev lens probability tiers. Top-level `A in B` prints a compact
 `✓ true` / `✗ false` verdict with support and threshold; `solve x { x in team; x !in P }`
 uses the same semantics. `:peek` is available only after a crystal move (not after
 `solve`, `every`, or membership checks).
+
+### `:map` ephemeral cluster map
+
+`:map [<expr>] [threshold]` evaluates the expression read-only (without consuming a
+move or changing `_`), groups its positive sources by `doc_key` (anonymous notes by
+vector identity, Jev lenses by their scored positive territory), and runs deterministic
+average-linkage agglomerative clustering in corpus-centered cosine space. Clusters are
+sorted by source count, weight, then first label; each cluster crystal retains the
+parent's negative poles/guards and reports its internal coherence plus up to two
+external pulls outside the parent's source set. `^1..^K` immediately become ephemeral
+operands for the next move.
 
 ### `:why` dry explainer
 

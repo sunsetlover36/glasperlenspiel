@@ -1177,6 +1177,394 @@ impl<'a> PreparedCrystalScorer<'a> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct MapCluster {
+    pub index: usize,
+    pub sources: Vec<String>,
+    pub source_count: usize,
+    pub share_percent: f32,
+    pub coherence: f32,
+    pub singleton: bool,
+    pub external_pulls: Vec<String>,
+    pub crystal: Crystal,
+}
+
+#[derive(Clone, Debug)]
+pub struct MapClusterReport {
+    pub total_sources: usize,
+    pub cluster_count: usize,
+    pub threshold: f32,
+    pub neg_count: usize,
+    pub clusters: Vec<MapCluster>,
+}
+
+#[derive(Clone, Debug)]
+struct ClusterSource {
+    vec: Vec<f32>,
+    total_weight: f32,
+    norm_weight: f32,
+    label: String,
+    doc_key: Option<String>,
+    member_indices: Vec<usize>,
+}
+
+fn cluster_source_label(
+    data: &CartridgeData,
+    doc_key: Option<&str>,
+    centered_vec: &[f32],
+) -> String {
+    if let Some(dk) = doc_key {
+        if let Some(doc) = data.centroids.get(dk) {
+            if let Some(&lead) = doc.bead_ids.first() {
+                let t = data.bead(lead).title.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+        return dk.to_string();
+    }
+    // Anonymous poles (notes / ephemeral text literals) have no doc_key.
+    // Try to recover the human title from a matching personal note bead.
+    let mean = &data.corpus_mean;
+    let mut best: Option<(f32, String)> = None;
+    for b in &data.beads {
+        if !b.doc_key.starts_with("note:") {
+            continue;
+        }
+        let v = center_and_normalize(data.vector(b.id), mean);
+        let sim = dot(centered_vec, &v);
+        if sim > 0.9995 && best.as_ref().map(|(s, _)| sim > *s).unwrap_or(true) {
+            let label = if !b.title.trim().is_empty() {
+                b.title.trim().to_string()
+            } else if !b.snippet.trim().is_empty() {
+                b.snippet.trim().to_string()
+            } else {
+                b.doc_key.clone()
+            };
+            best = Some((sim, label));
+        }
+    }
+    best.map(|(_, l)| l).unwrap_or_else(|| "note/text".to_string())
+}
+
+fn extract_lens_cluster_sources(data: &CartridgeData, crystal: &Crystal) -> Vec<ClusterSource> {
+    let Some(scores) = &crystal.override_scores else {
+        return Vec::new();
+    };
+    let mean = &data.corpus_mean;
+    let mut picks: Vec<(f32, usize)> = scores
+        .iter()
+        .enumerate()
+        .take(data.len())
+        .filter(|(_, s)| s.is_finite() && **s >= 0.50)
+        .map(|(i, s)| (*s, i))
+        .collect();
+    picks.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut seen_docs: HashSet<String> = HashSet::new();
+    let mut out: Vec<ClusterSource> = Vec::new();
+    let mut max_prob = 0.0f32;
+    for (prob, id) in picks {
+        let dk = data.beads[id].doc_key.clone();
+        if !seen_docs.insert(dk.clone()) {
+            continue;
+        }
+        let vec = match data.centroids.get(&dk) {
+            Some(doc) => center_and_normalize(&doc.vector, mean),
+            None => center_and_normalize(data.vector(id), mean),
+        };
+        if norm(&vec) <= 1e-9 {
+            continue;
+        }
+        max_prob = max_prob.max(prob);
+        let label = cluster_source_label(data, Some(&dk), &vec);
+        out.push(ClusterSource {
+            vec,
+            total_weight: prob.max(0.0),
+            norm_weight: prob.max(0.0),
+            label,
+            doc_key: Some(dk),
+            member_indices: Vec::new(),
+        });
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    if max_prob > 0.0 {
+        for s in out.iter_mut() {
+            s.norm_weight = (s.total_weight / max_prob).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+fn extract_core_cluster_sources(
+    data: &CartridgeData,
+    crystal: &Crystal,
+) -> Vec<ClusterSource> {
+    let mean = &data.corpus_mean;
+    let dim = data.dim;
+    let mut groups: BTreeMap<(Option<String>, Vec<u32>), (Vec<f32>, f32, Vec<usize>)> =
+        BTreeMap::new();
+    for (idx, w) in crystal.core.pos.iter().enumerate() {
+        let raw_w = w.weight;
+        if !raw_w.is_finite() || raw_w <= 0.0 {
+            continue;
+        }
+        let centered = center_and_normalize(&w.vec, mean);
+        if norm(&centered) <= 1e-9 {
+            continue;
+        }
+        let key = source_key(w, &centered);
+        let entry = groups
+            .entry(key)
+            .or_insert_with(|| (vec![0.0f32; dim], 0.0f32, Vec::new()));
+        for d in 0..dim.min(centered.len()) {
+            entry.0[d] += centered[d] * raw_w;
+        }
+        entry.1 += raw_w;
+        entry.2.push(idx);
+    }
+    let mut out: Vec<ClusterSource> = Vec::new();
+    let mut max_total = 0.0f32;
+    for (key, (mut sum, total_w, members)) in groups {
+        if total_w <= 0.0 || members.is_empty() {
+            continue;
+        }
+        for x in sum.iter_mut() {
+            *x /= total_w;
+        }
+        let v = normalize(&sum);
+        if norm(&v) <= 1e-9 {
+            continue;
+        }
+        max_total = max_total.max(total_w);
+        let doc_key = key.0.clone();
+        let label = cluster_source_label(data, doc_key.as_deref(), &v);
+        out.push(ClusterSource {
+            vec: v,
+            total_weight: total_w,
+            norm_weight: total_w,
+            label,
+            doc_key,
+            member_indices: members,
+        });
+    }
+    if max_total > 0.0 {
+        for s in out.iter_mut() {
+            s.norm_weight = (s.total_weight / max_total).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+fn average_linkage_similarity(
+    a: &[usize],
+    b: &[usize],
+    sources: &[ClusterSource],
+) -> f32 {
+    let mut total = 0.0f32;
+    let mut pairs = 0usize;
+    for &i in a {
+        for &j in b {
+            total += dot(&sources[i].vec, &sources[j].vec);
+            pairs += 1;
+        }
+    }
+    if pairs == 0 {
+        0.0
+    } else {
+        total / pairs as f32
+    }
+}
+
+fn cluster_internal_coherence(members: &[usize], sources: &[ClusterSource]) -> f32 {
+    if members.len() < 2 {
+        return 0.0;
+    }
+    let mut total = 0.0f32;
+    let mut pairs = 0usize;
+    for i in 0..members.len() {
+        for j in (i + 1)..members.len() {
+            total += dot(&sources[members[i]].vec, &sources[members[j]].vec);
+            pairs += 1;
+        }
+    }
+    if pairs == 0 {
+        0.0
+    } else {
+        (total / pairs as f32).clamp(-1.0, 1.0)
+    }
+}
+
+/// Deterministically cluster the positive sources of an evaluated crystal
+/// using average-linkage cosine agglomerative clustering. Returns per-cluster
+/// crystals (usable as ephemeral `^N` operands) plus reported statistics.
+pub fn cluster_crystal(
+    data: &CartridgeData,
+    crystal: &Crystal,
+    mode: LawMode,
+    threshold: f32,
+) -> MapClusterReport {
+    let mut lens_mode = false;
+    let mut sources = if crystal.from_lens && crystal.override_scores.is_some() {
+        let lens = extract_lens_cluster_sources(data, crystal);
+        if lens.is_empty() {
+            extract_core_cluster_sources(data, crystal)
+        } else {
+            lens_mode = true;
+            lens
+        }
+    } else {
+        extract_core_cluster_sources(data, crystal)
+    };
+    let total_sources = sources.len();
+    let neg_count = crystal.core.neg.len();
+    if total_sources == 0 {
+        return MapClusterReport {
+            total_sources: 0,
+            cluster_count: 0,
+            threshold,
+            neg_count,
+            clusters: Vec::new(),
+        };
+    }
+    // Ensure normalized weights are consistent even when fallback/paths differ.
+    let max_w = sources
+        .iter()
+        .map(|s| s.total_weight)
+        .fold(0.0f32, f32::max);
+    if max_w > 0.0 {
+        for s in sources.iter_mut() {
+            s.norm_weight = (s.total_weight / max_w).clamp(0.0, 1.0);
+        }
+    }
+
+    let mut groups: Vec<Vec<usize>> = (0..total_sources).map(|i| vec![i]).collect();
+    loop {
+        let mut best: Option<(f32, usize, usize)> = None;
+        for i in 0..groups.len() {
+            for j in (i + 1)..groups.len() {
+                let sim = average_linkage_similarity(&groups[i], &groups[j], &sources);
+                let better = match best {
+                    None => true,
+                    Some((bs, _, _)) => sim > bs,
+                };
+                if better {
+                    best = Some((sim, i, j));
+                }
+            }
+        }
+        let Some((sim, i, j)) = best else {
+            break;
+        };
+        if !sim.is_finite() || sim < threshold {
+            break;
+        }
+        let merged = groups.remove(j);
+        groups[i].extend(merged);
+        groups[i].sort_unstable();
+    }
+
+    let cluster_weight = |g: &[usize]| -> f32 {
+        g.iter().map(|&i| sources[i].norm_weight).sum()
+    };
+    let cluster_first_label = |g: &[usize]| -> String {
+        g.first()
+            .map(|&i| sources[i].label.clone())
+            .unwrap_or_default()
+    };
+    groups.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| {
+                cluster_weight(b)
+                    .partial_cmp(&cluster_weight(a))
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| cluster_first_label(a).cmp(&cluster_first_label(b)))
+    });
+
+    let parent_docs: HashSet<String> = sources
+        .iter()
+        .filter_map(|s| s.doc_key.clone())
+        .collect();
+
+    let mut clusters: Vec<MapCluster> = Vec::with_capacity(groups.len());
+    for (ci, members) in groups.into_iter().enumerate() {
+        let labels: Vec<String> = members.iter().map(|&i| sources[i].label.clone()).collect();
+        let coherence = cluster_internal_coherence(&members, &sources);
+        let share_percent = 100.0 * members.len() as f32 / total_sources as f32;
+
+        let mut sub_core = CrystalCore::default();
+        sub_core.neg = crystal.core.neg.clone();
+        sub_core.guard = crystal.core.guard.clone();
+        sub_core.excluded_docs = crystal.core.excluded_docs.clone();
+        sub_core.year = crystal.core.year;
+        if lens_mode {
+            for &si in &members {
+                if let Some(dk) = &sources[si].doc_key {
+                    for id in data.doc_bead_ids(dk) {
+                        sub_core.pos.push(WeightedVec {
+                            vec: data.vector(id).to_vec(),
+                            weight: 1.0,
+                            doc_key: Some(dk.clone()),
+                        });
+                    }
+                }
+            }
+        } else {
+            let mut idxs: Vec<usize> = members
+                .iter()
+                .flat_map(|&si| sources[si].member_indices.iter().copied())
+                .collect();
+            idxs.sort_unstable();
+            idxs.dedup();
+            for idx in idxs {
+                if let Some(w) = crystal.core.pos.get(idx) {
+                    sub_core.pos.push(w.clone());
+                }
+            }
+        }
+        let crystal_out = with_peek(false, || {
+            materialize_with_floor_inner(data, &sub_core, mode, None, false, TAU_FLOOR, true)
+        });
+        let mut pulls: Vec<String> = Vec::new();
+        let mut seen_pulls: HashSet<String> = HashSet::new();
+        for w in &crystal_out.witnesses {
+            if parent_docs.contains(&w.doc_key) || !seen_pulls.insert(w.doc_key.clone()) {
+                continue;
+            }
+            pulls.push(w.title.clone());
+            if pulls.len() >= 2 {
+                break;
+            }
+        }
+        clusters.push(MapCluster {
+            index: ci + 1,
+            source_count: members.len(),
+            singleton: members.len() == 1,
+            share_percent,
+            coherence,
+            sources: labels,
+            external_pulls: pulls,
+            crystal: crystal_out,
+        });
+    }
+
+    MapClusterReport {
+        total_sources,
+        cluster_count: clusters.len(),
+        threshold,
+        neg_count,
+        clusters,
+    }
+}
+
 fn score_crystal_prepared_all_raw(
     c: &Crystal,
     data: &CartridgeData,

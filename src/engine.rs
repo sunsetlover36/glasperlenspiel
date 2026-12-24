@@ -169,6 +169,7 @@ struct EvalCtx<'a> {
     last: Option<&'a Value>,
     last_witnesses: &'a [ScoredBead],
     move_history: &'a HashMap<usize, (Value, Vec<ScoredBead>)>,
+    map_clusters: &'a [Crystal],
     const_docs: Option<&'a HashMap<String, Crystal>>,
     locals: HashMap<String, Value>,
     call_depth: usize,
@@ -191,6 +192,7 @@ pub(crate) struct EngineStateSnapshot {
     last: Option<Value>,
     last_witnesses: Vec<ScoredBead>,
     move_history: HashMap<usize, (Value, Vec<ScoredBead>)>,
+    map_clusters: Vec<Crystal>,
     peek_available: bool,
     overlay_active: bool,
     overlay_data: Option<CartridgeData>,
@@ -208,6 +210,7 @@ pub struct Engine {
     last: Option<Value>,
     last_witnesses: Vec<ScoredBead>,
     move_history: HashMap<usize, (Value, Vec<ScoredBead>)>,
+    pub map_clusters: Vec<Crystal>,
     peek_available: bool,
     interrupt: Arc<AtomicBool>,
     overlay_active: bool,
@@ -1367,6 +1370,7 @@ impl Engine {
             last: None,
             last_witnesses: Vec::new(),
             move_history: HashMap::new(),
+            map_clusters: Vec::new(),
             peek_available: false,
             interrupt: Arc::new(AtomicBool::new(false)),
             overlay_active: false,
@@ -1394,6 +1398,7 @@ impl Engine {
             last: self.last.clone(),
             last_witnesses: self.last_witnesses.clone(),
             move_history: self.move_history.clone(),
+            map_clusters: self.map_clusters.clone(),
             peek_available: self.peek_available,
             overlay_active: self.overlay_active,
             overlay_data: self.overlay_data.clone(),
@@ -1408,6 +1413,7 @@ impl Engine {
         self.last = snapshot.last;
         self.last_witnesses = snapshot.last_witnesses;
         self.move_history = snapshot.move_history;
+        self.map_clusters = snapshot.map_clusters;
         self.peek_available = snapshot.peek_available;
         self.overlay_active = snapshot.overlay_active;
         self.overlay_data = snapshot.overlay_data;
@@ -1426,6 +1432,7 @@ impl Engine {
         self.overlay_active = true;
         self.last = None;
         self.last_witnesses.clear();
+        self.map_clusters.clear();
         self.peek_available = false;
         Ok(())
     }
@@ -1495,6 +1502,19 @@ impl Engine {
         self.move_history.get(&move_no)
     }
 
+    /// Replace the ephemeral `^1..^K` cluster operands (from `:map`).
+    pub fn set_map_clusters(&mut self, clusters: Vec<Crystal>) {
+        self.map_clusters = clusters;
+    }
+
+    pub fn clear_map_clusters(&mut self) {
+        self.map_clusters.clear();
+    }
+
+    pub fn map_clusters(&self) -> &[Crystal] {
+        &self.map_clusters
+    }
+
     pub fn symbol_names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.symbols.keys().cloned().collect();
         v.sort();
@@ -1535,6 +1555,7 @@ impl Engine {
             last: self.last.as_ref(),
             last_witnesses: &self.last_witnesses,
             move_history: &self.move_history,
+            map_clusters: &self.map_clusters,
             const_docs: None,
             locals: HashMap::new(),
             call_depth: 0,
@@ -1753,6 +1774,12 @@ impl Engine {
                 if ast::contains_move_ref(&body) {
                     return Err(GlasError::msg(format!(
                         "function body for {} cannot reference move history (%N / %N#K); use a top-level `let x = %N` snapshot instead",
+                        name
+                    )));
+                }
+                if ast::contains_cluster_ref(&body) {
+                    return Err(GlasError::msg(format!(
+                        "function body for {} cannot reference ephemeral clusters (^N); use a top-level `let x = ^N` snapshot instead",
                         name
                     )));
                 }
@@ -3976,6 +4003,7 @@ impl Engine {
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
                 move_history: &self.move_history,
+                map_clusters: &self.map_clusters,
                 const_docs: Some(&const_docs),
                 locals: HashMap::new(),
                 call_depth: 0,
@@ -4171,6 +4199,7 @@ impl Engine {
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
                 move_history: &self.move_history,
+                map_clusters: &self.map_clusters,
                 const_docs: Some(&const_docs),
                 locals: HashMap::new(),
                 call_depth: 0,
@@ -4435,6 +4464,7 @@ impl Engine {
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
                 move_history: &self.move_history,
+                map_clusters: &self.map_clusters,
                 const_docs: Some(&const_docs),
                 locals: HashMap::new(),
                 call_depth: 0,
@@ -4664,6 +4694,21 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
             }
             let id = wits[*k - 1].bead_id;
             Ok(Value::Crystal(algebra::bead_crystal(ctx.data, id, ctx.law)))
+        }
+        Expr::ClusterRef(n) => {
+            let count = ctx.map_clusters.len();
+            if *n == 0 || *n > count {
+                let hint = if count == 0 {
+                    " (run :map first)"
+                } else {
+                    ""
+                };
+                return Err(GlasError::msg(format!(
+                    "cluster ^{} out of range (1..={}){}",
+                    n, count, hint
+                )));
+            }
+            Ok(Value::Crystal(ctx.map_clusters[*n - 1].clone()))
         }
         Expr::EmptySet => Ok(Value::Crystal(algebra::empty_crystal(ctx.data, ctx.law))),
         Expr::QuestionMark => Err(GlasError::msg(

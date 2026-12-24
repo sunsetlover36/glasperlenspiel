@@ -5802,6 +5802,107 @@ fn tab_completion_only_offers_explicit_symbols() {
 }
 
 #[test]
+fn contextual_meta_completion_and_command_names() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    engine.execute("let plan9_bell_labs = alpha_1").unwrap();
+    engine.execute("let plan9_extra(x) = x").unwrap();
+    engine.execute("let my_symbol = alpha_1").unwrap();
+    let names = engine.completion_names();
+
+    // Command names at the start of a line.
+    let (start, matches) = glas::repl::complete_input(":de", 3, &names);
+    assert_eq!(start, 0);
+    assert!(matches.contains(&":delete".to_string()), "{:?}", matches);
+    assert!(matches.contains(&":del".to_string()), "{:?}", matches);
+    let (_, matches) = glas::repl::complete_input(":", 1, &names);
+    assert!(matches.contains(&":crawl".to_string()), "{:?}", matches);
+    assert!(matches.contains(&":solve".to_string()), "{:?}", matches);
+    // A command prefix becomes argument completion after whitespace.
+    let (start, matches) = glas::repl::complete_input(":delete plan9", 13, &names);
+    assert_eq!(start, 8);
+    assert_eq!(
+        matches,
+        vec!["plan9_bell_labs".to_string(), "plan9_extra".to_string()]
+    );
+
+    // Symbol/lens argument contexts across meta commands.
+    for line in [
+        ":delete plan9",
+        ":del plan9",
+        ":forget plan9",
+        ":rm plan9",
+        ":unfold plan9",
+        ":map plan9",
+        ":why plan9",
+        ":links plan9",
+        ":crawl plan9",
+        ":lens indep @ plan9",
+        ":solve crawl x { plan9",
+        ":crawl https://example.com/x by plan9",
+        ":crawl example.com/x --max-pages 5 by my_",
+    ] {
+        let (start, matches) = glas::repl::complete_input(line, line.len(), &names);
+        assert!(
+            !matches.is_empty(),
+            "expected completions for {:?}, got start={} matches={:?}",
+            line,
+            start,
+            matches
+        );
+        assert!(
+            matches.iter().all(|m| names.contains(m)),
+            "unknown completion for {:?}: {:?}",
+            line,
+            matches
+        );
+    }
+
+    // Contexts that must stay quiet.
+    for line in [
+        ":delete \"plan9",
+        ":unfold \"plan9",
+        ":lens plan9 = \"x\"",
+        ":lens indep = \"rubric\"",
+        ":lens indep @ plan9 = \"rubric\"",
+        ":crawl https://example.com/plan9",
+        ":crawl plan9 --max-pages 5",
+        ":solve full plan9",
+        ":solve crawl --max",
+        ":goto 2",
+        ":open 1",
+        ":law glas",
+        ":color off",
+        ":save plan9.glas",
+    ] {
+        let (_, matches) = glas::repl::complete_input(line, line.len(), &names);
+        assert!(
+            matches.is_empty(),
+            "expected no completion for {:?}, got {:?}",
+            line,
+            matches
+        );
+    }
+
+    // Empty argument after a symbol-taking command lists explicit names.
+    let (start, matches) = glas::repl::complete_input(":delete ", 8, &names);
+    assert_eq!(start, 8);
+    assert_eq!(matches.len(), names.len());
+
+    // :delete immediately drops the name from completion suggestions.
+    engine.execute("let doomed = alpha_1").unwrap();
+    assert!(engine
+        .completion_names()
+        .contains(&"doomed".to_string()));
+    let mut session = Session::new(engine);
+    session.handle_line(":delete doomed", false).unwrap();
+    let refreshed = session.engine.completion_names();
+    assert!(!refreshed.contains(&"doomed".to_string()), "{:?}", refreshed);
+    let (_, matches) = glas::repl::complete_input(":delete doo", 11, &refreshed);
+    assert!(matches.is_empty(), "{:?}", matches);
+}
+
+#[test]
 fn leading_witness_ref_is_not_treated_as_comment() {
     let (_tmp, dir) = build_general();
     let mut session = Session::new(Engine::open(&dir).unwrap());

@@ -832,17 +832,164 @@ fn cursor_in_code(before: &str) -> bool {
     quote.is_none()
 }
 
-/// Compute identifier completion candidates at byte offset `pos`.
-/// Only explicit names are matched; strings, comments, `@`/`~`/`$`/`#`
-/// reference prefixes and `:` meta-commands never complete.
-/// Returns `(replace_start_byte, sorted_matches)`.
-pub fn complete_symbol_prefix(line: &str, pos: usize, names: &[String]) -> (usize, Vec<String>) {
+const META_COMMANDS: &[&str] = &[
+    ":help",
+    ":?",
+    ":quit",
+    ":q",
+    ":exit",
+    ":clear",
+    ":cls",
+    ":color",
+    ":law",
+    ":tree",
+    ":goto",
+    ":back",
+    ":symbols",
+    ":delete",
+    ":del",
+    ":forget",
+    ":rm",
+    ":unfold",
+    ":open",
+    ":peek",
+    ":save",
+    ":load",
+    ":lens",
+    ":why",
+    ":map",
+    ":links",
+    ":crawl",
+    ":add",
+    ":solve",
+    ":legacy",
+    ":setup",
+];
+
+/// Like `cursor_in_code` but for meta-command arguments (URLs may contain
+/// `//` and `#fragment`, so only string quoting matters here).
+fn cursor_in_quotes(before: &str) -> bool {
+    let chars: Vec<char> = before.chars().collect();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+        }
+        i += 1;
+    }
+    quote.is_none()
+}
+
+/// Return `(command_start, command_end, command_token)` when `before` starts
+/// with a `:meta` command token (after optional leading whitespace).
+fn split_meta_head(before: &str) -> Option<(usize, usize, &str)> {
+    let lead = before.len() - before.trim_start().len();
+    let trimmed = &before[lead..];
+    if !trimmed.starts_with(':') {
+        return None;
+    }
+    let rel_end = trimmed
+        .find(char::is_whitespace)
+        .unwrap_or(trimmed.len());
+    let cmd_end = lead + rel_end;
+    Some((lead, cmd_end, &before[lead..cmd_end]))
+}
+
+/// Tokenize a meta-command argument prefix for completion context detection,
+/// preserving byte offsets and ignoring whitespace inside quotes/parentheses.
+fn meta_tokens(input: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (i, ch) in input.char_indices() {
+        if let Some(q) = quote {
+            if start.is_none() {
+                start = Some(i);
+            }
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && q == '"' {
+                escaped = true;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                quote = Some(ch);
+            }
+            '(' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() {
+                    out.push((s, i, input[s..i].to_string()));
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, input.len(), input[s..].to_string()));
+    }
+    out
+}
+
+fn complete_symbol_word(
+    line: &str,
+    pos: usize,
+    names: &[String],
+    allow_empty: bool,
+    reject_flag_prefix: bool,
+    meta_mode: bool,
+) -> (usize, Vec<String>) {
     let pos = pos.min(line.len());
     if !line.is_char_boundary(pos) {
         return (pos, Vec::new());
     }
     let before = &line[..pos];
-    if before.trim_start().starts_with(':') || !cursor_in_code(before) {
+    let in_code = if meta_mode {
+        cursor_in_quotes(before)
+    } else {
+        cursor_in_code(before)
+    };
+    if !in_code {
         return (pos, Vec::new());
     }
     let mut start = pos;
@@ -854,11 +1001,14 @@ pub fn complete_symbol_prefix(line: &str, pos: usize, names: &[String]) -> (usiz
         }
     }
     let prefix = &line[start..pos];
-    if prefix.is_empty() {
+    if prefix.is_empty() && !allow_empty {
         return (pos, Vec::new());
     }
     if let Some(prev) = before[..start].chars().next_back() {
-        if matches!(prev, '@' | '~' | '$' | '#') {
+        if matches!(prev, '@' | '~' | '$' | '#' | '^' | '"' | '\'') {
+            return (pos, Vec::new());
+        }
+        if reject_flag_prefix && prev == '-' {
             return (pos, Vec::new());
         }
     }
@@ -870,6 +1020,107 @@ pub fn complete_symbol_prefix(line: &str, pos: usize, names: &[String]) -> (usiz
     matches.sort();
     matches.dedup();
     (start, matches)
+}
+
+/// Compute identifier completion candidates at byte offset `pos` for regular
+/// glas expressions. `:` meta-command lines return nothing here; use
+/// `complete_input` for contextual meta-command completion.
+/// Returns `(replace_start_byte, sorted_matches)`.
+pub fn complete_symbol_prefix(line: &str, pos: usize, names: &[String]) -> (usize, Vec<String>) {
+    let pos = pos.min(line.len());
+    if !line.is_char_boundary(pos) {
+        return (pos, Vec::new());
+    }
+    let before = &line[..pos];
+    if before.trim_start().starts_with(':') {
+        return (pos, Vec::new());
+    }
+    complete_symbol_word(line, pos, names, false, false, false)
+}
+
+fn complete_command_prefix(line: &str, pos: usize) -> (usize, Vec<String>) {
+    let pos = pos.min(line.len());
+    if !line.is_char_boundary(pos) {
+        return (pos, Vec::new());
+    }
+    let before = &line[..pos];
+    let Some((cmd_start, cmd_end, token)) = split_meta_head(before) else {
+        return (pos, Vec::new());
+    };
+    if cmd_end != before.len() {
+        return (pos, Vec::new());
+    }
+    let mut matches: Vec<String> = META_COMMANDS
+        .iter()
+        .filter(|cmd| cmd.starts_with(token))
+        .map(|cmd| (*cmd).to_string())
+        .collect();
+    matches.sort();
+    matches.dedup();
+    (cmd_start, matches)
+}
+
+fn meta_args_allow_symbols(cmd: &str, args_before: &str) -> bool {
+    match cmd {
+        ":delete" | ":del" | ":forget" | ":rm" | ":unfold" | ":map" | ":why"
+        | ":links" => true,
+        ":lens" => meta_tokens(args_before)
+            .iter()
+            .any(|(_, _, tok)| tok == "@"),
+        ":crawl" => {
+            let trimmed = args_before.trim_start();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let toks = meta_tokens(trimmed);
+            let in_target = toks
+                .first()
+                .map(|(_, end, _)| *end == trimmed.len())
+                .unwrap_or(true);
+            if in_target {
+                let first = &toks[0].2;
+                return !(first.starts_with("http://")
+                    || first.starts_with("https://")
+                    || first.starts_with("file://"));
+            }
+            toks.iter()
+                .any(|(_, end, tok)| tok == "by" && *end < trimmed.len())
+        }
+        ":solve" => {
+            let trimmed = args_before.trim_start();
+            if !trimmed.starts_with("crawl") || trimmed.len() <= "crawl".len() {
+                return false;
+            }
+            trimmed["crawl".len()..]
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace())
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Contextual tab completion used by the REPL: completes `:meta` commands in
+/// command position and explicit symbol/lens names in argument positions where
+/// a glas expression or symbol name is expected.
+pub fn complete_input(line: &str, pos: usize, names: &[String]) -> (usize, Vec<String>) {
+    let pos = pos.min(line.len());
+    if !line.is_char_boundary(pos) {
+        return (pos, Vec::new());
+    }
+    let before = &line[..pos];
+    if let Some((_, cmd_end, token)) = split_meta_head(before) {
+        if cmd_end == before.len() {
+            return complete_command_prefix(line, pos);
+        }
+        let args_before = &before[cmd_end..];
+        if meta_args_allow_symbols(token, args_before) {
+            return complete_symbol_word(line, pos, names, true, true, true);
+        }
+        return (pos, Vec::new());
+    }
+    complete_symbol_prefix(line, pos, names)
 }
 
 struct GlasHelper {
@@ -890,7 +1141,7 @@ impl Completer for GlasHelper {
             Ok(guard) => guard.clone(),
             Err(_) => return Ok((pos, Vec::new())),
         };
-        let (start, matches) = complete_symbol_prefix(line, pos, &names);
+        let (start, matches) = complete_input(line, pos, &names);
         let pairs = matches
             .into_iter()
             .map(|name| Pair {
@@ -4962,6 +5213,9 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                         session.engine.clear_interrupt();
                         crate::interrupt::clear();
                     }
+                }
+                if let Ok(mut slot) = completion_names.lock() {
+                    *slot = session.engine.completion_names();
                 }
                 if session.quit {
                     break;

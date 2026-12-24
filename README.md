@@ -81,7 +81,7 @@ First moves to try inside the REPL:
 bridge(@"Solaris (novel)", @"TempleOS")
 ```
 
-Use `:open 1` to read the full passage and links of witness `#1`, `:help` for commands, and `Tab` to autocomplete your `let` symbols and lenses. ANSI styling is automatic on terminals; set `NO_COLOR=1` or use `:color off` to disable it.
+Use `:open 1` to read the full passage and links of witness `#1`, `:help` for commands, and `Tab` to autocomplete `:meta` commands plus your `let` symbols and lenses (including inside `:delete`, `:unfold`, `:map`, `:why`, `:links`, `:crawl ... by`, `:solve crawl`, and `:lens ... @ ...`). ANSI styling is automatic on terminals; set `NO_COLOR=1` or use `:color off` to disable it.
 
 ---
 

@@ -1424,7 +1424,7 @@ pub fn collect_script_statements(text: &str) -> Vec<(usize, String)> {
     let mut i = 0usize;
     while i < lines.len() {
         let raw = lines[i].trim();
-        if raw.is_empty() || raw.starts_with('#') {
+        if raw.is_empty() || parser::is_comment_line(raw) {
             i += 1;
             continue;
         }
@@ -1892,7 +1892,44 @@ struct PreparedWhy {
     passages: Vec<WhyPassage>,
 }
 
-const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Write clear, natural prose like a sharp encyclopedia editor, not a telegraphic chain of keywords. Explain two things: (1) the single concrete theme or structural bridge linking the retrieved passages; (2) how that theme connects to the operands and operations in the expression. Respect glas algebra semantics: `>>` means \"A viewed through B\" (non-commutative refraction), not multiplication; `-` means removing B's direction, not arithmetic cancellation, so expressions do not simplify algebraically to one operand (e.g. (A >> B) - B is not A); `+` means combining directional cones; `&` means shared intersection/harmonic resonance; `()`/`∅` is silence; `@ 1960..1980` slices time, while `@\"Title\"` is an explicit corpus document reference (not a time slice); `%N` and `%N#K` refer to previous move results and witnesses; `_` is the previous move's result shown in `Expanded:` and is not `∅` unless the passages are empty; `?` probes uncertainty. You may use basic established background knowledge about named operands (for example who Socrates or TempleOS is) strictly to explain why the retrieved passages surfaced; keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Do not complain that an operand name or `_` does not literally appear in a passage snippet unless the question specifically asks about literal presence. When no question is supplied, output only 3-4 concise bullet points (each starting with '- '). When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
+const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Write clear, natural prose like a sharp encyclopedia editor, not a telegraphic chain of keywords. Answer the user's actual question directly. If the user asks what something is, explain the subject or concept, focusing on the Primary result and using supporting witnesses only when they clarify it. Do not narrate `_`, `%N`, or syntax mechanics, do not list absent operations, and do not discuss algebra operations unless the question asks why things are connected, how they differ, or how the expression produced its result. Respect glas algebra semantics when relevant: `>>` means \"A viewed through B\" (non-commutative refraction), not multiplication; `-` means removing B's direction, not arithmetic cancellation, so expressions do not simplify algebraically to one operand (e.g. (A >> B) - B is not A); `+` means combining directional cones; `&` means shared intersection/harmonic resonance; `()`/`∅` is silence; `@ 1960..1980` slices time, while `@\"Title\"` is an explicit corpus document reference (not a time slice); `%N` and `%N#K` refer to previous move results and witnesses; `_` is the previous move's result shown in `Expanded:` and is not `∅` unless the passages are empty; `?` probes uncertainty. You may use basic established background knowledge about named operands (for example who Socrates or TempleOS is) strictly to explain why the retrieved passages surfaced; keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Do not complain that an operand name or `_` does not literally appear in a passage snippet unless the question specifically asks about literal presence. Treat [Primary result] as the returned object; [Supporting witness] passages are optional context and need not all be mentioned. If a passage is marked as the focus witness, prioritize it. When no question is supplied, output 3-4 concise bullet points explaining what the primary result is and how the supporting material relates, without narrating the formula unless essential. When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
+
+fn why_focus_passage_index(question: &str, passages: &[WhyPassage]) -> Option<usize> {
+    let q = question.to_lowercase();
+    const STOP: &[&str] = &[
+        "this", "that", "what", "which", "about", "passage", "passages", "document",
+        "explain", "why", "how", "does", "mean", "means", "these", "those", "from",
+        "with", "your", "they", "there", "here",
+    ];
+    let tokenize = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 4)
+            .filter(|t| !STOP.contains(t))
+            .map(|t| t.to_string())
+            .collect()
+    };
+    let q_tokens = tokenize(&q);
+    let mut best: Option<(usize, usize)> = None;
+    for (i, passage) in passages.iter().enumerate() {
+        let title = passage.title.to_lowercase();
+        let doc_spaces = passage.doc_key.replace('_', " ").to_lowercase();
+        let mut score = 0usize;
+        if title.len() >= 4 && q.contains(&title) {
+            score += 100;
+        }
+        if doc_spaces.len() >= 4 && q.contains(&doc_spaces) {
+            score += 50;
+        }
+        if !q_tokens.is_empty() {
+            let title_tokens = tokenize(&title);
+            score += title_tokens.iter().filter(|t| q_tokens.contains(t)).count();
+        }
+        if score > 0 && best.map_or(true, |(_, best_score)| score > best_score) {
+            best = Some((i, score));
+        }
+    }
+    best.map(|(i, _)| i)
+}
 
 fn truncate_words(text: &str, max_words: usize) -> String {
     text.split_whitespace()
@@ -2065,7 +2102,7 @@ impl Session {
 
     pub fn handle_line(&mut self, line: &str, color: bool) -> Result<Vec<String>> {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || parser::is_comment_line(trimmed) {
             return Ok(Vec::new());
         }
         if trimmed.starts_with(':') {
@@ -2763,6 +2800,15 @@ impl Session {
         }
     }
 
+    fn why_latest_concrete_move_line(&self) -> Option<String> {
+        self.path_to_current()
+            .into_iter()
+            .rev()
+            .filter(|id| self.nodes[*id].is_move)
+            .map(|id| one_line(&self.nodes[id].line))
+            .find(|line| line != "_")
+    }
+
     fn why_latest_move_line(&self) -> Option<String> {
         self.path_to_current()
             .into_iter()
@@ -2877,20 +2923,25 @@ impl Session {
             &mut has_underscore,
         );
         let latest_line = self.why_latest_move_line();
+        let concrete_line = self.why_latest_concrete_move_line();
+        let underscore_line = concrete_line.as_ref().or(latest_line.as_ref());
         let expanded_expr = if expr_source.trim() == "_" {
-            latest_line
-                .as_ref()
+            underscore_line
                 .map(|line| format!("{}  [= {}]", expr_source, line))
         } else if has_underscore {
-            latest_line
-                .as_ref()
+            underscore_line
                 .map(|line| format!("{}  [_ = {}]", expr_source, line))
         } else {
             None
         };
         let mut context_notes = Vec::new();
+        if expr_source.trim() == "_" && latest_line.as_deref() == Some("_") {
+            if let Some(line) = &concrete_line {
+                context_notes.push(format!("previous move was `_`; resolved to {}", line));
+            }
+        }
         if expr_source.trim() != "_" && has_underscore {
-            if let Some(line) = &latest_line {
+            if let Some(line) = underscore_line {
                 context_notes.push(format!("_ = {}", line));
             }
         }
@@ -3013,20 +3064,32 @@ impl Session {
         for note in &prepared.context_notes {
             user.push_str(&format!("Context: {}\n", note));
         }
+        let focus_index = prepared
+            .question
+            .as_ref()
+            .and_then(|q| why_focus_passage_index(q, &prepared.passages));
         match &prepared.question {
             Some(q) => {
                 user.push_str(&format!("Question: {}\n", q));
-                user.push_str("Answer the question directly in clear, natural prose or 1-4 short bullets. Use the passages and expression context; basic established background about named operands is fine to explain why these passages surfaced, but never fabricate quotes or citations.\n");
+                user.push_str("Answer the question directly and concisely in clear, natural prose (1-4 short lines or bullets). Focus on the primary result unless the question names another passage. Mention algebra operations only if the question asks why/how things connect or how the result was produced. Use basic established background about named operands when helpful, but never fabricate quotes or citations.\n");
             }
             None => {
-                user.push_str("Explain plainly and clearly in 3-4 concise bullet points: the single concrete theme or structural bridge linking these passages, and how it connects to the expression's operands and operations. Avoid telegraphic keyword chains.\n");
+                user.push_str("Explain plainly what the primary result is about in 3-4 concise bullet points. Mention supporting witnesses or algebra operations only if they genuinely clarify the result. Avoid telegraphic keyword chains and do not narrate `_` or syntax mechanics.\n");
             }
         }
         user.push_str("\nPassages:\n");
         for (i, passage) in prepared.passages.iter().enumerate() {
+            let role = if i == 0 {
+                "Primary result (witness #1)"
+            } else if Some(i) == focus_index {
+                "Focus witness named in the question"
+            } else {
+                "Supporting witness"
+            };
             user.push_str(&format!(
-                "\n[Passage {}]\nTitle: {}\nYear: {}\nSection: {}\nDoc key: {}\nScore: {:.3}\nText: {}\n",
+                "\n[Passage {} — {}]\nTitle: {}\nYear: {}\nSection: {}\nDoc key: {}\nScore: {:.3}\nText: {}\n",
                 i + 1,
+                role,
                 passage.title,
                 passage
                     .year
@@ -3135,9 +3198,8 @@ impl Session {
         };
         let fetcher = crawl::ReqwestFetcher::new()?;
         let links = crawl::discover_links(&seeds, &opts, &fetcher)?;
-        let mut lines = vec![p.dim(&format!("[crawl seeds] {}", seeds.join(", ")))];
         let mut header = format!(
-            ":links {}  [{} uncrawled link(s) · {} seed(s)",
+            " {}  [{} uncrawled link(s) · {} seed(s)",
             label,
             links.len(),
             seeds.len()
@@ -3146,18 +3208,24 @@ impl Session {
             header.push_str(&format!(" · by {}", expr.trim()));
         }
         header.push(']');
-        lines.push(p.bold(&header));
+        let mut lines = vec![format!("{}{}", p.cyan(":links"), p.bold(&header))];
         for (i, (cand, score)) in links.iter().take(15).enumerate() {
-            let score_s = score
-                .map(|s| format!("{:.2}", s))
-                .unwrap_or_else(|| "--".to_string());
+            let score_cell = match score {
+                Some(s) => p.cyan(&format!("{:.2}", s)),
+                None => p.dim("--"),
+            };
             lines.push(format!(
-                "  #{}  {}  {}  {}",
-                i + 1,
-                score_s,
-                truncate(&cand.anchor_text, 60),
-                cand.target_url
+                "  {}  {}  {}  {}",
+                p.cyan(&format!("#{}", i + 1)),
+                score_cell,
+                p.bold(&truncate(&cand.anchor_text, 60)),
+                p.dim(&cand.target_url)
             ));
+            let ctx = cand.surrounding_context.split_whitespace().collect::<Vec<_>>().join(" ");
+            let anchor_norm = cand.anchor_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !ctx.is_empty() && ctx != anchor_norm {
+                lines.push(p.dim(&format!("      {}", truncate(&ctx, 110))));
+            }
         }
         if links.is_empty() {
             lines.push(p.dim("  no uncrawled outbound links"));

@@ -5752,6 +5752,29 @@ fn tab_completion_only_offers_explicit_symbols() {
 }
 
 #[test]
+fn leading_witness_ref_is_not_treated_as_comment() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let first = session
+        .handle_line("@\"Alpha One\" + @\"Beta One\"", false)
+        .unwrap();
+    assert!(!first.is_empty(), "first move must produce output");
+
+    let witness = session.handle_line("#2", false).unwrap();
+    assert!(
+        !witness.is_empty(),
+        "#2 at line start must evaluate as a witness reference, got {:?}",
+        witness
+    );
+    assert!(session.handle_line("# comment", false).unwrap().is_empty());
+    assert!(session.handle_line("#comment", false).unwrap().is_empty());
+
+    let script = glas::repl::collect_script_statements("#2\n# comment\n#3\n# note\n#4");
+    let statements: Vec<&str> = script.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(statements, vec!["#2", "#3", "#4"]);
+}
+
+#[test]
 fn repl_clear_command_emits_terminal_clear_sequence() {
     let (_tmp, dir) = build_general();
     let mut session = Session::new(Engine::open(&dir).unwrap());
@@ -6055,6 +6078,58 @@ fn why_expands_move_refs_and_symbol_context() {
         "symbol context missing: {}",
         user2
     );
+}
+
+#[test]
+fn why_resolves_repeated_underscore_and_prioritizes_named_witness() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("@\"Alpha One\"", false).unwrap();
+    session.handle_line("_", false).unwrap();
+    let fake = WhyFakeChat::new("- explanation");
+    let out = session
+        .handle_why_with_chat("_ \"what is Alpha Two?\"", false, &fake)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("why · _"), "header missing: {}", out);
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(
+        user.contains("Expanded: _  [= @\"Alpha One\"]"),
+        "repeated underscore must resolve to the concrete previous move: {}",
+        user
+    );
+    assert!(
+        !user.contains("[= _]"),
+        "repeated underscore must not expand to itself: {}",
+        user
+    );
+    assert!(
+        user.contains("Primary result (witness #1)"),
+        "primary witness role missing: {}",
+        user
+    );
+    assert!(
+        user.contains("Focus witness named in the question") && user.contains("Title: Alpha Two"),
+        "named witness should be marked as focus: {}",
+        user
+    );
+    let system = fake.last_system.lock().unwrap().clone();
+    assert!(system.contains("Answer the user's actual question directly"));
+    assert!(system.contains("do not list absent operations"));
+
+    let fake2 = WhyFakeChat::new("- summary");
+    session
+        .handle_why_with_chat("_", false, &fake2)
+        .unwrap();
+    let user2 = fake2.last_user.lock().unwrap().clone();
+    assert!(
+        user2.contains("primary result") && user2.contains("3-4 concise bullet points"),
+        "no-question prompt should ask for a result summary rather than formula narration: {}",
+        user2
+    );
+    let system2 = fake2.last_system.lock().unwrap().clone();
+    assert!(system2.contains("without narrating the formula"));
+    assert!(system2.contains("Supporting witness"));
 }
 
 #[test]
@@ -6935,9 +7010,9 @@ fn multi_seed_crawl_traverses_existing_seed_and_ranks_by_steer() {
 fn repl_links_preview_and_crawl_from_witness_expression() {
     with_empty_embedding_keys(|| {
         let seed_html = format!(
-            "<!doctype html><html><head><title>Seed Page</title></head><body><article><h1>Seed Page</h1>\
-             <p>{}</p><p><a href=\"/alpha\">Alpha Signal</a></p>\
-             <p><a href=\"/beta\">Beta Signal</a></p></article></body></html>",
+             "<!doctype html><html><head><title>Seed Page</title></head><body><article><h1>Seed Page</h1>\
+             <p>{}</p><p>Alpha Signal context line <a href=\"/alpha\">Alpha Signal</a></p>\
+             <p>Beta Signal context line <a href=\"/beta\">Beta Signal</a></p></article></body></html>",
             crawl_long_para("Seed page prose.", 170)
         );
         let alpha_html = crawl_html_doc(
@@ -6960,8 +7035,14 @@ fn repl_links_preview_and_crawl_from_witness_expression() {
         let cart_dir = tmp.path().join("expr-crawl-cart");
         let dim = ingest::LOCAL_DIM;
         let model = format!("local-hash-{}", dim);
-        let alpha_vec = ingest::hash_embed_dim("Alpha Signal — Alpha Signal", dim);
-        let beta_vec = ingest::hash_embed_dim("Beta Signal — Beta Signal", dim);
+        let alpha_vec = ingest::hash_embed_dim(
+            "Alpha Signal — Alpha Signal context line Alpha Signal",
+            dim,
+        );
+        let beta_vec = ingest::hash_embed_dim(
+            "Beta Signal — Beta Signal context line Beta Signal",
+            dim,
+        );
         let mut items = Vec::new();
         items.push(NewBead {
             doc_key: "seed_doc".to_string(),
@@ -7043,10 +7124,18 @@ fn repl_links_preview_and_crawl_from_witness_expression() {
             .handle_line(":links #1 by me", false)
             .unwrap()
             .join("\n");
-        assert!(links_lines.contains("[crawl seeds]"), "got: {}", links_lines);
-        assert!(links_lines.contains(&seed_url), "got: {}", links_lines);
+        assert!(
+            !links_lines.contains("[crawl seeds]"),
+            ":links should not print seed trace: {}",
+            links_lines
+        );
         assert!(links_lines.contains("/alpha"), "got: {}", links_lines);
         assert!(links_lines.contains("/beta"), "got: {}", links_lines);
+        assert!(
+            links_lines.contains("Alpha Signal context line"),
+            "surrounding context must be shown under link: {}",
+            links_lines
+        );
         let alpha_pos = links_lines.find("/alpha").unwrap();
         let beta_pos = links_lines.find("/beta").unwrap();
         assert!(
@@ -7057,6 +7146,15 @@ fn repl_links_preview_and_crawl_from_witness_expression() {
         assert_eq!(session.nodes.len(), nodes_before, ":links must not add moves");
         assert_eq!(session.current, current_before);
         assert_eq!(session.engine.data().len(), data_before, ":links must not mutate cartridge");
+        let colored_links = session
+            .handle_line(":links #1 by me", true)
+            .unwrap()
+            .join("\n");
+        assert!(
+            colored_links.contains("\x1b["),
+            ":links must honor color mode: {}",
+            colored_links
+        );
 
         let crawl_lines = session
             .handle_line(":crawl #1 --max-pages 2 -y by me", false)

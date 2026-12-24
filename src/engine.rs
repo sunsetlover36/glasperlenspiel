@@ -1843,7 +1843,7 @@ impl Engine {
 
     pub fn execute(&mut self, line: &str) -> Result<RunResult> {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || parser::is_comment_line(trimmed) {
             return Ok(RunResult::Empty);
         }
         let stmt = parser::parse_statement(trimmed)?;

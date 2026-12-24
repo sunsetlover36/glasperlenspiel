@@ -40,6 +40,18 @@ pub enum Token {
     Eof,
 }
 
+/// True when a trimmed line begins a comment rather than a witness reference.
+/// `#2` is an expression (`WitnessRef`), while `# comment`, `#foo`, and `#`
+/// are comments.
+pub fn is_comment_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some('#') => !matches!(chars.next(), Some(c) if c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 pub fn lex(src: &str) -> Result<Vec<Token>> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;

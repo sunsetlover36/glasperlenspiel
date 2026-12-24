@@ -1544,6 +1544,27 @@ pub fn cluster_crystal(
                 break;
             }
         }
+        if pulls.len() < 2 {
+            // Dense clusters can fill every witness slot with their own parent
+            // documents. Re-score with all parent sources excluded so external
+            // pulls are guaranteed to surface when the cartridge has any.
+            let mut pull_core = sub_core.clone();
+            pull_core
+                .excluded_docs
+                .extend(parent_docs.iter().cloned());
+            let pull_crystal = with_peek(false, || {
+                materialize_with_floor_inner(data, &pull_core, mode, None, false, 0.0, true)
+            });
+            for w in &pull_crystal.witnesses {
+                if parent_docs.contains(&w.doc_key) || !seen_pulls.insert(w.doc_key.clone()) {
+                    continue;
+                }
+                pulls.push(w.title.clone());
+                if pulls.len() >= 2 {
+                    break;
+                }
+            }
+        }
         clusters.push(MapCluster {
             index: ci + 1,
             source_count: members.len(),

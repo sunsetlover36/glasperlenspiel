@@ -183,6 +183,13 @@ struct Candidate {
     horizon_score: Option<f32>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MapClusterSummary {
+    pub index: usize,
+    pub source_count: usize,
+    pub sources: Vec<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct EngineStateSnapshot {
     symbols: HashMap<String, SymbolDef>,
@@ -193,6 +200,7 @@ pub(crate) struct EngineStateSnapshot {
     last_witnesses: Vec<ScoredBead>,
     move_history: HashMap<usize, (Value, Vec<ScoredBead>)>,
     map_clusters: Vec<Crystal>,
+    map_cluster_meta: Vec<MapClusterSummary>,
     peek_available: bool,
     overlay_active: bool,
     overlay_data: Option<CartridgeData>,
@@ -211,6 +219,7 @@ pub struct Engine {
     last_witnesses: Vec<ScoredBead>,
     move_history: HashMap<usize, (Value, Vec<ScoredBead>)>,
     pub map_clusters: Vec<Crystal>,
+    map_cluster_meta: Vec<MapClusterSummary>,
     peek_available: bool,
     interrupt: Arc<AtomicBool>,
     overlay_active: bool,
@@ -1371,6 +1380,7 @@ impl Engine {
             last_witnesses: Vec::new(),
             move_history: HashMap::new(),
             map_clusters: Vec::new(),
+            map_cluster_meta: Vec::new(),
             peek_available: false,
             interrupt: Arc::new(AtomicBool::new(false)),
             overlay_active: false,
@@ -1399,6 +1409,7 @@ impl Engine {
             last_witnesses: self.last_witnesses.clone(),
             move_history: self.move_history.clone(),
             map_clusters: self.map_clusters.clone(),
+            map_cluster_meta: self.map_cluster_meta.clone(),
             peek_available: self.peek_available,
             overlay_active: self.overlay_active,
             overlay_data: self.overlay_data.clone(),
@@ -1414,6 +1425,7 @@ impl Engine {
         self.last_witnesses = snapshot.last_witnesses;
         self.move_history = snapshot.move_history;
         self.map_clusters = snapshot.map_clusters;
+        self.map_cluster_meta = snapshot.map_cluster_meta;
         self.peek_available = snapshot.peek_available;
         self.overlay_active = snapshot.overlay_active;
         self.overlay_data = snapshot.overlay_data;
@@ -1433,6 +1445,7 @@ impl Engine {
         self.last = None;
         self.last_witnesses.clear();
         self.map_clusters.clear();
+        self.map_cluster_meta.clear();
         self.peek_available = false;
         Ok(())
     }
@@ -1505,14 +1518,34 @@ impl Engine {
     /// Replace the ephemeral `^1..^K` cluster operands (from `:map`).
     pub fn set_map_clusters(&mut self, clusters: Vec<Crystal>) {
         self.map_clusters = clusters;
+        self.map_cluster_meta.clear();
+    }
+
+    /// Replace ephemeral cluster operands together with lightweight summaries
+    /// used by `:why` to explain `^N` references.
+    pub fn set_map_clusters_with_summaries(
+        &mut self,
+        clusters: Vec<Crystal>,
+        summaries: Vec<MapClusterSummary>,
+    ) {
+        self.map_clusters = clusters;
+        self.map_cluster_meta = summaries;
     }
 
     pub fn clear_map_clusters(&mut self) {
         self.map_clusters.clear();
+        self.map_cluster_meta.clear();
     }
 
     pub fn map_clusters(&self) -> &[Crystal] {
         &self.map_clusters
+    }
+
+    pub fn map_cluster_summary(&self, index: usize) -> Option<&MapClusterSummary> {
+        if index == 0 {
+            return None;
+        }
+        self.map_cluster_meta.get(index - 1)
     }
 
     pub fn symbol_names(&self) -> Vec<String> {

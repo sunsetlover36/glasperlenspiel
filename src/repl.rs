@@ -22,7 +22,9 @@ use crate::algebra::{
 use crate::cartridge::CartridgeData;
 use crate::config;
 use crate::crawl;
-use crate::engine::{CheckMemberReport, Engine, EveryReport, RunResult, SolveReport, SymbolKind};
+use crate::engine::{
+    CheckMemberReport, Engine, EveryReport, MapClusterSummary, RunResult, SolveReport, SymbolKind,
+};
 use crate::ingest;
 use crate::jev::JevClient;
 use crate::parser::{self, Token};
@@ -1432,6 +1434,7 @@ fn why_collect_meta(
     expr: &Expr,
     idents: &mut Vec<String>,
     move_refs: &mut Vec<(usize, Option<usize>)>,
+    cluster_refs: &mut Vec<usize>,
     has_underscore: &mut bool,
 ) {
     match expr {
@@ -1440,17 +1443,18 @@ fn why_collect_meta(
         Expr::Call { name, args } => {
             idents.push(name.clone());
             for a in args {
-                why_collect_meta(a, idents, move_refs, has_underscore);
+                why_collect_meta(a, idents, move_refs, cluster_refs, has_underscore);
             }
         }
         Expr::MoveRef(n) => move_refs.push((*n, None)),
         Expr::MoveWitnessRef(n, k) => move_refs.push((*n, Some(*k))),
+        Expr::ClusterRef(n) => cluster_refs.push(*n),
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
-            why_collect_meta(e, idents, move_refs, has_underscore);
+            why_collect_meta(e, idents, move_refs, cluster_refs, has_underscore);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            why_collect_meta(lhs, idents, move_refs, has_underscore);
-            why_collect_meta(rhs, idents, move_refs, has_underscore);
+            why_collect_meta(lhs, idents, move_refs, cluster_refs, has_underscore);
+            why_collect_meta(rhs, idents, move_refs, cluster_refs, has_underscore);
         }
         _ => {}
     }
@@ -2272,8 +2276,15 @@ impl Session {
     ) -> (Option<String>, Vec<String>) {
         let mut idents = Vec::new();
         let mut move_refs = Vec::new();
+        let mut cluster_refs = Vec::new();
         let mut has_underscore = false;
-        why_collect_meta(expr, &mut idents, &mut move_refs, &mut has_underscore);
+        why_collect_meta(
+            expr,
+            &mut idents,
+            &mut move_refs,
+            &mut cluster_refs,
+            &mut has_underscore,
+        );
         let latest_line = self.why_latest_move_line();
         let expanded_expr = if expr_source.trim() == "_" {
             latest_line
@@ -2315,6 +2326,34 @@ impl Session {
                             }
                         }
                     },
+                }
+            }
+        }
+        if !cluster_refs.is_empty() {
+            cluster_refs.sort();
+            cluster_refs.dedup();
+            for n in cluster_refs {
+                match self.engine.map_cluster_summary(n) {
+                    Some(summary) => {
+                        let total = summary.source_count.max(summary.sources.len());
+                        let mut samples: Vec<String> =
+                            summary.sources.iter().take(5).cloned().collect();
+                        if total > samples.len() {
+                            samples.push(format!("+{} more", total - samples.len()));
+                        }
+                        context_notes.push(format!(
+                            "^{} = map cluster #{} ({} {}: {})",
+                            n,
+                            n,
+                            total,
+                            if total == 1 { "source" } else { "sources" },
+                            samples.join(", ")
+                        ));
+                    }
+                    None => context_notes.push(format!(
+                        "^{} = map cluster #{} (not available on the active map)",
+                        n, n
+                    )),
                 }
             }
         }
@@ -2506,7 +2545,17 @@ impl Session {
             .iter()
             .map(|c| c.crystal.clone())
             .collect();
-        self.engine.set_map_clusters(clusters);
+        let summaries: Vec<MapClusterSummary> = report
+            .clusters
+            .iter()
+            .map(|c| MapClusterSummary {
+                index: c.index,
+                source_count: c.source_count,
+                sources: c.sources.clone(),
+            })
+            .collect();
+        self.engine
+            .set_map_clusters_with_summaries(clusters, summaries);
         Ok(render_map_lines(&report, &parsed.expr_source, color))
     }
 

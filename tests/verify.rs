@@ -6233,42 +6233,42 @@ fn build_map_fixture() -> (tempfile::TempDir, PathBuf) {
         "topic_a1",
         "Topic A1",
         Some(1901),
-        vec![vec8([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])],
+        vec![vec8([1.0, 1.0, 0.4, 0.4, 0.0, 0.0, 0.0, 0.0])],
     );
     add_doc(
         &mut items,
         "topic_a2",
         "Topic A2",
         Some(1902),
-        vec![vec8([1.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0])],
+        vec![vec8([1.0, 0.9, 0.45, 0.35, 0.0, 0.0, 0.0, 0.0])],
     );
     add_doc(
         &mut items,
         "topic_a3",
         "Topic A3",
         Some(1903),
-        vec![vec8([0.9, 1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0])],
+        vec![vec8([0.9, 1.0, 0.35, 0.45, 0.0, 0.0, 0.0, 0.0])],
     );
     add_doc(
         &mut items,
         "topic_b1",
         "Topic B1",
         Some(1911),
-        vec![vec8([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])],
+        vec![vec8([0.4, 0.4, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])],
     );
     add_doc(
         &mut items,
         "topic_b2",
         "Topic B2",
         Some(1912),
-        vec![vec8([0.1, 0.0, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0])],
+        vec![vec8([0.45, 0.35, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0])],
     );
     add_doc(
         &mut items,
         "topic_b3",
         "Topic B3",
         Some(1913),
-        vec![vec8([0.0, 0.0, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0])],
+        vec![vec8([0.35, 0.45, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0])],
     );
     add_doc(
         &mut items,
@@ -6282,20 +6282,27 @@ fn build_map_fixture() -> (tempfile::TempDir, PathBuf) {
         "external_a",
         "External A",
         Some(1930),
-        vec![vec8([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3])],
+        vec![vec8([1.0, 1.0, 0.4, 0.4, 0.0, 0.0, 0.0, 0.3])],
     );
     add_doc(
         &mut items,
         "external_b",
         "External B",
         Some(1931),
-        vec![vec8([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.3, 0.0])],
+        vec![vec8([0.4, 0.4, 1.0, 1.0, 0.0, 0.0, 0.3, 0.0])],
     );
     add_doc(
         &mut items,
         "bridge_ab",
         "Bridge AB",
         Some(1932),
+        vec![vec8([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "bridge_ab2",
+        "Bridge AB Two",
+        Some(1933),
         vec![vec8([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])],
     );
     add_doc(
@@ -6460,4 +6467,130 @@ fn map_command_parser_handles_thresholds_and_infix_expressions() {
     assert!(parse_map_command("me 0").is_err());
     assert!(parse_map_command("me 1").is_err());
     assert!(parse_map_command("me 2").is_err());
+}
+
+fn build_dense_pull_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("dense_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let vec8 = |xs: [f32; 8]| normalize(&xs.to_vec());
+    let dense_chunks = [
+        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.98, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.98, 1.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.96, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.96, 1.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    for (i, v) in dense_chunks.into_iter().enumerate() {
+        let dk = format!("dense_{}", i + 1);
+        let title = format!("Dense {}", i + 1);
+        add_doc(&mut items, &dk, &title, Some(1900 + i as i32), vec![vec8(v)]);
+    }
+    add_doc(
+        &mut items,
+        "external_1",
+        "External Pull One",
+        Some(1950),
+        vec![vec8([0.8, 0.8, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0])],
+    );
+    add_doc(
+        &mut items,
+        "external_2",
+        "External Pull Two",
+        Some(1951),
+        vec![vec8([0.8, 0.8, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0])],
+    );
+    for dim_i in 2..8 {
+        let dk = format!("filler_{}", dim_i);
+        let title = format!("Filler {}", dim_i);
+        let mut v = [0.0f32; 8];
+        v[dim_i] = 1.0;
+        add_doc(&mut items, &dk, &title, Some(1960 + dim_i as i32), vec![vec8(v)]);
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+#[test]
+fn why_expands_cluster_refs_with_source_summaries() {
+    let (_tmp, dir) = build_map_fixture();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    for line in [
+        "let wing",
+        "wing += @\"Topic A1\"",
+        "wing += @\"Topic A2\"",
+        "wing += @\"Topic A3\"",
+        "wing += @\"Topic B1\"",
+        "wing += @\"Topic B2\"",
+        "wing += @\"Topic B3\"",
+        "wing += @\"Ortho C\"",
+    ] {
+        session.handle_line(line, false).unwrap();
+    }
+    session.handle_line(":map wing", false).unwrap();
+    let fake = WhyFakeChat::new("- concise bullet.");
+    let _ = session
+        .handle_why_with_chat("^1 >> ^2", false, &fake)
+        .unwrap();
+    assert!(
+        fake.calls.load(Ordering::SeqCst) >= 1,
+        "^1 >> ^2 should produce witnesses for :why"
+    );
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(
+        user.contains("Context: ^1 = map cluster #1 (") && user.contains("Topic A"),
+        "cluster #1 context missing: {}",
+        user
+    );
+    assert!(
+        user.contains("Context: ^2 = map cluster #2 (") && user.contains("Topic B"),
+        "cluster #2 context missing: {}",
+        user
+    );
+    assert!(
+        user.contains("sources:") || user.contains("source:"),
+        "cluster source summary missing: {}",
+        user
+    );
+}
+
+#[test]
+fn map_dense_cluster_guarantees_external_pulls() {
+    let (_tmp, dir) = build_dense_pull_fixture();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("let dense", false).unwrap();
+    for i in 1..=6 {
+        session
+            .handle_line(&format!("dense += @\"Dense {}\"", i), false)
+            .unwrap();
+    }
+    let crystal = match session
+        .engine
+        .eval_ast(&parse_expr_str("dense").unwrap())
+        .unwrap()
+    {
+        Value::Crystal(c) => c,
+        _ => panic!("dense must be a crystal"),
+    };
+    let report = {
+        let data = session.engine.data();
+        algebra::cluster_crystal(data, &crystal, session.engine.law, 0.26)
+    };
+    assert_eq!(report.cluster_count, 1);
+    let cluster = &report.clusters[0];
+    assert_eq!(cluster.source_count, 6);
+    assert!(!cluster.singleton);
+    assert!(
+        !cluster.external_pulls.is_empty(),
+        "dense cluster must still surface outward pulls"
+    );
+    assert!(
+        cluster.external_pulls.iter().all(|p| !p.starts_with("Dense ")),
+        "pulls must exclude parent sources: {:?}",
+        cluster.external_pulls
+    );
+    let map_lines = session.handle_line(":map dense", false).unwrap().join("\n");
+    assert!(map_lines.contains("→ pulls:"), "got: {}", map_lines);
+    assert!(map_lines.contains("External Pull"), "got: {}", map_lines);
 }

@@ -6,7 +6,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
@@ -3042,14 +3042,24 @@ impl Session {
                 score
             ));
         }
+        let prompt_follows = !parsed.no_ingest && !parsed.yes && !web_candidates.is_empty();
         if summary.rejected > 0 {
-            lines.push(format!(
-                "  {} {}  ({}) -> {}",
-                p.yellow("rejected"),
-                p.dim(&summary.rejected.to_string()),
-                p.dim(&rejected_path.display().to_string()),
-                p.dim("inspect rejected to list")
-            ));
+            if prompt_follows {
+                lines.push(format!(
+                    "  {} {}  ({}) -> {}",
+                    p.yellow("rejected"),
+                    p.dim(&summary.rejected.to_string()),
+                    p.dim(&rejected_path.display().to_string()),
+                    p.dim("inspect rejected to list")
+                ));
+            } else {
+                lines.push(format!(
+                    "  {} {}  ({})",
+                    p.yellow("rejected"),
+                    p.dim(&summary.rejected.to_string()),
+                    p.dim(&rejected_path.display().to_string())
+                ));
+            }
         }
         let witnesses = self.engine.last_witnesses().to_vec();
         self.push_node(
@@ -4890,6 +4900,7 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                     continue;
                 }
                 let is_load = trimmed == ":load" || trimmed.starts_with(":load ");
+                let started = Instant::now();
                 match session.handle_line(&complete, color) {
                     Ok(lines) => {
                         if !is_load {
@@ -4901,6 +4912,17 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                                     println!("{}", l);
                                 }
                             }
+                        }
+                        let elapsed = started.elapsed();
+                        if elapsed >= Duration::from_millis(250) {
+                            let tp = Paint { color };
+                            println!(
+                                "{}",
+                                tp.dim(&format!(
+                                    "  took {}",
+                                    crate::engine::format_elapsed_short(elapsed)
+                                ))
+                            );
                         }
                     }
                     Err(e) => {

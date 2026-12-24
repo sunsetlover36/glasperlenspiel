@@ -241,6 +241,7 @@ struct EvalCtx<'a> {
     move_history: &'a HashMap<usize, (Value, Vec<ScoredBead>)>,
     map_clusters: &'a [Crystal],
     const_docs: Option<&'a HashMap<String, Crystal>>,
+    horizon_cache: Option<&'a algebra::HorizonCache>,
     locals: HashMap<String, Value>,
     call_depth: usize,
 }
@@ -303,6 +304,16 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Short human-readable elapsed time for transient progress lines.
+pub fn format_elapsed_short(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1519,8 +1530,8 @@ impl Engine {
     }
 
     /// Collect up to `max_seeds` canonical http(s) seed URLs for `:solve crawl`:
-    /// first from the top local solutions, then from explicit document
-    /// constants / horizon docs referenced in the solve AST (up to 2 more).
+    /// round-robin across the top local solutions, then from explicit positive
+    /// document constants / horizon docs referenced in the solve AST.
     pub fn solve_web_seeds(
         &mut self,
         stmt: &Stmt,
@@ -1534,64 +1545,164 @@ impl Engine {
         let mut seeds: Vec<String> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+        // Solution seeds: round-robin across the top local solutions so the
+        // first solution cannot consume every slot.
         if let Some(rep) = report {
             let sol_limit = max_seeds.min(4);
+            let mut per_solution: Vec<Vec<String>> = Vec::new();
             for sol in &rep.solutions {
-                if seeds.len() >= sol_limit {
-                    break;
-                }
                 let Value::Crystal(c) = &sol.value else {
                     continue;
                 };
                 let mut docs: Vec<String> = Vec::new();
+                let mut local_seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for w in &c.witnesses {
-                    docs.push(w.doc_key.clone());
+                    if local_seen.insert(w.doc_key.clone()) {
+                        docs.push(w.doc_key.clone());
+                    }
                 }
                 for p in &c.core.pos {
                     if let Some(dk) = &p.doc_key {
-                        docs.push(dk.clone());
+                        if local_seen.insert(dk.clone()) {
+                            docs.push(dk.clone());
+                        }
                     }
                 }
-                for dk in docs {
+                if !docs.is_empty() {
+                    per_solution.push(docs);
+                }
+            }
+            let mut round = 0usize;
+            while seeds.len() < sol_limit {
+                let mut progressed = false;
+                for docs in &per_solution {
                     if seeds.len() >= sol_limit {
                         break;
                     }
-                    self.push_doc_seed_url(&dk, max_seeds, &mut seeds, &mut seen);
+                    if let Some(dk) = docs.get(round) {
+                        progressed = true;
+                        self.push_doc_seed_url(dk, max_seeds, &mut seeds, &mut seen);
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                round += 1;
+            }
+        }
+
+        // Positive constants / horizon only: identifiers that appear solely
+        // inside negative constraints (`x !in me`, `x != A`, `x & A = ()`)
+        // must not leak into the seed list.
+        let (_, var) = solve_kind_exprs_and_var(kind);
+        let mut positive_exprs: Vec<&Expr> = Vec::new();
+        match kind {
+            SolveKind::Equation { lhs, rhs } => {
+                positive_exprs.push(lhs);
+                positive_exprs.push(rhs);
+            }
+            SolveKind::Existence { lhs } => positive_exprs.push(lhs),
+            SolveKind::OpSearch { a, b, c } => {
+                positive_exprs.push(a);
+                positive_exprs.push(b);
+                positive_exprs.push(c);
+            }
+            SolveKind::System(sys) => {
+                for c in &sys.constraints {
+                    match c {
+                        SolveConstraint::Equation { lhs, rhs }
+                        | SolveConstraint::Member { lhs, rhs } => {
+                            positive_exprs.push(lhs);
+                            positive_exprs.push(rhs);
+                        }
+                        SolveConstraint::Existence { lhs } => positive_exprs.push(lhs),
+                        SolveConstraint::Silence { .. }
+                        | SolveConstraint::NonIdentity { .. }
+                        | SolveConstraint::NotMember { .. } => {}
+                    }
                 }
             }
         }
 
-        let (exprs, var) = solve_kind_exprs_and_var(kind);
-        let (const_docs, _const_syms) = self.collect_exclusions(&exprs, false, var);
-        let const_cap = max_seeds.min(seeds.len().saturating_add(2));
+        let mut const_docs: Vec<String> = Vec::new();
+        let mut doc_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let push_const_doc = |docs: &mut Vec<String>,
+                              doc_seen: &mut std::collections::HashSet<String>,
+                              dk: String| {
+            if doc_seen.insert(dk.clone()) {
+                docs.push(dk);
+            }
+        };
+
+        if let SolveKind::System(sys) = kind {
+            if let Some(h) = &sys.horizon {
+                if let Ok(Value::Crystal(c)) = self.eval_ast(h) {
+                    for w in &c.witnesses {
+                        push_const_doc(&mut const_docs, &mut doc_seen, w.doc_key.clone());
+                    }
+                    for p in &c.core.pos {
+                        if let Some(dk) = &p.doc_key {
+                            push_const_doc(&mut const_docs, &mut doc_seen, dk.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut doc_refs: Vec<String> = Vec::new();
+        for e in &positive_exprs {
+            ast::collect_doc_refs(e, &mut doc_refs);
+        }
+        for s in doc_refs {
+            if let Some(dk) = self.data().resolve_doc_title(&s) {
+                push_const_doc(&mut const_docs, &mut doc_seen, dk);
+            }
+        }
+
+        let mut cluster_refs: Vec<usize> = Vec::new();
+        for e in &positive_exprs {
+            ast::collect_cluster_refs(e, &mut cluster_refs);
+        }
+        for k in cluster_refs {
+            if let Ok(Value::Crystal(c)) = self.eval_ast(&Expr::ClusterRef(k)) {
+                for w in &c.witnesses {
+                    push_const_doc(&mut const_docs, &mut doc_seen, w.doc_key.clone());
+                }
+                for p in &c.core.pos {
+                    if let Some(dk) = &p.doc_key {
+                        push_const_doc(&mut const_docs, &mut doc_seen, dk.clone());
+                    }
+                }
+            }
+        }
+
+        let mut idents: Vec<String> = Vec::new();
+        for e in &positive_exprs {
+            ast::collect_idents(e, &mut idents);
+        }
+        for name in idents {
+            if name == var {
+                continue;
+            }
+            if let Some(sym) = self.symbols.get(&name) {
+                if let SymbolKind::Snapshot(core) = &sym.kind {
+                    for p in &core.pos {
+                        if let Some(dk) = &p.doc_key {
+                            push_const_doc(&mut const_docs, &mut doc_seen, dk.clone());
+                        }
+                    }
+                }
+            } else if let Some(dk) = self.data().resolve_title(&name) {
+                push_const_doc(&mut const_docs, &mut doc_seen, dk);
+            }
+        }
+
         for dk in &const_docs {
-            if seeds.len() >= const_cap {
+            if seeds.len() >= max_seeds {
                 break;
             }
             self.push_doc_seed_url(dk, max_seeds, &mut seeds, &mut seen);
-        }
-        if let SolveKind::System(sys) = kind {
-            if let Some(h) = &sys.horizon {
-                let h_docs: Vec<String> = match self.eval_ast(h) {
-                    Ok(Value::Crystal(c)) => {
-                        let mut docs: Vec<String> =
-                            c.witnesses.iter().map(|w| w.doc_key.clone()).collect();
-                        for p in &c.core.pos {
-                            if let Some(dk) = &p.doc_key {
-                                docs.push(dk.clone());
-                            }
-                        }
-                        docs
-                    }
-                    _ => Vec::new(),
-                };
-                for dk in h_docs {
-                    if seeds.len() >= const_cap {
-                        break;
-                    }
-                    self.push_doc_seed_url(&dk, max_seeds, &mut seeds, &mut seen);
-                }
-            }
         }
         if seeds.is_empty() {
             return Err(GlasError::msg(
@@ -2082,6 +2193,7 @@ impl Engine {
             move_history: &self.move_history,
             map_clusters: &self.map_clusters,
             const_docs: None,
+            horizon_cache: None,
             locals: HashMap::new(),
             call_depth: 0,
         }
@@ -4522,12 +4634,19 @@ impl Engine {
                 {
                     progress_visible.store(true, Ordering::Relaxed);
                     let mut err = io::stderr();
-                    let _ = write!(err, "\r\x1b[2Kchecking [{}/{}]...", done_now, scanned);
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2Kchecking [{}/{}]... · {}",
+                        done_now,
+                        scanned,
+                        format_elapsed_short(start.elapsed())
+                    );
                     let _ = err.flush();
                 }
             }
         };
         let results: Vec<(usize, EveryItem, bool)> = {
+            let horizon_cache = algebra::HorizonCache::new();
             let base = EvalCtx {
                 data: &data,
                 law: self.law,
@@ -4541,6 +4660,7 @@ impl Engine {
                 move_history: &self.move_history,
                 map_clusters: &self.map_clusters,
                 const_docs: Some(&const_docs),
+                horizon_cache: Some(&horizon_cache),
                 locals: HashMap::new(),
                 call_depth: 0,
             };
@@ -4721,13 +4841,20 @@ impl Engine {
                 {
                     progress_visible.store(true, Ordering::Relaxed);
                     let mut err = io::stderr();
-                    let _ = write!(err, "\r\x1b[2Ksolving [{}/{}]...", done_now, scanned);
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2Ksolving [{}/{}]... · {}",
+                        done_now,
+                        scanned,
+                        format_elapsed_short(start.elapsed())
+                    );
                     let _ = err.flush();
                 }
             }
         };
 
         let solutions: Vec<SolveSolution> = {
+            let horizon_cache = algebra::HorizonCache::new();
             let base = EvalCtx {
                 data: &data,
                 law: self.law,
@@ -4741,6 +4868,7 @@ impl Engine {
                 move_history: &self.move_history,
                 map_clusters: &self.map_clusters,
                 const_docs: Some(&const_docs),
+                horizon_cache: Some(&horizon_cache),
                 locals: HashMap::new(),
                 call_depth: 0,
             };
@@ -4995,14 +5123,17 @@ impl Engine {
                     let mut err = io::stderr();
                     let _ = write!(
                         err,
-                        "\r\x1b[2Ksolving [{}/{}]...",
-                        done_now, scanned
+                        "\r\x1b[2Ksolving [{}/{}]... · {}",
+                        done_now,
+                        scanned,
+                        format_elapsed_short(start.elapsed())
                     );
                     let _ = err.flush();
                 }
             }
         };
         let solutions: Vec<SolveSolution> = {
+            let horizon_cache = algebra::HorizonCache::new();
             let base = EvalCtx {
                 data: &data,
                 law: self.law,
@@ -5016,6 +5147,7 @@ impl Engine {
                 move_history: &self.move_history,
                 map_clusters: &self.map_clusters,
                 const_docs: Some(&const_docs),
+                horizon_cache: Some(&horizon_cache),
                 locals: HashMap::new(),
                 call_depth: 0,
             };
@@ -5515,11 +5647,12 @@ fn eval_binary(ctx: &EvalCtx<'_>, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<V
             let l = eval_expr(ctx, lhs)?;
             let rc = expect_crystal(eval_expr(ctx, rhs)?, ":: right side")?;
             match l {
-                Value::Rotor(rotor) => algebra::shuffle_value(
+                Value::Rotor(rotor) => algebra::shuffle_value_with_cache(
                     ctx.data,
                     &Value::Crystal(rc),
                     &Value::Rotor(rotor),
                     ctx.law,
+                    ctx.horizon_cache,
                 ),
                 _ => Err(GlasError::msg(
                     "`::` expects a rotor (A : B) on the left and a crystal C on the right",
@@ -5572,7 +5705,7 @@ fn eval_binary(ctx: &EvalCtx<'_>, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<V
             }
             let l = eval_expr(ctx, lhs)?;
             let r = eval_expr(ctx, rhs)?;
-            algebra::shuffle_value(ctx.data, &l, &r, ctx.law)
+            algebra::shuffle_value_with_cache(ctx.data, &l, &r, ctx.law, ctx.horizon_cache)
         }
         BinOp::Add | BinOp::Sub | BinOp::And => {
             let l = expect_crystal(eval_expr(ctx, lhs)?, op.symbol())?;

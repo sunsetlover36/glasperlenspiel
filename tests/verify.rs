@@ -4791,6 +4791,56 @@ fn crawl_jev_rejected_hub_still_traverses_gold_child_links() {
 }
 
 #[test]
+fn crawl_redirect_duplicates_in_batch_are_rejected_not_suffixed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("crawl.jsonl");
+    let rejected_path = tmp.path().join("crawl.rejected.jsonl");
+    let mut opts = crawl_opts(out.clone());
+    opts.rejected_out = Some(rejected_path.clone());
+    opts.depth = 0;
+    let body = crawl_html_doc(
+        "Carl Wolmar Jakob von Uexkull",
+        &[crawl_long_para("Redirected biography body.", 170)],
+        &[],
+    );
+    let fetcher = CrawlFakeFetcher::new(vec![
+        (
+            "https://en.wikipedia.org/wiki/Uexkuell_redirect",
+            200,
+            "text/html",
+            "https://en.wikipedia.org/wiki/Carl_Wolmar_Jakob_von_Uexkuell",
+            body.clone(),
+        ),
+        (
+            "https://en.wikipedia.org/wiki/Uexkuell_alt",
+            200,
+            "text/html",
+            "https://en.wikipedia.org/wiki/Carl_Wolmar_Jakob_von_Uexkuell",
+            body,
+        ),
+    ]);
+    let seeds = vec![
+        "https://en.wikipedia.org/wiki/Uexkuell_redirect".to_string(),
+        "https://en.wikipedia.org/wiki/Uexkuell_alt".to_string(),
+    ];
+    let summary = crawl::crawl_urls_with_fetcher(&seeds, &opts, &fetcher, None).unwrap();
+    assert_eq!(summary.kept_docs, 1, "redirect duplicates must not double-ingest");
+    let clean = std::fs::read_to_string(&out).unwrap();
+    let rows: Vec<serde_json::Value> = clean
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["doc_key"], "carl_wolmar_jakob_von_uexkull");
+    let rejected = std::fs::read_to_string(&rejected_path).unwrap();
+    assert!(
+        rejected.contains("\"reason\":\"duplicate_in_batch\""),
+        "duplicate redirect should be recorded as duplicate_in_batch: {}",
+        rejected
+    );
+}
+
+#[test]
 fn crawl_output_roundtrips_through_ingest_link_graph() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("crawl.jsonl");
@@ -7657,6 +7707,12 @@ fn solve_crawl_planted_web_solution_ranks_web_and_respects_no_ingest() {
                 false,
             )
             .unwrap();
+        let no_ingest_flat = lines.join("\n");
+        assert!(
+            !no_ingest_flat.contains("inspect rejected to list"),
+            "--no-ingest must not advertise an interactive inspect prompt: {}",
+            no_ingest_flat
+        );
         let solve_block: Vec<String> = lines
             .iter()
             .take_while(|l| !l.contains("[solve seeds]") && !l.contains("staged"))
@@ -7717,6 +7773,11 @@ fn solve_crawl_planted_web_solution_ranks_web_and_respects_no_ingest() {
         assert!(
             ingested.contains("hot-reloaded"),
             "expected hot reload output: {}",
+            ingested
+        );
+        assert!(
+            !ingested.contains("inspect rejected to list"),
+            "-y must not advertise an interactive inspect prompt: {}",
             ingested
         );
         assert_eq!(session.engine.data().len(), base_len + 1);
@@ -7951,4 +8012,200 @@ fn add_is_local_only_and_crawl_is_web_only() {
             err
         );
     });
+}
+
+#[test]
+fn horizon_cache_matches_uncached_shuffle_and_reuses_entries() {
+    let (_tmp, dir) = build_general();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data();
+    for mode in [LawMode::Glas, LawMode::Naive] {
+        let cache = algebra::HorizonCache::new();
+        assert!(cache.is_empty());
+        let b = algebra::doc_crystal(data, "bridge_abcd_1", mode);
+        let mut lens_b = b.clone();
+        lens_b.from_lens = true;
+        lens_b.override_scores =
+            Some((0..data.len()).map(|i| ((i * 37) % 101) as f32 / 100.0).collect());
+
+        for b_crystal in [&b, &lens_b] {
+            for a_doc in ["alpha_1", "beta_1", "bridge_ab"] {
+                let a = algebra::doc_crystal(data, a_doc, mode);
+                let expected = algebra::shuffle_crystal(data, &a, b_crystal, mode);
+                let got = algebra::shuffle_crystal_with_cache(
+                    data,
+                    &a,
+                    b_crystal,
+                    mode,
+                    Some(&cache),
+                );
+                assert_eq!(
+                    expected.outcome, got.outcome,
+                    "outcome mismatch mode={:?} a={}",
+                    mode, a_doc
+                );
+                assert_eq!(
+                    expected.max_score.to_bits(),
+                    got.max_score.to_bits(),
+                    "max_score mismatch mode={:?} a={}",
+                    mode,
+                    a_doc
+                );
+                let ew: Vec<(usize, &str, u32)> = expected
+                    .witnesses
+                    .iter()
+                    .map(|w| (w.bead_id, w.doc_key.as_str(), w.score.to_bits()))
+                    .collect();
+                let gw: Vec<(usize, &str, u32)> = got
+                    .witnesses
+                    .iter()
+                    .map(|w| (w.bead_id, w.doc_key.as_str(), w.score.to_bits()))
+                    .collect();
+                assert_eq!(ew, gw, "witness mismatch mode={:?} a={}", mode, a_doc);
+                assert_eq!(expected.core.pos.len(), got.core.pos.len());
+                for (x, y) in expected.core.pos.iter().zip(got.core.pos.iter()) {
+                    assert_eq!(x.doc_key, y.doc_key);
+                    assert_eq!(x.weight.to_bits(), y.weight.to_bits());
+                    assert_eq!(x.vec.len(), y.vec.len());
+                }
+            }
+        }
+        let entries_before = cache.len();
+        assert!(
+            (1..=2).contains(&entries_before),
+            "expected one cached horizon per distinct B, got {}",
+            entries_before
+        );
+        let a2 = algebra::doc_crystal(data, "alpha_1", mode);
+        let _ = algebra::shuffle_crystal_with_cache(data, &a2, &b, mode, Some(&cache));
+        assert_eq!(
+            cache.len(),
+            entries_before,
+            "repeated candidate with same B must reuse the cached horizon"
+        );
+    }
+}
+
+#[test]
+fn elapsed_formatter_formats_seconds_and_minutes() {
+    use std::time::Duration;
+    assert_eq!(
+        glas::engine::format_elapsed_short(Duration::from_millis(300)),
+        "0.3s"
+    );
+    assert_eq!(
+        glas::engine::format_elapsed_short(Duration::from_millis(12_345)),
+        "12.3s"
+    );
+    assert_eq!(
+        glas::engine::format_elapsed_short(Duration::from_secs(75)),
+        "1m15s"
+    );
+    assert_eq!(
+        glas::engine::format_elapsed_short(Duration::from_secs(125)),
+        "2m05s"
+    );
+}
+
+#[test]
+fn solve_web_seeds_round_robins_solutions_and_ignores_negated_symbols() {
+    use glas::algebra::{CrystalCore, Outcome, ScoredBead};
+    use glas::engine::{SolveReport, SolveSolution};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let docs = [
+        ("me_doc", "Me Doc"),
+        ("s1a", "S1A"),
+        ("s1b", "S1B"),
+        ("s1c", "S1C"),
+        ("s1d", "S1D"),
+        ("s2", "S2"),
+        ("s3", "S3"),
+        ("s4", "S4"),
+        ("target", "Target"),
+    ];
+    for (i, (dk, title)) in docs.iter().enumerate() {
+        add_doc(&mut items, dk, title, None, vec![unit(i % dim())]);
+        for item in items.iter_mut().rev().take(1) {
+            item.source_url = format!("https://example.com/{}", dk);
+        }
+    }
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let engine = Engine::open(&dir).unwrap();
+    let mut session = Session::new(engine);
+    session.handle_line("let me", false).unwrap();
+    session.handle_line("me += @\"Me Doc\"", false).unwrap();
+
+    let mk = |keys: &[&str]| {
+        let witnesses = keys
+            .iter()
+            .map(|k| ScoredBead {
+                bead_id: 0,
+                doc_key: (*k).to_string(),
+                title: (*k).to_string(),
+                year: None,
+                section: "Lead".to_string(),
+                score: 0.9,
+                snippet: String::new(),
+            })
+            .collect();
+        Value::Crystal(Crystal {
+            core: CrystalCore::default(),
+            witnesses,
+            outcome: Outcome::Unnamed {
+                fit: 0.9,
+                coherence: 0.5,
+            },
+            max_score: 0.9,
+            override_scores: None,
+            peek: Vec::new(),
+            is_probe: false,
+            from_lens: false,
+        })
+    };
+    let sol = |label: &str, keys: &[&str]| SolveSolution {
+        label: label.to_string(),
+        score: 0.9,
+        value: mk(keys),
+        alias_doc: None,
+        web_url: None,
+    };
+    let report = SolveReport {
+        kind: "system".to_string(),
+        equation: String::new(),
+        var: "x".to_string(),
+        solutions: vec![
+            sol("s1", &["s1a", "s1b", "s1c", "s1d"]),
+            sol("s2", &["s2"]),
+            sol("s3", &["s3"]),
+            sol("s4", &["s4"]),
+        ],
+        winner: mk(&["s1a"]),
+        scanned: 4,
+        lens_coverage: None,
+    };
+    let stmt = glas::parser::parse_statement(
+        "solve x { x = @\"Target\"; x !in me }",
+    )
+    .unwrap();
+    let seeds = session
+        .engine
+        .solve_web_seeds(&stmt, Some(&report), 6)
+        .unwrap();
+    assert!(seeds.iter().any(|s| s.contains("/s2")), "missing s2: {:?}", seeds);
+    assert!(seeds.iter().any(|s| s.contains("/s3")), "missing s3: {:?}", seeds);
+    assert!(seeds.iter().any(|s| s.contains("/s4")), "missing s4: {:?}", seeds);
+    assert!(seeds.iter().any(|s| s.contains("/s1a")), "missing s1a: {:?}", seeds);
+    assert!(
+        seeds.iter().any(|s| s.contains("/target")),
+        "explicit positive constant target missing: {:?}",
+        seeds
+    );
+    assert!(
+        !seeds.iter().any(|s| s.contains("/me_doc")),
+        "negated symbol me must not leak into seeds: {:?}",
+        seeds
+    );
 }

@@ -327,11 +327,17 @@ impl CrawlProgress {
             let stop = Arc::clone(&stop);
             Some(thread::spawn(move || {
                 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let started = std::time::Instant::now();
                 let mut frame = 0usize;
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(line) = state.lock() {
                         if !line.is_empty() {
-                            eprint!("\r\x1b[2K{} {}", FRAMES[frame % FRAMES.len()], *line);
+                            eprint!(
+                                "\r\x1b[2K{} {} · {}",
+                                FRAMES[frame % FRAMES.len()],
+                                *line,
+                                crate::engine::format_elapsed_short(started.elapsed())
+                            );
                             let _ = io::stderr().flush();
                         }
                     }
@@ -784,6 +790,7 @@ pub fn crawl_urls_with_fetcher(
     let mut rejected: Vec<RejectedItem> = Vec::new();
     let mut docs: Vec<CrawledDoc> = Vec::new();
     let mut used_doc_keys: HashSet<String> = HashSet::new();
+    let mut used_source_urls: HashSet<String> = HashSet::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut pages_fetched = 0usize;
@@ -999,6 +1006,21 @@ pub fn crawl_urls_with_fetcher(
             None
         };
 
+        // Redirects can make two distinct queued URLs resolve to the same
+        // canonical source URL (e.g. Wikipedia redirects). Reject the duplicate
+        // instead of minting a `_2` doc_key and staging the same page twice.
+        if existing_skip_reason.is_none() && used_source_urls.contains(&source_url) {
+            rejected.push(RejectedItem {
+                doc_key: base_key,
+                title,
+                reason: "duplicate_in_batch".to_string(),
+                jev_score: None,
+                full_text: extracted.full_text,
+                source_url,
+            });
+            continue;
+        }
+
         let mut doc_key = base_key.clone();
         let mut suffix = 2usize;
         while used_doc_keys.contains(&doc_key.to_lowercase()) {
@@ -1128,6 +1150,8 @@ pub fn crawl_urls_with_fetcher(
         }
 
         used_doc_keys.insert(doc_key.to_lowercase());
+        used_source_urls.insert(source_url.clone());
+        seen_urls.insert(source_url.clone());
         let anchors = extracted.anchors;
         let steer_score = steer_scores_by_url.get(&source_url).copied();
         docs.push(CrawledDoc {

@@ -355,6 +355,26 @@ pub fn collect_doc_refs(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// Collect ephemeral cluster references (`^N`).
+pub fn collect_cluster_refs(expr: &Expr, out: &mut Vec<usize>) {
+    match expr {
+        Expr::ClusterRef(k) => out.push(*k),
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_cluster_refs(a, out);
+            }
+        }
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            collect_cluster_refs(e, out)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_cluster_refs(lhs, out);
+            collect_cluster_refs(rhs, out);
+        }
+        _ => {}
+    }
+}
+
 /// Collect arbitrary text literals (`"..."`).
 pub fn collect_text_literals(expr: &Expr, out: &mut Vec<String>) {
     match expr {

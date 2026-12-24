@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -2338,6 +2339,294 @@ pub fn harmonic(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -
     materialize(data, &core, mode, Some(&scores), false)
 }
 
+/// Per-solve cache of corpus-wide ranking tables for `A >> B` horizons.
+/// Keyed by the exact content of B (core, witnesses, lens overrides, law mode)
+/// so every solve candidate that evaluates the same constant `B` scans the
+/// 90k-bead corpus once instead of once per candidate.
+#[derive(Default)]
+pub struct HorizonCache {
+    entries: Mutex<HashMap<u64, Arc<CachedHorizon>>>,
+}
+
+struct CachedHorizon {
+    /// `(rank score, bead_id)` sorted by score desc then bead id asc. Only
+    /// B-intrinsic filters (unreferenced notes, `B.core.year`) are applied;
+    /// per-candidate `exclude_docs` are filtered when the horizon is built.
+    ranked: Vec<(f32, usize)>,
+    /// `score_crystal_centered_mode(b, data, id, mode, Some(prep_b))` for
+    /// every bead (empty in `LawMode::Naive`, where the loop uses a centroid).
+    inner: Vec<f32>,
+}
+
+impl HorizonCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get_or_build(
+        &self,
+        data: &CartridgeData,
+        b: &Crystal,
+        mode: LawMode,
+    ) -> Arc<CachedHorizon> {
+        let key = crystal_cache_fingerprint(b, mode);
+        if let Ok(map) = self.entries.lock() {
+            if let Some(found) = map.get(&key) {
+                return Arc::clone(found);
+            }
+        }
+        let built = Arc::new(build_cached_horizon(data, b, mode));
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(key, Arc::clone(&built));
+        }
+        built
+    }
+}
+
+#[inline]
+fn hc_fold(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    *h = h.rotate_left(27);
+}
+
+fn hc_bytes(h: &mut u64, bytes: &[u8]) {
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let mut chunk = [0u8; 8];
+        chunk.copy_from_slice(&bytes[i..i + 8]);
+        hc_fold(h, u64::from_le_bytes(chunk));
+        i += 8;
+    }
+    let mut tail: u64 = bytes.len() as u64;
+    while i < bytes.len() {
+        tail = tail.wrapping_mul(257).wrapping_add(bytes[i] as u64);
+        i += 1;
+    }
+    hc_fold(h, tail);
+}
+
+fn hc_f32_slice(h: &mut u64, vals: &[f32]) {
+    hc_fold(h, vals.len() as u64);
+    for &v in vals {
+        let bits = if v.is_nan() { f32::NAN.to_bits() } else { v.to_bits() };
+        hc_fold(h, bits as u64);
+    }
+}
+
+fn hc_weighted_vecs(h: &mut u64, list: &[WeightedVec]) {
+    hc_fold(h, list.len() as u64);
+    for w in list {
+        let wbits = if w.weight.is_nan() {
+            f32::NAN.to_bits()
+        } else {
+            w.weight.to_bits()
+        };
+        hc_fold(h, wbits as u64);
+        match &w.doc_key {
+            Some(dk) => {
+                hc_fold(h, 1);
+                hc_bytes(h, dk.as_bytes());
+            }
+            None => hc_fold(h, 0),
+        }
+        hc_f32_slice(h, &w.vec);
+    }
+}
+
+fn hc_core(h: &mut u64, core: &CrystalCore) {
+    hc_weighted_vecs(h, &core.pos);
+    hc_weighted_vecs(h, &core.neg);
+    hc_weighted_vecs(h, &core.guard);
+    hc_fold(h, core.excluded_docs.len() as u64);
+    for dk in &core.excluded_docs {
+        hc_bytes(h, dk.as_bytes());
+        hc_fold(h, 0xff);
+    }
+    match core.year {
+        None => hc_fold(h, 0xdead_beef),
+        Some((lo, hi)) => {
+            hc_fold(h, 1);
+            hc_fold(h, lo as i64 as u64);
+            hc_fold(h, hi as i64 as u64);
+        }
+    }
+    let sbits = if core.outer_scale.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        core.outer_scale.to_bits()
+    };
+    hc_fold(h, sbits as u64);
+    hc_fold(h, core.sum_operands.len() as u64);
+    for op in &core.sum_operands {
+        hc_core(h, op);
+    }
+}
+
+fn crystal_cache_fingerprint(b: &Crystal, mode: LawMode) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    hc_fold(
+        &mut h,
+        match mode {
+            LawMode::Glas => 1,
+            LawMode::Naive => 2,
+        },
+    );
+    hc_core(&mut h, &b.core);
+    hc_fold(&mut h, b.from_lens as u64);
+    match &b.override_scores {
+        None => hc_fold(&mut h, 0),
+        Some(ov) => {
+            hc_fold(&mut h, 1);
+            hc_f32_slice(&mut h, ov);
+        }
+    }
+    hc_fold(&mut h, b.witnesses.len() as u64);
+    for w in &b.witnesses {
+        hc_fold(&mut h, w.bead_id as u64);
+        hc_bytes(&mut h, w.doc_key.as_bytes());
+    }
+    h
+}
+
+fn build_cached_horizon(data: &CartridgeData, b: &Crystal, mode: LawMode) -> CachedHorizon {
+    let n = data.len();
+    let prep_b = if mode == LawMode::Glas {
+        Some(PreparedCenteredCore::new(&b.core, &data.corpus_mean))
+    } else {
+        None
+    };
+    let centroid = if mode == LawMode::Naive {
+        crystal_centroid(&b.core)
+    } else {
+        None
+    };
+    let mut ranked: Vec<(f32, usize)> = Vec::with_capacity(n);
+    let mut inner: Vec<f32> = if mode == LawMode::Glas {
+        vec![0.0; n]
+    } else {
+        Vec::new()
+    };
+    for i in 0..n {
+        // Geometry score once; both ranking (`score_crystal_prepared_all`) and
+        // the inner loop (`score_crystal_centered_mode`) share it unless a
+        // lens override score applies.
+        let geo = match mode {
+            LawMode::Glas => prep_b
+                .as_ref()
+                .map(|p| p.score(data.centered_vector(i)))
+                .unwrap_or_else(|| score_bead_centered(data, i, &b.core)),
+            LawMode::Naive => centroid
+                .as_ref()
+                .map(|cen| dot(data.vector(i), cen).max(0.0))
+                .unwrap_or(0.0),
+        };
+        let rank_raw = match &b.override_scores {
+            Some(ov) => raw_override_probability(ov, i),
+            None => geo,
+        };
+        let rank_score = apply_lens_outer_scale(b, rank_raw);
+        if mode == LawMode::Glas {
+            let inner_raw = if b.from_lens {
+                match &b.override_scores {
+                    Some(ov) => raw_override_probability(ov, i),
+                    None => geo,
+                }
+            } else {
+                geo
+            };
+            inner[i] = apply_lens_outer_scale(b, inner_raw);
+        }
+        let bead = &data.beads[i];
+        if is_unreferenced_note(bead, &b.core) {
+            continue;
+        }
+        if let Some((lo, hi)) = b.core.year {
+            match bead.year {
+                Some(y) if y >= lo && y <= hi => {}
+                _ => continue,
+            }
+        }
+        ranked.push((rank_score, i));
+    }
+    ranked.sort_unstable_by(|x, y| {
+        y.0.partial_cmp(&x.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| x.1.cmp(&y.1))
+    });
+    CachedHorizon { ranked, inner }
+}
+
+fn horizon_beads_from_cache(
+    data: &CartridgeData,
+    b: &Crystal,
+    exclude_docs: &BTreeSet<String>,
+    cached: &CachedHorizon,
+) -> Vec<usize> {
+    let n = data.len();
+    let mut include: Vec<usize> = Vec::with_capacity(HORIZON_LIMIT + 64);
+    let mut top_ids: Vec<usize> = Vec::with_capacity(6);
+    let need_top = b.witnesses.is_empty();
+    for &(_, i) in &cached.ranked {
+        let bead = &data.beads[i];
+        if exclude_docs.contains(&bead.doc_key) {
+            continue;
+        }
+        if include.len() < HORIZON_LIMIT {
+            include.push(i);
+        }
+        if need_top && top_ids.len() < 6 {
+            top_ids.push(i);
+        }
+        if include.len() >= HORIZON_LIMIT && (!need_top || top_ids.len() >= 6) {
+            break;
+        }
+    }
+    let mut link_sources: Vec<usize> = Vec::new();
+    let mut seen_src = HashSet::new();
+    if !b.witnesses.is_empty() {
+        for w in &b.witnesses {
+            for id in data.doc_bead_ids(&w.doc_key) {
+                if seen_src.insert(id) {
+                    link_sources.push(id);
+                }
+            }
+            if seen_src.insert(w.bead_id) {
+                link_sources.push(w.bead_id);
+            }
+        }
+    } else {
+        for id in top_ids {
+            if seen_src.insert(id) {
+                link_sources.push(id);
+            }
+        }
+    }
+    for id in link_sources {
+        for l in data.out_links(id) {
+            if l.to_id < n && !exclude_docs.contains(&data.beads[l.to_id].doc_key) {
+                include.push(l.to_id);
+            }
+        }
+        for l in data.in_links(id) {
+            if l.from_id < n && !exclude_docs.contains(&data.beads[l.from_id].doc_key) {
+                include.push(l.from_id);
+            }
+        }
+    }
+    include.sort_unstable();
+    include.dedup();
+    include
+}
+
 fn horizon_beads(
     data: &CartridgeData,
     b: &Crystal,
@@ -2368,16 +2657,18 @@ fn horizon_beads(
         let s = score_crystal_prepared_all(b, data, i, mode, prep_b.as_ref());
         scored.push((s, i));
     }
-    scored.sort_by(|x, y| {
+    let cmp = |x: &(f32, usize), y: &(f32, usize)| {
         y.0.partial_cmp(&x.0)
             .unwrap_or(Ordering::Equal)
             .then_with(|| x.1.cmp(&y.1))
-    });
-    let mut include: Vec<usize> = scored
-        .iter()
-        .take(HORIZON_LIMIT)
-        .map(|(_, i)| *i)
-        .collect();
+    };
+    let keep = HORIZON_LIMIT.min(scored.len());
+    if scored.len() > keep {
+        scored.select_nth_unstable_by(keep, cmp);
+        scored.truncate(keep);
+    }
+    scored.sort_unstable_by(cmp);
+    let mut include: Vec<usize> = scored.iter().map(|(_, i)| *i).collect();
 
     // 1-hop links of B's witnesses (or top cone beads when B is unnamed/silent).
     let mut link_sources: Vec<usize> = Vec::new();
@@ -2469,6 +2760,16 @@ pub fn shuffle_crystal(
     b: &Crystal,
     mode: LawMode,
 ) -> Crystal {
+    shuffle_crystal_with_cache(data, a, b, mode, None)
+}
+
+pub fn shuffle_crystal_with_cache(
+    data: &CartridgeData,
+    a: &Crystal,
+    b: &Crystal,
+    mode: LawMode,
+    cache: Option<&HorizonCache>,
+) -> Crystal {
     let n = data.len();
     let mut exclude = BTreeSet::new();
     for d in crystal_doc_keys(a) {
@@ -2484,13 +2785,23 @@ pub fn shuffle_crystal(
     core.excluded_docs = BTreeSet::new();
     core.year = a.core.year.or(b.core.year);
 
+    let cached = cache.map(|c| c.get_or_build(data, b, mode));
+    let horizon = match &cached {
+        Some(c) => horizon_beads_from_cache(data, b, &exclude, c),
+        None => horizon_beads(data, b, &exclude, mode),
+    };
+    let prep_b = if cached.is_none() && mode == LawMode::Glas {
+        Some(PreparedCenteredCore::new(&b.core, &data.corpus_mean))
+    } else {
+        None
+    };
+
     match mode {
         LawMode::Naive => {
             let a_cent = match crystal_centroid(&a.core) {
                 Some(c) => c,
                 None => return empty_crystal(data, mode),
             };
-            let horizon = horizon_beads(data, b, &exclude, mode);
             for i in horizon {
                 let bead = &data.beads[i];
                 if exclude.contains(&bead.doc_key) {
@@ -2502,14 +2813,16 @@ pub fn shuffle_crystal(
         }
         LawMode::Glas => {
             let prep_a = PreparedCenteredCore::new(&a.core, &data.corpus_mean);
-            let prep_b = PreparedCenteredCore::new(&b.core, &data.corpus_mean);
-            let horizon = horizon_beads(data, b, &exclude, mode);
             for i in horizon {
                 let bead = &data.beads[i];
                 if exclude.contains(&bead.doc_key) {
                     continue;
                 }
-                let rb = score_crystal_centered_mode(b, data, i, mode, Some(&prep_b)).max(0.0);
+                let rb = match &cached {
+                    Some(c) => c.inner[i],
+                    None => score_crystal_centered_mode(b, data, i, mode, prep_b.as_ref()),
+                }
+                .max(0.0);
                 let ra = score_crystal_centered_mode(a, data, i, mode, Some(&prep_a)).max(0.0);
                 if rb > TAU_MIN && ra > TAU_MIN {
                     scores[i] = 2.0 * ra * rb / (ra + rb);
@@ -2635,9 +2948,19 @@ pub fn shuffle_value(
     rhs: &Value,
     mode: LawMode,
 ) -> Result<Value> {
+    shuffle_value_with_cache(data, lhs, rhs, mode, None)
+}
+
+pub fn shuffle_value_with_cache(
+    data: &CartridgeData,
+    lhs: &Value,
+    rhs: &Value,
+    mode: LawMode,
+    cache: Option<&HorizonCache>,
+) -> Result<Value> {
     match (lhs, rhs) {
         (Value::Crystal(a), Value::Crystal(b)) => {
-            Ok(Value::Crystal(shuffle_crystal(data, a, b, mode)))
+            Ok(Value::Crystal(shuffle_crystal_with_cache(data, a, b, mode, cache)))
         }
         (Value::Crystal(c), Value::Rotor(r)) => {
             Ok(Value::Crystal(shuffle_rotor(data, c, r, mode)))

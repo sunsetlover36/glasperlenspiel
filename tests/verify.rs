@@ -5467,8 +5467,8 @@ fn inspect_groups_multiple_chunks_into_one_document_line() {
     ];
     let lines = glas::repl::format_kept_inspect_lines(&rows);
     assert_eq!(lines.len(), 2, "one line per doc_key: {:?}", lines);
-    assert_eq!(lines[0], "  keep  Gwern Essay  (gwern) · 3 chunk(s)");
-    assert_eq!(lines[1], "  keep  Other Doc  (other) · 1 chunk(s)");
+    assert_eq!(lines[0], "  keep  Gwern Essay");
+    assert_eq!(lines[1], "  keep  Other Doc");
 
     let tmp = tempfile::tempdir().unwrap();
     let staged = tmp.path().join("staged.jsonl");
@@ -6297,11 +6297,31 @@ fn inspect_items_are_numbered_and_show_openable_urls() {
 
     let lines = glas::repl::format_inspect_lines(&items).join("\n");
     assert!(lines.contains("K1  keep  Alpha Essay"), "{}", lines);
-    assert!(lines.contains("https://example.com/alpha"), "{}", lines);
+    assert!(!lines.contains("https://example.com/alpha"), "{}", lines);
+    assert!(!lines.contains("chunk(s)"), "{}", lines);
     assert!(lines.contains("K2  keep  Beta Essay"), "{}", lines);
     assert!(lines.contains("R1  reject  Gamma Junk"), "{}", lines);
     assert!(lines.contains("jev=0.123"), "{}", lines);
-    assert!(lines.contains("https://example.com/gamma"), "{}", lines);
+    assert!(!lines.contains("https://example.com/gamma"), "{}", lines);
+
+    let kept_view = glas::repl::format_inspect_view(&items, "kept").join("\n");
+    assert!(
+        kept_view.contains("2 kept doc(s) · 1 rejected hidden"),
+        "{}",
+        kept_view
+    );
+    assert!(kept_view.contains("K1  keep  Alpha Essay"), "{}", kept_view);
+    assert!(!kept_view.contains("R1"), "{}", kept_view);
+
+    let rejected_view = glas::repl::format_inspect_view(&items, "rejected").join("\n");
+    assert!(rejected_view.contains("inspect rejected: 1 item(s)"), "{}", rejected_view);
+    assert!(rejected_view.contains("R1  reject  Gamma Junk"), "{}", rejected_view);
+    assert!(!rejected_view.contains("K1"), "{}", rejected_view);
+
+    let all_view = glas::repl::format_inspect_view(&items, "all").join("\n");
+    assert!(all_view.contains("inspect all: 2 kept doc(s) · 1 rejected item(s)"), "{}", all_view);
+    assert!(all_view.contains("K1  keep  Alpha Essay"), "{}", all_view);
+    assert!(all_view.contains("R1  reject  Gamma Junk"), "{}", all_view);
 
     let detail = glas::repl::inspect_item_detail_lines(&items[2]).join("\n");
     assert!(detail.contains("[R1] reject  Gamma Junk"), "{}", detail);

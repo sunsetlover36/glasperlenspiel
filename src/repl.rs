@@ -365,9 +365,7 @@ pub fn parse_lens_command(arg: &str) -> Result<ParsedLensCommand> {
 pub fn format_kept_inspect_lines(rows: &[serde_json::Value]) -> Vec<String> {
     crawl::group_kept_rows(rows)
         .into_iter()
-        .map(|(doc_key, title, chunks)| {
-            format!("  keep  {}  ({}) · {} chunk(s)", title, doc_key, chunks)
-        })
+        .map(|(_doc_key, title, _chunks)| format!("  keep  {}", title))
         .collect()
 }
 
@@ -690,20 +688,43 @@ fn parse_kept_id_number(token: &str) -> Option<usize> {
     }
 }
 
+/// Format a compact inspect view. `mode` is `kept` (default), `rejected`, or `all`.
+pub fn format_inspect_view(items: &[InspectItem], mode: &str) -> Vec<String> {
+    let kept_count = items.iter().filter(|it| it.kept).count();
+    let rejected_count = items.len().saturating_sub(kept_count);
+    let (header, selected): (String, Vec<InspectItem>) = match mode {
+        "rejected" => (
+            format!("inspect rejected: {} item(s)", rejected_count),
+            items.iter().filter(|it| !it.kept).cloned().collect(),
+        ),
+        "all" => (
+            format!(
+                "inspect all: {} kept doc(s) · {} rejected item(s)",
+                kept_count, rejected_count
+            ),
+            items.to_vec(),
+        ),
+        _ => (
+            format!(
+                "inspect: {} kept doc(s) · {} rejected hidden (inspect rejected to list)",
+                kept_count, rejected_count
+            ),
+            items.iter().filter(|it| it.kept).cloned().collect(),
+        ),
+    };
+    let mut out = vec![header];
+    out.extend(format_inspect_lines(&selected));
+    out
+}
+
+/// Compact one-line-per-item view: title + reason/score for rejected; no URLs,
+/// slugs, or chunk counts.
 pub fn format_inspect_lines(items: &[InspectItem]) -> Vec<String> {
     items
         .iter()
         .map(|item| {
-            let url = if item.source_url.is_empty() {
-                String::new()
-            } else {
-                format!("  {}", item.source_url)
-            };
             if item.kept {
-                format!(
-                    "  {}  keep  {}  ({}) · {} chunk(s){}",
-                    item.id, item.title, item.doc_key, item.chunks, url
-                )
+                format!("  {}  keep  {}", item.id, item.title)
             } else {
                 let reason = item.reason.as_deref().unwrap_or("?");
                 let score = item
@@ -711,8 +732,8 @@ pub fn format_inspect_lines(items: &[InspectItem]) -> Vec<String> {
                     .map(|s| format!(" jev={:.3}", s))
                     .unwrap_or_default();
                 format!(
-                    "  {}  reject  {}  ({}{}){}",
-                    item.id, item.title, reason, score, url
+                    "  {}  reject  {}  ({}{})",
+                    item.id, item.title, reason, score
                 )
             }
         })
@@ -2440,12 +2461,13 @@ impl Session {
         let keep_rows = crawl::parse_rejected_rows(&out_path).unwrap_or_default();
         let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
         let inspect_items = build_inspect_items(&keep_rows, &rejected_rows);
-        let inspect_lines = || -> Vec<String> {
-            let mut out = vec![p.bold(&format!(
-                "inspect: staged {} doc(s) / {} chunk(s)",
-                kept_docs, kept_chunks
-            ))];
-            out.extend(format_inspect_lines(&inspect_items));
+        let inspect_lines = |mode: &str| -> Vec<String> {
+            let view = format_inspect_view(&inspect_items, mode);
+            let mut out = Vec::with_capacity(view.len());
+            if let Some(header) = view.first() {
+                out.push(p.bold(header));
+            }
+            out.extend(view.into_iter().skip(1));
             out
         };
 
@@ -2554,8 +2576,17 @@ impl Session {
                 }
                 "n" | "no" => return Ok(vec![p.dim("cancelled")]),
                 "i" | "inspect" => {
+                    let mode = match rest.to_ascii_lowercase().as_str() {
+                        "" | "kept" | "keep" | "k" => "kept",
+                        "rejected" | "reject" | "r" | "rej" => "rejected",
+                        "all" => "all",
+                        _ => {
+                            println!("usage: inspect [kept|rejected|all]");
+                            continue;
+                        }
+                    };
                     let mut handle = io::stdout().lock();
-                    for l in inspect_lines() {
+                    for l in inspect_lines(mode) {
                         writeln!(handle, "{}", l)?;
                     }
                     handle.flush()?;

@@ -6133,6 +6133,72 @@ fn why_resolves_repeated_underscore_and_prioritizes_named_witness() {
 }
 
 #[test]
+fn why_symbol_summary_lists_all_sources_beyond_first_four() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session
+        .handle_line(
+            "let me = @\"Alpha One\" + @\"Alpha Two\" + @\"Beta One\" + @\"Beta Two\" + @\"Gamma One\" + @\"Delta One\"",
+            false,
+        )
+        .unwrap();
+    session.handle_line("me", false).unwrap();
+    let fake = WhyFakeChat::new("- concise bullet.");
+    session.handle_why_with_chat("me", false, &fake).unwrap();
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(
+        user.contains("Context: symbol `me` (snapshot)"),
+        "symbol summary missing: {}",
+        user
+    );
+    assert!(
+        user.contains("6 source(s)"),
+        "expected all six sources in summary: {}",
+        user
+    );
+    for title in [
+        "Alpha One",
+        "Alpha Two",
+        "Beta One",
+        "Beta Two",
+        "Gamma One",
+        "Delta One",
+    ] {
+        assert!(
+            user.contains(title),
+            "symbol summary should include source `{}`: {}",
+            title,
+            user
+        );
+    }
+}
+
+#[test]
+fn why_underscore_expands_previous_move_symbol_context() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session
+        .handle_line("let me = @\"Alpha One\" + @\"Beta One\"", false)
+        .unwrap();
+    session.handle_line("me", false).unwrap();
+    let fake = WhyFakeChat::new("- concise bullet.");
+    session.handle_why_with_chat("_", false, &fake).unwrap();
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(
+        user.contains("Expanded: _  [= me]"),
+        "underscore should expand to previous move line: {}",
+        user
+    );
+    assert!(
+        user.contains("Context: symbol `me` (snapshot)")
+            && user.contains("Alpha One")
+            && user.contains("Beta One"),
+        "symbol referenced by the previous move must be summarized for :why _: {}",
+        user
+    );
+}
+
+#[test]
 fn rotor_shifted_cosine_prevents_orthogonal_saturation() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("rotor_canon");

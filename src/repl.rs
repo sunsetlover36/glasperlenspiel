@@ -16,7 +16,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor};
 
-use crate::ast::Expr;
+use crate::ast::{Expr, SolveKind, Stmt};
 use crate::algebra::{
     Crystal, LawMode, Outcome, ScoredBead, Value, COHERENCE_MIN, TAU_FLOOR,
 };
@@ -1938,6 +1938,80 @@ fn truncate_words(text: &str, max_words: usize) -> String {
         .join(" ")
 }
 
+fn why_collect_stmt_meta(
+    stmt: &Stmt,
+    idents: &mut Vec<String>,
+    move_refs: &mut Vec<(usize, Option<usize>)>,
+    cluster_refs: &mut Vec<usize>,
+) {
+    let mut nested_underscore = false;
+    match stmt {
+        Stmt::Let { body, .. } => why_collect_meta(
+            body,
+            idents,
+            move_refs,
+            cluster_refs,
+            &mut nested_underscore,
+        ),
+        Stmt::LetStatic { expr, .. } => why_collect_meta(
+            expr,
+            idents,
+            move_refs,
+            cluster_refs,
+            &mut nested_underscore,
+        ),
+        Stmt::Cultivate { rhs, .. } => why_collect_meta(
+            rhs,
+            idents,
+            move_refs,
+            cluster_refs,
+            &mut nested_underscore,
+        ),
+        Stmt::Bridge { a, b } => {
+            why_collect_meta(a, idents, move_refs, cluster_refs, &mut nested_underscore);
+            why_collect_meta(b, idents, move_refs, cluster_refs, &mut nested_underscore);
+        }
+        Stmt::CheckMember { lhs, rhs, .. } => {
+            why_collect_meta(lhs, idents, move_refs, cluster_refs, &mut nested_underscore);
+            why_collect_meta(rhs, idents, move_refs, cluster_refs, &mut nested_underscore);
+        }
+        Stmt::Solve(kind) => match kind {
+            SolveKind::Equation { lhs, rhs } | SolveKind::OpSearch { a: lhs, b: rhs, .. } => {
+                why_collect_meta(lhs, idents, move_refs, cluster_refs, &mut nested_underscore);
+                why_collect_meta(rhs, idents, move_refs, cluster_refs, &mut nested_underscore);
+                if let SolveKind::OpSearch { c, .. } = kind {
+                    why_collect_meta(c, idents, move_refs, cluster_refs, &mut nested_underscore);
+                }
+            }
+            SolveKind::Existence { lhs } => why_collect_meta(
+                lhs,
+                idents,
+                move_refs,
+                cluster_refs,
+                &mut nested_underscore,
+            ),
+            SolveKind::System(sys) => {
+                for e in sys.all_exprs() {
+                    why_collect_meta(e, idents, move_refs, cluster_refs, &mut nested_underscore);
+                }
+            }
+        },
+        Stmt::Every(sys) => {
+            for e in sys.all_exprs() {
+                why_collect_meta(e, idents, move_refs, cluster_refs, &mut nested_underscore);
+            }
+        }
+        Stmt::Expr(expr) => why_collect_meta(
+            expr,
+            idents,
+            move_refs,
+            cluster_refs,
+            &mut nested_underscore,
+        ),
+        Stmt::LetEmpty { .. } => {}
+    }
+}
+
 fn why_collect_meta(
     expr: &Expr,
     idents: &mut Vec<String>,
@@ -1966,6 +2040,74 @@ fn why_collect_meta(
         }
         _ => {}
     }
+}
+
+const WHY_SYMBOL_SOURCE_LIMIT: usize = 16;
+
+#[derive(Debug, Clone)]
+struct WhySourceGroup {
+    title: String,
+    pos: bool,
+    neg: bool,
+    count: usize,
+    max_weight: f32,
+}
+
+fn why_collect_source_groups<I>(items: I) -> Vec<WhySourceGroup>
+where
+    I: IntoIterator<Item = (String, String, i8, f32)>,
+{
+    let mut groups: Vec<WhySourceGroup> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (key, title, polarity, weight) in items {
+        if let Some(&i) = index.get(&key) {
+            let g = &mut groups[i];
+            if polarity >= 0 {
+                g.pos = true;
+            } else {
+                g.neg = true;
+            }
+            g.count += 1;
+            if weight > g.max_weight {
+                g.max_weight = weight;
+            }
+        } else {
+            index.insert(key, groups.len());
+            groups.push(WhySourceGroup {
+                title,
+                pos: polarity >= 0,
+                neg: polarity < 0,
+                count: 1,
+                max_weight: weight,
+            });
+        }
+    }
+    groups
+}
+
+fn why_format_source_groups(groups: &[WhySourceGroup], limit: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for g in groups.iter().take(limit) {
+        let sign = match (g.pos, g.neg) {
+            (true, true) => "+/-",
+            (false, true) => "-",
+            _ => "+",
+        };
+        let mut s = format!("{} \"{}\"", sign, g.title);
+        if g.count > 1 {
+            s.push_str(&format!(" ×{}", g.count));
+        }
+        if (g.max_weight - 1.0).abs() > 1e-3 {
+            s.push_str(&format!(" (w={:.2})", g.max_weight));
+        }
+        parts.push(s);
+    }
+    let mut out = parts.join(", ");
+    let remaining = groups.len().saturating_sub(parts.len());
+    if remaining > 0 {
+        out.push_str(&format!(" (+{} more)", remaining));
+    }
+    out
 }
 
 fn one_line(text: &str) -> String {
@@ -2834,76 +2976,126 @@ impl Session {
     }
 
     fn why_symbol_line(&self, name: &str) -> Option<String> {
-        let sym = self.engine.symbol(name)?;
-        let mut parts: Vec<String> = Vec::new();
-        let kind = match &sym.kind {
-            SymbolKind::PolesOnly => "poles-only",
-            SymbolKind::Snapshot(_) => "snapshot",
-            SymbolKind::Function { live: true, .. } => "live function",
-            SymbolKind::Function { .. } => "function",
-        };
-        if let Some(src) = &sym.source {
-            let compact = one_line(src);
-            if compact.starts_with("snap:") {
-                parts.push("stored snapshot".to_string());
-            } else if compact.chars().count() <= 240 {
-                parts.push(format!("source: {}", compact));
-            } else {
-                parts.push(format!("definition ({} chars)", compact.chars().count()));
-            }
-        }
-        let poles = self.engine.poles_for(name);
-        if !poles.is_empty() {
-            let data = self.engine.data();
-            let mut samples = Vec::new();
-            for p in poles.iter().take(4) {
-                if p.bead_id < data.len() {
-                    let title = &data.bead(p.bead_id).title;
-                    samples.push(format!(
-                        "{} \"{}\" (w={:.2})",
-                        if p.polarity >= 0 { "+" } else { "-" },
-                        title,
-                        p.weight
-                    ));
+        if let Some(sym) = self.engine.symbol(name) {
+            let mut parts: Vec<String> = Vec::new();
+            let kind = match &sym.kind {
+                SymbolKind::PolesOnly => "poles-only".to_string(),
+                SymbolKind::Snapshot(_) => "snapshot".to_string(),
+                SymbolKind::Function { params, live, .. } => {
+                    if *live {
+                        "live function()".to_string()
+                    } else {
+                        format!("function({})", params.join(", "))
+                    }
+                }
+            };
+            if let Some(src) = &sym.source {
+                let compact = one_line(src);
+                if compact.starts_with("snap:") {
+                    parts.push("stored snapshot".to_string());
+                } else if compact.chars().count() <= 240 {
+                    parts.push(format!("source: {}", compact));
+                } else {
+                    parts.push(format!("definition ({} chars)", compact.chars().count()));
                 }
             }
-            parts.push(format!("{} pole(s): {}", poles.len(), samples.join(", ")));
-        } else if let SymbolKind::Snapshot(core) = &sym.kind {
             let data = self.engine.data();
-            let all: Vec<(i8, f32, Option<&str>)> = core
-                .pos
-                .iter()
-                .map(|p| (1, p.weight, p.doc_key.as_deref()))
-                .chain(core.neg.iter().map(|p| (-1, p.weight, p.doc_key.as_deref())))
-                .collect();
-            if !all.is_empty() {
-                let samples: Vec<String> = all
-                    .iter()
-                    .take(4)
-                    .map(|(sign, weight, dk)| {
-                        let title = dk
-                            .and_then(|d| data.centroids.get(d))
-                            .and_then(|c| c.bead_ids.first())
-                            .map(|&id| data.bead(id).title.as_str())
-                            .or(*dk)
-                            .unwrap_or("(anonymous)");
-                        format!(
-                            "{} \"{}\" (w={:.2})",
-                            if *sign >= 0 { "+" } else { "-" },
-                            title,
-                            weight
-                        )
-                    })
-                    .collect();
-                parts.push(format!("{} pole(s): {}", all.len(), samples.join(", ")));
+            let poles = self.engine.poles_for(name);
+            let mut total_poles = 0usize;
+            let groups = if !poles.is_empty() {
+                total_poles = poles.len();
+                let mut items = Vec::new();
+                for (idx, p) in poles.iter().enumerate() {
+                    if p.bead_id < data.len() {
+                        let bead = data.bead(p.bead_id);
+                        let key = if bead.doc_key.is_empty() {
+                            format!("anon:{}", idx)
+                        } else {
+                            format!("doc:{}", bead.doc_key)
+                        };
+                        items.push((key, bead.title.clone(), p.polarity, p.weight));
+                    }
+                }
+                why_collect_source_groups(items)
+            } else if let SymbolKind::Snapshot(core) = &sym.kind {
+                total_poles = core.pos.len() + core.neg.len();
+                let mut items = Vec::new();
+                let mut anon = 0usize;
+                for (polarity, list) in [(1i8, &core.pos), (-1i8, &core.neg)] {
+                    for p in list {
+                        let (key, title) = match &p.doc_key {
+                            Some(dk) => {
+                                let title = data
+                                    .centroids
+                                    .get(dk)
+                                    .and_then(|c| c.bead_ids.first())
+                                    .map(|&id| data.bead(id).title.clone())
+                                    .unwrap_or_else(|| dk.clone());
+                                (format!("doc:{}", dk), title)
+                            }
+                            None => {
+                                anon += 1;
+                                (format!("anon:{}", anon), "(anonymous)".to_string())
+                            }
+                        };
+                        items.push((key, title, polarity, p.weight));
+                    }
+                }
+                why_collect_source_groups(items)
+            } else {
+                Vec::new()
+            };
+            if !groups.is_empty() {
+                parts.push(format!(
+                    "{} source(s), {} pole(s): {}",
+                    groups.len(),
+                    total_poles,
+                    why_format_source_groups(&groups, WHY_SYMBOL_SOURCE_LIMIT)
+                ));
             }
+            if parts.is_empty() {
+                parts.push(kind.to_string());
+            } else {
+                parts.insert(0, kind.to_string());
+            }
+            return Some(format!("symbol `{}` ({}) — {}", name, kind, parts.join("; ")));
         }
-        if parts.is_empty() {
-            parts.push(kind.to_string());
-        } else {
-            parts.insert(0, kind.to_string());
+        if let Some(lens) = self.engine.lens(name) {
+            let data = self.engine.data();
+            let mut best: HashMap<&str, (f32, String)> = HashMap::new();
+            for (i, &p) in lens.scores.iter().enumerate() {
+                if !p.is_finite() || i >= data.len() {
+                    continue;
+                }
+                let bead = data.bead(i);
+                let entry = best
+                    .entry(bead.doc_key.as_str())
+                    .or_insert((p, bead.title.clone()));
+                if p > entry.0 {
+                    entry.0 = p;
+                    entry.1 = bead.title.clone();
+                }
+            }
+            let mut ranked: Vec<(f32, String)> = best.into_values().collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let top: Vec<String> = ranked
+                .iter()
+                .take(8)
+                .map(|(p, t)| format!("\"{}\" ({:.2})", t, p))
+                .collect();
+            let mut detail = format!(
+                "rubric: \"{}\" ({} · coverage {}/{} scored)",
+                one_line(&lens.rubric),
+                lens.model,
+                lens.scored_count(),
+                lens.total_count()
+            );
+            if !top.is_empty() {
+                detail.push_str(&format!("; top: {}", top.join(", ")));
+            }
+            return Some(format!("lens `{}` — {}", name, detail));
         }
-        Some(format!("symbol `{}` ({}) — {}", name, kind, parts.join("; ")))
+        None
     }
 
     fn why_expression_context(
@@ -2925,6 +3117,22 @@ impl Session {
         let latest_line = self.why_latest_move_line();
         let concrete_line = self.why_latest_concrete_move_line();
         let underscore_line = concrete_line.as_ref().or(latest_line.as_ref());
+        if has_underscore {
+            if let Some(line) = underscore_line.as_deref() {
+                if let Ok(prev_expr) = parser::parse_expr_str(line) {
+                    let mut nested_underscore = false;
+                    why_collect_meta(
+                        &prev_expr,
+                        &mut idents,
+                        &mut move_refs,
+                        &mut cluster_refs,
+                        &mut nested_underscore,
+                    );
+                } else if let Ok(stmt) = parser::parse_statement(line) {
+                    why_collect_stmt_meta(&stmt, &mut idents, &mut move_refs, &mut cluster_refs);
+                }
+            }
+        }
         let expanded_expr = if expr_source.trim() == "_" {
             underscore_line
                 .map(|line| format!("{}  [= {}]", expr_source, line))

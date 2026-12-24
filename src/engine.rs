@@ -5475,6 +5475,18 @@ fn eval_symbol(ctx: &EvalCtx<'_>, sym: &SymbolDef) -> Result<Value> {
 }
 
 fn eval_call(ctx: &EvalCtx<'_>, name: &str, args: &[Expr]) -> Result<Value> {
+    if name == "bridge" {
+        if args.len() != 2 {
+            return Err(GlasError::msg(format!(
+                "bridge(A, B) expects 2 arguments, got {}",
+                args.len()
+            )));
+        }
+        let ca = expect_crystal(eval_expr(ctx, &args[0])?, "bridge first argument")?;
+        let cb = expect_crystal(eval_expr(ctx, &args[1])?, "bridge second argument")?;
+        let res = algebra::bridge(ctx.data, &ca, &cb, ctx.law);
+        return Ok(Value::Crystal(res));
+    }
     let sym = ctx
         .symbols
         .get(name)

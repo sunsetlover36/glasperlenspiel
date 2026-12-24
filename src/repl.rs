@@ -1090,7 +1090,7 @@ fn take_add_target_prefix(input: &str) -> Result<(String, String)> {
     }
     if end == 0 {
         return Err(GlasError::msg(
-            "usage: :add <url-or-path> [options] [by <expr>] · :crawl <url-or-expr> [options] [by <expr>]",
+            "usage: :add <local-path> [options] · :crawl <url-or-expr> [options] [by <expr>]",
         ));
     }
     let target = input[..end].trim().to_string();
@@ -1195,7 +1195,7 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         i += 1;
     }
     let target = target.ok_or_else(|| {
-        GlasError::msg("usage: :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q|--quiet] [-v|--verbose] [-y|--yes] [by <expr>]")
+        GlasError::msg("usage: :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q|--quiet] [-v|--verbose] [-y|--yes] · :crawl <url-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [by <expr>]")
     })?;
     if focus.is_some() && by_expr.is_some() {
         return Err(GlasError::msg(
@@ -2874,8 +2874,10 @@ impl Session {
                     "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                     "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                     "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
-                    "     :add <url-or-path-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
-                    "     :crawl <url-or-expr> ... (URL, #1, _, ^1, %4#2, @\"Title\", symbol; hot-reloads after ingest)".into(),
+                    "     :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y]  (local .md/.txt/.jsonl only)".into(),
+                    "     :crawl <url-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
+                    "       :crawl accepts a URL or a glas expression (#1, _, ^1, %4#2, @\"Title\", symbol); hot-reloads after ingest".into(),
+                    "       bridge A, B | bridge(A, B) midpoint between two crystals; both are usable inside larger expressions".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
                     "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
                     "     :solve crawl [--max-pages N] [--depth D] [--no-jev] [--rubric \"...\"] [--min-score F] [-y|--yes] [-n|--no-ingest] <solve-body>".into(),
@@ -3117,18 +3119,35 @@ impl Session {
             || parsed.max_pages.is_some()
             || parsed.focus.is_some()
             || parsed.by_expr.is_some();
-        if !is_url && local_path_exists && crawl_options_present {
-            return Err(GlasError::msg(
-                "URL crawl options (--depth, --max-pages, --focus, by <expr>) cannot be used with a local path",
-            ));
+        match cmd {
+            ":add" => {
+                if is_url {
+                    return Err(GlasError::msg(
+                        ":add ingests local files/dirs only; use :crawl <url-or-expr> for web sources",
+                    ));
+                }
+                if crawl_options_present {
+                    return Err(GlasError::msg(
+                        "--depth, --max-pages, --focus and by <expr> are only valid with :crawl",
+                    ));
+                }
+                if !local_path_exists {
+                    return Err(GlasError::msg(format!(
+                        ":add: no such file or directory '{}' (use :crawl <url-or-expr> for web sources)",
+                        normalized_target
+                    )));
+                }
+            }
+            ":crawl" => {
+                if local_path_exists {
+                    return Err(GlasError::msg(format!(
+                        ":crawl handles web URLs and glas expressions; use :add {} for local files",
+                        normalized_target
+                    )));
+                }
+            }
+            _ => {}
         }
-        if cmd == ":crawl" && local_path_exists {
-            return Err(GlasError::msg(
-                ":crawl requires an http(s) URL or a glas expression (use :add <path> for local files)",
-            ));
-        }
-        let expression_mode =
-            !is_url && !local_path_exists && (cmd == ":crawl" || crawl_options_present);
         let cart_dir = self.engine.cartridge.dir.clone();
         let staging_root = cart_dir.join("staging");
         fs::create_dir_all(&staging_root)?;
@@ -3160,7 +3179,7 @@ impl Session {
         let min_score = parsed.min_score.unwrap_or(0.35);
 
         let mut extra_lines: Vec<String> = Vec::new();
-        let (kept_docs, kept_chunks, rejected_count, top_docs) = if is_url || expression_mode {
+        let (kept_docs, kept_chunks, rejected_count, top_docs) = if cmd == ":crawl" {
             let steer = if let Some(expr) = parsed.by_expr.as_deref() {
                 let crystal = self.engine.eval_steer_crystal(expr)?;
                 Some(crawl::SteerTarget {

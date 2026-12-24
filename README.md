@@ -161,6 +161,11 @@ solve x: (ars - me) {
     x != @"Umberto Eco"
 }
 
+# bridge is both a statement and a first-class expression:
+#   bridge A, B  (alias)   |   bridge(A, B)   (composable)
+let mid = bridge(@"Lenin", @"Communism")
+bridge(^1, ^7) @ 1960..1990
+
 # Universal claim across a horizon (∀): reports holds/refuted and ranks
 # Socratic counterexamples by horizon membership × violation severity.
 every x: Religion { x in "Creator God" }
@@ -190,8 +195,8 @@ Meta-commands do not increment the move counter.
 | `:tree`, `:goto <n>`, `:back` | Inspect and branch the move tree chess-style |
 | `:symbols` | List cultivated personal symbols and Jev lenses |
 | `:lens <name> [@ <seed>] = "<rubric>"` | Score 120 distinct docs via Typesafe Jev, cache `jev_scores`, show coverage & card |
-| `:add <path> [-y]` | Stage local `.md`/`.txt`/`.jsonl`, preview kept/rejected, ingest & hot-reload |
-| `:add <url\|expr>` / `:crawl <url\|expr>` | Crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--rubric`, `--min-score`, `pick`/`show` staging, hot-reload |
+| `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl` (file or dir), preview kept/rejected, ingest & hot-reload. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
+| `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`show`, hot-reload |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
 | `:why [<expr>] ["question"]` | Optional dry OpenRouter explainer: sends up to 4 witnesses (`full_text`) for concise grounded bullets |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
@@ -258,7 +263,7 @@ JEV_API_KEY=... glas crawl https://yesterweb.org/no-to-web3/ \
   --ingest
 ```
 
-Or live inside the REPL without leaving your game:
+Or live inside the REPL without leaving your game (`:crawl` is the single web entry point — `:add` is strictly local files):
 
 ```text
 :crawl https://example.com/essay --max-pages 20 by me - "crypto casino"

@@ -7849,3 +7849,100 @@ fn parse_solve_crawl_args_handles_flags_and_body() {
     let err = glas::repl::parse_solve_crawl_args("").unwrap_err();
     assert!(err.to_string().contains("usage: :solve crawl"));
 }
+
+#[test]
+fn bridge_is_a_composable_expression() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let c_call = eval_crystal(&mut engine, "bridge(alpha_1, beta_1)");
+    engine
+        .execute("bridge alpha_1, beta_1")
+        .expect("bridge statement alias still works");
+    let c_alias = eval_crystal(&mut engine, "_");
+    assert_eq!(c_call.core.pos.len(), c_alias.core.pos.len());
+    assert!(
+        !c_call.core.pos.is_empty(),
+        "bridge should surface midpoint core evidence"
+    );
+    for (a, b) in c_call.core.pos.iter().zip(c_alias.core.pos.iter()) {
+        assert_eq!(a.doc_key, b.doc_key);
+        assert!(a
+            .vec
+            .iter()
+            .zip(b.vec.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+    assert_eq!(c_call.max_score.to_bits(), c_alias.max_score.to_bits());
+
+    engine
+        .execute("let m = bridge(alpha_1, beta_1)")
+        .expect("bridge call inside let");
+    let c_let = eval_crystal(&mut engine, "m");
+    assert_eq!(c_let.core.pos.len(), c_call.core.pos.len());
+
+    let c_time = eval_crystal(&mut engine, "bridge(alpha_1, beta_1) @ 1900..1910");
+    assert!(
+        !c_time.witnesses.is_empty() || !c_time.core.pos.is_empty(),
+        "temporal filter on bridge(...) should keep matching evidence"
+    );
+    assert!(
+        c_time
+            .witnesses
+            .iter()
+            .all(|w| w.year.map(|y| (1900..=1910).contains(&y)).unwrap_or(false)),
+        "temporal filter on bridge(...) must restrict witnesses"
+    );
+
+    let err = engine.execute("bridge(alpha_1)").unwrap_err();
+    assert!(
+        err.to_string().contains("bridge(A, B) expects 2"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn add_is_local_only_and_crawl_is_web_only() {
+    with_empty_embedding_keys(|| {
+        let (tmp, dir) = build_general();
+        let mut session = Session::new(Engine::open(&dir).unwrap());
+
+        let err = session
+            .handle_line(":add https://example.com/essay", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("use :crawl"), "url via :add should hint :crawl: {}", err);
+
+        let note = tmp.path().join("note.md");
+        std::fs::write(&note, "# Note\n\nsome local words\n").unwrap();
+
+        let err = session
+            .handle_line(&format!(":crawl {}", note.display()), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("use :add"), "local path via :crawl should hint :add: {}", err);
+
+        let err = session
+            .handle_line(&format!(":add {} --max-pages 5", note.display()), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only valid with :crawl"), "crawl flags on :add: {}", err);
+
+        let err = session
+            .handle_line(":add definitely_missing_notes.md", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no such file"), "missing local path: {}", err);
+
+        // `:crawl <expr>` still routes to expression seed resolution.
+        let err = session
+            .handle_line(":crawl alpha_1", false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no http(s) source_urls") || err.contains("crawl seed"),
+            "non-URL :crawl should treat target as a glas expression: {}",
+            err
+        );
+    });
+}

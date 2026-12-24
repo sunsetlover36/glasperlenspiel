@@ -2316,19 +2316,31 @@ impl Session {
         match cmd {
             ":legacy" => {
                 if arg.is_empty() {
+                    let state = if self.engine.legacy_strings() { "on" } else { "off" };
                     return Ok(vec![format!(
-                        "legacy string mode: {}",
-                        if self.engine.legacy_strings() { "on" } else { "off" }
+                        "{} {}",
+                        p.cyan("legacy string mode:"),
+                        p.bold(state)
                     )]);
                 }
                 match arg.trim().to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => {
                         self.engine.set_legacy_strings(true);
-                        Ok(vec!["legacy string mode → on (plain \"...\" = corpus title)".into()])
+                        Ok(vec![format!(
+                            "{} {} {}",
+                            p.cyan("legacy string mode →"),
+                            p.bold("on"),
+                            p.dim("(plain \"...\" = corpus title)")
+                        )])
                     }
                     "off" | "false" | "0" => {
                         self.engine.set_legacy_strings(false);
-                        Ok(vec!["legacy string mode → off (plain \"...\" = arbitrary text)".into()])
+                        Ok(vec![format!(
+                            "{} {} {}",
+                            p.cyan("legacy string mode →"),
+                            p.bold("off"),
+                            p.dim("(plain \"...\" = arbitrary text)")
+                        )])
                     }
                     _ => Err(GlasError::msg("usage: :legacy [on|off]")),
                 }
@@ -2336,7 +2348,18 @@ impl Session {
             ":setup" => {
                 let mut cfg = config::GlasConfig::load()?;
                 if arg.trim().eq_ignore_ascii_case("show") || arg.trim() == "--show" {
-                    Ok(cfg.masked())
+                    let lines = cfg
+                        .masked()
+                        .into_iter()
+                        .map(|line| {
+                            if let Some((k, v)) = line.split_once(": ") {
+                                format!("{} {}", p.cyan(&format!("{}:", k)), v)
+                            } else {
+                                line
+                            }
+                        })
+                        .collect();
+                    Ok(lines)
                 } else if arg.trim().is_empty() {
                     cfg.prompt_setup()?;
                     Ok(Vec::new())
@@ -2351,13 +2374,21 @@ impl Session {
             ":map" => self.handle_map(arg, color),
             ":law" => {
                 if arg.is_empty() {
-                    return Ok(vec![format!("law mode: {}", self.engine.law.name())]);
+                    return Ok(vec![format!(
+                        "{} {}",
+                        p.cyan("law mode:"),
+                        p.bold(self.engine.law.name())
+                    )]);
                 }
                 let law = LawMode::parse(arg).ok_or_else(|| {
                     GlasError::msg(format!("unknown law '{}' (use glas or naive)", arg))
                 })?;
                 self.engine.set_law(law);
-                Ok(vec![format!("law mode → {}", law.name())])
+                Ok(vec![format!(
+                    "{} {}",
+                    p.green("law mode →"),
+                    p.bold(law.name())
+                )])
             }
             ":open" => {
                 let n: usize = arg.parse().map_err(|_| {
@@ -2377,11 +2408,15 @@ impl Session {
                         ":peek: no scored candidates for the last move yet",
                     ));
                 }
-                let mut out = vec![p.bold(&format!(
-                    ":peek  top {} candidate(s)  [floor {:.2}]",
-                    peek.len().min(3),
-                    TAU_FLOOR
-                ))];
+                let mut out = vec![format!(
+                    "{}{}",
+                    p.cyan(":peek"),
+                    p.bold(&format!(
+                        "  top {} candidate(s)  [floor {:.2}]",
+                        peek.len().min(3),
+                        TAU_FLOOR
+                    ))
+                )];
                 for (i, w) in peek.iter().take(3).enumerate() {
                     let mark = if w.score >= TAU_FLOOR {
                         "above floor"
@@ -2393,15 +2428,15 @@ impl Session {
                         .map(|y| format!(" ({})", y))
                         .unwrap_or_default();
                     let line = format!(
-                        "  ~{}  {}{}   {:.3}  [{}]  \"{}\"",
-                        i + 1,
+                        "  {}  {}{}   {}  {}  {}",
+                        p.cyan(&format!("~{}", i + 1)),
                         truncate(&w.title, 42),
-                        year,
-                        w.score,
-                        mark,
-                        truncate(&w.snippet, 64)
+                        p.dim(&year),
+                        p.cyan(&format!("{:.3}", w.score)),
+                        p.dim(&format!("[{}]", mark)),
+                        p.dim(&format!("\"{}\"", truncate(&w.snippet, 64)))
                     );
-                    out.push(p.dim(&line));
+                    out.push(line);
                 }
                 Ok(out)
             }
@@ -2424,7 +2459,12 @@ impl Session {
                 self.engine.set_law(node.law);
                 self.engine.restore_last(node.value.clone(), node.witnesses.clone());
                 self.sync_move_history();
-                let mut out = vec![format!("goto #{}  {}", id, node.line)];
+                let mut out = vec![format!(
+                    "{} {}  {}",
+                    p.cyan("goto"),
+                    p.cyan(&format!("#{}", id)),
+                    node.line
+                )];
                 out.extend(node.output.clone());
                 Ok(out)
             }
@@ -2438,7 +2478,12 @@ impl Session {
                         self.engine.set_law(node.law);
                         self.engine.restore_last(node.value.clone(), node.witnesses.clone());
                         self.sync_move_history();
-                        Ok(vec![format!("← back to #{}  {}", parent, node.line)])
+                        Ok(vec![format!(
+                            "{} {}  {}",
+                            p.dim("← back to"),
+                            p.cyan(&format!("#{}", parent)),
+                            node.line
+                        )])
                     }
                 }
             }
@@ -2474,10 +2519,13 @@ impl Session {
                     }
                 }
                 fs::write(path, lines.join("\n") + "\n")?;
+                let saved_count = lines.iter().filter(|l| !l.starts_with(':')).count();
                 Ok(vec![format!(
-                    "saved {} move(s) to {}",
-                    lines.iter().filter(|l| !l.starts_with(':')).count(),
-                    path.display()
+                    "{} {} {} {}",
+                    p.green("saved"),
+                    p.cyan(&format!("{} move(s)", saved_count)),
+                    p.dim("to"),
+                    p.dim(&path.display().to_string())
                 )])
             }
             ":load" => self.handle_load(arg, color),
@@ -2495,15 +2543,20 @@ impl Session {
                     self.engine
                         .compile_lens_rubric(&parsed.name, &parsed.rubric, 120)?
                 };
-                let mut out = vec![format!(
-                    "lens {} compiled  [{} evaluated · {} cached · {} fetched · coverage {}/{} · {}]",
-                    report.name,
+                let stats = format!(
+                    "[{} evaluated · {} cached · {} fetched · coverage {}/{} · {}]",
                     report.evaluated,
                     report.cached,
                     report.fetched,
                     report.scored_count,
                     report.total_count,
                     report.model
+                );
+                let mut out = vec![format!(
+                    "{} {}  {}",
+                    p.cyan("lens"),
+                    p.bold(&format!("{} compiled", report.name)),
+                    p.dim(&stats)
                 )];
                 let card = render_value_lines(
                     &Value::Crystal(report.crystal.clone()),
@@ -2517,39 +2570,59 @@ impl Session {
             ":solve" => {
                 if arg == "full" {
                     self.engine.solve_full = true;
-                    Ok(vec!["solve pool → full scan".to_string()])
+                    Ok(vec![format!(
+                        "{} {}",
+                        p.cyan("solve pool →"),
+                        p.bold("full scan")
+                    )])
                 } else if arg == "default" || arg.is_empty() {
                     self.engine.solve_full = false;
                     Ok(vec![format!(
-                        "solve pool → {}",
-                        if self.engine.solve_full {
+                        "{} {}",
+                        p.cyan("solve pool →"),
+                        p.bold(if self.engine.solve_full {
                             "full scan"
                         } else {
                             "top-400 coarse"
-                        }
+                        })
                     )])
                 } else {
                     Err(GlasError::msg("usage: :solve full | :solve default"))
                 }
             }
-            ":help" | ":?" => Ok(vec![
-                "moves: A + B | A - B | A & B | A >> B | A : B | A >> links | A >> ~links".into(),
-                "       A @ 1960..1980 | @\"Title\" | \"arbitrary text\" | ?A | A >> ?".into(),
-                "       let x = ... | let live() = ... | f(x) = ... | let a | a += #1 | a -= _".into(),
-                "       a += @\"Title\" | a += \"personal note\" | a += X * 2.5 | bridge A, B | solve ...".into(),
-                "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
-                "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
-                "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
-                "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
-                "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
-                "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
-                "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
-                "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
-                "     :add <url-or-path-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
-                "     :crawl <url-or-expr> ... (URL, #1, _, ^1, %4#2, @\"Title\", symbol; hot-reloads after ingest)".into(),
-                "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
-                "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
-            ]),
+            ":help" | ":?" => {
+                let raw = vec![
+                    "moves: A + B | A - B | A & B | A >> B | A : B | A >> links | A >> ~links".to_string(),
+                    "       A @ 1960..1980 | @\"Title\" | \"arbitrary text\" | ?A | A >> ?".into(),
+                    "       let x = ... | let live() = ... | f(x) = ... | let a | a += #1 | a -= _".into(),
+                    "       a += @\"Title\" | a += \"personal note\" | a += X * 2.5 | bridge A, B | solve ...".into(),
+                    "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
+                    "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
+                    "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
+                    "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
+                    "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
+                    "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
+                    "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
+                    "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
+                    "     :add <url-or-path-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
+                    "     :crawl <url-or-expr> ... (URL, #1, _, ^1, %4#2, @\"Title\", symbol; hot-reloads after ingest)".into(),
+                    "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
+                    "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
+                ];
+                let lines = raw
+                    .into_iter()
+                    .map(|line| {
+                        if let Some(rest) = line.strip_prefix("moves: ") {
+                            format!("{} {}", p.cyan("moves:"), p.dim(rest))
+                        } else if let Some(rest) = line.strip_prefix("meta ") {
+                            format!("{} {}", p.cyan("meta"), p.dim(rest))
+                        } else {
+                            p.dim(&line)
+                        }
+                    })
+                    .collect();
+                Ok(lines)
+            }
             ":clear" | ":cls" => Ok(vec![CLEAR_SCREEN.to_string()]),
             ":quit" | ":q" | ":exit" => {
                 self.quit = true;
@@ -2693,21 +2766,30 @@ impl Session {
         };
 
         let mut lines = extra_lines;
-        lines.push(p.bold(&format!(
-            "staged {} chunk(s) from {} doc(s) -> {}",
-            kept_chunks,
-            kept_docs,
-            out_path.display()
-        )));
+        lines.push(format!(
+            "{} {}",
+            p.cyan("staged"),
+            p.bold(&format!(
+                "{} chunk(s) from {} doc(s) -> {}",
+                kept_chunks,
+                kept_docs,
+                out_path.display()
+            ))
+        ));
         for (idx, (title, jev_score, steer_score)) in top_docs.iter().take(5).enumerate() {
             let score = if let Some(s) = steer_score {
-                format!("  [steer {:.2}]", s)
+                p.dim(&format!("  [steer {:.2}]", s))
             } else if let Some(j) = jev_score {
-                format!("  [jev {:.2}]", j)
+                p.dim(&format!("  [jev {:.2}]", j))
             } else {
                 String::new()
             };
-            lines.push(format!("  #{}  {}{}", idx + 1, truncate(title, 64), score));
+            lines.push(format!(
+                "  {}  {}{}",
+                p.cyan(&format!("#{}", idx + 1)),
+                truncate(title, 64),
+                score
+            ));
         }
         let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
         if rejected_count > 0 || !rejected_rows.is_empty() {
@@ -2725,12 +2807,16 @@ impl Session {
                 .map(|(k, v)| format!("{}×{}", k, v))
                 .collect::<Vec<_>>()
                 .join(", ");
-            lines.push(p.dim(&format!(
-                "  rejected {}  ({}) -> {}",
-                rejected_count.max(rejected_rows.len()),
-                reason_str,
-                rejected_path.display()
-            )));
+            lines.push(format!(
+                "  {} {}  ({}) -> {}",
+                p.yellow("rejected"),
+                p.dim(&format!(
+                    "{}",
+                    rejected_count.max(rejected_rows.len())
+                )),
+                p.dim(&reason_str),
+                p.dim(&rejected_path.display().to_string())
+            ));
         }
         if kept_chunks == 0 {
             lines.push(p.dim("  nothing to ingest"));
@@ -2741,12 +2827,103 @@ impl Session {
         let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
         let inspect_items = build_inspect_items(&keep_rows, &rejected_rows);
         let inspect_lines = |mode: &str| -> Vec<String> {
-            let view = format_inspect_view(&inspect_items, mode);
-            let mut out = Vec::with_capacity(view.len());
-            if let Some(header) = view.first() {
-                out.push(p.bold(header));
+            let kept_count = inspect_items.iter().filter(|it| it.kept).count();
+            let rejected_count = inspect_items.len().saturating_sub(kept_count);
+            let (header, selected): (String, Vec<&InspectItem>) = match mode {
+                "rejected" => (
+                    format!(" rejected: {} item(s)", rejected_count),
+                    inspect_items.iter().filter(|it| !it.kept).collect(),
+                ),
+                "all" => (
+                    format!(
+                        " all: {} kept doc(s) · {} rejected item(s)",
+                        kept_count, rejected_count
+                    ),
+                    inspect_items.iter().collect(),
+                ),
+                _ => (
+                    format!(
+                        ": {} kept doc(s) · {} rejected hidden (inspect rejected to list)",
+                        kept_count, rejected_count
+                    ),
+                    inspect_items.iter().filter(|it| it.kept).collect(),
+                ),
+            };
+            let mut out = vec![format!("{}{}", p.cyan("inspect"), p.bold(&header))];
+            for item in selected {
+                if item.kept {
+                    out.push(format!(
+                        "  {}  {}  {}",
+                        p.cyan(&item.id),
+                        p.green("keep"),
+                        item.title
+                    ));
+                } else {
+                    let reason = item.reason.as_deref().unwrap_or("?");
+                    let score = item
+                        .jev_score
+                        .map(|s| format!(" jev={:.3}", s))
+                        .unwrap_or_default();
+                    out.push(format!(
+                        "  {}  {}  {}  {}",
+                        p.yellow(&item.id),
+                        p.red("reject"),
+                        item.title,
+                        p.dim(&format!("({}{})", reason, score))
+                    ));
+                }
             }
-            out.extend(view.into_iter().skip(1));
+            out
+        };
+        let show_detail = |item: &InspectItem| -> Vec<String> {
+            let mut out = vec![format!(
+                "  [{}] {}  {}",
+                p.cyan(&item.id),
+                if item.kept {
+                    p.green("keep")
+                } else {
+                    p.red("reject")
+                },
+                p.bold(&item.title)
+            )];
+            if !item.doc_key.is_empty() {
+                out.push(format!("    {} {}", p.dim("doc_key:"), item.doc_key));
+            }
+            out.push(format!(
+                "    {} {}",
+                p.dim("source_url:"),
+                if item.source_url.is_empty() {
+                    p.dim("(none)").to_string()
+                } else {
+                    item.source_url.clone()
+                }
+            ));
+            if item.kept {
+                out.push(format!(
+                    "    {} {}",
+                    p.dim("chunks:"),
+                    p.cyan(&item.chunks.to_string())
+                ));
+            } else {
+                if let Some(reason) = &item.reason {
+                    out.push(format!("    {} {}", p.dim("reason:"), p.yellow(reason)));
+                }
+                if let Some(score) = item.jev_score {
+                    out.push(format!(
+                        "    {} {}",
+                        p.dim("jev_score:"),
+                        p.cyan(&format!("{:.3}", score))
+                    ));
+                }
+            }
+            if !item.excerpt.trim().is_empty() {
+                let excerpt = one_line(&item.excerpt);
+                out.push(format!(
+                    "    {} {}",
+                    p.dim("excerpt:"),
+                    truncate(&excerpt, 600)
+                ));
+            }
             out
         };
 
@@ -2777,12 +2954,14 @@ impl Session {
         let mut do_ingest = |target: &Path| -> Result<Vec<String>> {
             let inserted = ingest::ingest_path_with_options(target, &cart_dir, None, false)?;
             let total = self.engine.reload_cartridge()?;
+            let cart_label = cart_dir.display().to_string();
             Ok(vec![
-                format!("ingested {} bead(s)", inserted),
+                p.dim(&format!("ingested {} bead(s)", inserted)),
                 format!(
-                    "✓ {} updated ({} beads) · hot-reloaded",
-                    cart_dir.display(),
-                    total
+                    "{} {} updated ({} beads) · hot-reloaded",
+                    p.green("✓"),
+                    p.bold(&cart_label),
+                    p.cyan(&total.to_string())
                 ),
             ])
         };
@@ -2823,7 +3002,7 @@ impl Session {
                     let ids = if rest.is_empty() {
                         match &selected_ids {
                             Some(ids) if ids.is_empty() => {
-                                println!("nothing selected · use pick K1 K3 first");
+                                println!("{}", p.dim("nothing selected · use pick K1 K3 first"));
                                 continue;
                             }
                             Some(ids) => Some(ids.clone()),
@@ -2832,19 +3011,19 @@ impl Session {
                     } else {
                         match parse_pick_selection(rest, &inspect_items) {
                             Ok(ids) if ids.is_empty() => {
-                                println!("nothing selected");
+                                println!("{}", p.dim("nothing selected"));
                                 continue;
                             }
                             Ok(ids) => Some(ids),
                             Err(e) => {
-                                println!("{}", e);
+                                println!("{} {}", p.red("!"), e);
                                 continue;
                             }
                         }
                     };
                     let target = if let Some(ids) = ids {
                         let Some(path) = write_selected_rows(&ids)? else {
-                            println!("nothing selected");
+                            println!("{}", p.dim("nothing selected"));
                             continue;
                         };
                         path
@@ -2860,7 +3039,7 @@ impl Session {
                         "rejected" | "reject" | "r" | "rej" => "rejected",
                         "all" => "all",
                         _ => {
-                            println!("usage: inspect [kept|rejected|all]");
+                            println!("{}", p.dim("usage: inspect [kept|rejected|all]"));
                             continue;
                         }
                     };
@@ -2875,21 +3054,24 @@ impl Session {
                         Ok(ids) => {
                             let (docs, chunks) = selection_stats(&ids);
                             if docs == 0 {
-                                println!("selected 0 doc(s) · pick cleared");
+                                println!("{}", p.dim("selected 0 doc(s) · pick cleared"));
                             } else {
                                 println!(
-                                    "selected {} doc(s) · {} chunk(s) · [Y to ingest, pick none to clear]",
-                                    docs, chunks
+                                    "{} {} {} {}",
+                                    p.green("selected"),
+                                    p.cyan(&format!("{} doc(s)", docs)),
+                                    p.cyan(&format!("{} chunk(s)", chunks)),
+                                    p.dim("· [Y to ingest, pick none to clear]")
                                 );
                             }
                             selected_ids = Some(ids);
                         }
-                        Err(e) => println!("{}", e),
+                        Err(e) => println!("{} {}", p.red("!"), e),
                     }
                 }
                 "show" | "s" => {
                     if rest.is_empty() {
-                        println!("usage: show K1-K3 | show K1,K3 | show R1..R5 | show all");
+                        println!("{}", p.dim("usage: show K1-K3 | show K1,K3 | show R1..R5 | show all"));
                         continue;
                     }
                     match parse_show_selection(rest, &inspect_items) {
@@ -2900,19 +3082,19 @@ impl Session {
                                     .iter()
                                     .find(|it| it.id.eq_ignore_ascii_case(&id))
                                 {
-                                    for l in inspect_item_detail_lines(item) {
+                                    for l in show_detail(item) {
                                         writeln!(handle, "{}", l)?;
                                     }
                                 }
                             }
                             handle.flush()?;
                         }
-                        Err(e) => println!("{}", e),
+                        Err(e) => println!("{} {}", p.red("!"), e),
                     }
                 }
                 "open" | "o" => {
                     if rest.is_empty() {
-                        println!("usage: open K1|R2");
+                        println!("{}", p.dim("usage: open K1|R2"));
                         continue;
                     }
                     let Some(item) = inspect_items
@@ -2920,22 +3102,33 @@ impl Session {
                         .find(|it| it.id.eq_ignore_ascii_case(rest))
                     else {
                         println!(
-                            "unknown inspect item '{}' (use K1..K{} or R1..R{})",
-                            rest,
-                            inspect_items.iter().filter(|it| it.kept).count(),
-                            inspect_items.iter().filter(|it| !it.kept).count()
+                            "{}",
+                            p.red(&format!(
+                                "unknown inspect item '{}' (use K1..K{} or R1..R{})",
+                                rest,
+                                inspect_items.iter().filter(|it| it.kept).count(),
+                                inspect_items.iter().filter(|it| !it.kept).count()
+                            ))
                         );
                         continue;
                     };
-                    println!("opening {}  {}", item.id, item.source_url);
+                    println!(
+                        "{} {}  {}",
+                        p.cyan("opening"),
+                        p.bold(&item.id),
+                        p.dim(&item.source_url)
+                    );
                     let _ = io::stdout().flush();
                     if let Err(e) = open_url_in_browser(&item.source_url) {
-                        println!("{}", e);
+                        println!("{}", p.red(&e.to_string()));
                     }
                 }
                 _ => {
                     println!(
-                        "please answer y, n, inspect, pick K1 K3, show K1-K3, show all, or open K1|R2"
+                        "{}",
+                        p.dim(
+                            "please answer y, n, inspect, pick K1 K3, show K1-K3, show all, or open K1|R2"
+                        )
                     );
                 }
             }
@@ -3324,12 +3517,16 @@ impl Session {
         }
         let answer = result?;
         let p = Paint { color };
-        let mut out = vec![p.bold(&format!(
-            "why · {}  [{} passage(s) · {}]",
-            prepared.expr_source,
-            prepared.passages.len(),
-            chat.model()
-        ))];
+        let mut out = vec![format!(
+            "{} {}",
+            p.cyan("why"),
+            p.bold(&format!(
+                "· {}  [{} passage(s) · {}]",
+                prepared.expr_source,
+                prepared.passages.len(),
+                chat.model()
+            ))
+        )];
         for line in answer.lines() {
             let t = line.trim_end();
             if !t.is_empty() {
@@ -3543,7 +3740,7 @@ impl Session {
                     let line = if msg == "interrupted" {
                         p.dim("interrupted")
                     } else {
-                        format!("! line {}: {}", start_line, msg)
+                        format!("{} line {}: {}", p.red("!"), start_line, msg)
                     };
                     println!("{}", line);
                     let _ = io::stdout().flush();
@@ -3601,19 +3798,24 @@ impl Session {
         let sb = &witnesses[n - 1];
         let data = self.engine.data();
         let b = data.bead(sb.bead_id);
-        let mut out = vec![p.bold(&format!(
-            "#{}  {}  [{}]",
-            n, b.title, b.doc_key
-        ))];
+        let mut out = vec![format!(
+            "{}  {}  {}",
+            p.cyan(&format!("#{}", n)),
+            p.bold(&b.title),
+            p.dim(&format!("[{}]", b.doc_key))
+        )];
         let year = b
             .year
             .map(|y| y.to_string())
             .unwrap_or_else(|| "—".to_string());
         out.push(format!(
-            "  {} · {} · score {:.2} · year {}",
-            b.section, b.source_url, sb.score, year
+            "  {} · {} · score {} · year {}",
+            p.dim(&b.section),
+            p.dim(&b.source_url),
+            p.cyan(&format!("{:.2}", sb.score)),
+            p.dim(&year)
         ));
-        out.push(format!("  snippet: {}", b.snippet));
+        out.push(format!("  {} {}", p.dim("snippet:"), b.snippet));
         out.push(p.dim("  full passage:"));
         for l in wrap_text(&b.full_text, 100) {
             out.push(format!("    {}", l));
@@ -3629,17 +3831,19 @@ impl Session {
             .map(|l| format!("{} ({})", data.bead(l.from_id).title, l.kind))
             .collect();
         out.push(format!(
-            "  → links: {}",
+            "  {} {}",
+            p.cyan("→ links:"),
             if outs.is_empty() {
-                "(none)".to_string()
+                p.dim("(none)").to_string()
             } else {
                 outs.join(", ")
             }
         ));
         out.push(format!(
-            "  ← ~links: {}",
+            "  {} {}",
+            p.cyan("← ~links:"),
             if ins.is_empty() {
-                "(none)".to_string()
+                p.dim("(none)").to_string()
             } else {
                 ins.join(", ")
             }
@@ -3651,16 +3855,21 @@ impl Session {
                     poles.push(format!(
                         "{}{} {}",
                         name,
-                        if pole.polarity > 0 { "+" } else { "-" },
-                        weight_label(pole.weight)
+                        if pole.polarity > 0 {
+                            p.green("+")
+                        } else {
+                            p.red("-")
+                        },
+                        p.dim(&weight_label(pole.weight))
                     ));
                 }
             }
         }
         out.push(format!(
-            "  poles: {}",
+            "  {} {}",
+            p.cyan("poles:"),
             if poles.is_empty() {
-                "(none)".to_string()
+                p.dim("(none)").to_string()
             } else {
                 poles.join(", ")
             }
@@ -3692,11 +3901,12 @@ impl Session {
             }
         }
         if let Some(sym) = self.engine.symbol(arg) {
-            let mut out = vec![p.bold(&format!(
-                "symbol {}  [{}]",
-                sym.name,
-                sym.kind_label()
-            ))];
+            let mut out = vec![format!(
+                "{} {}  {}",
+                p.cyan("symbol"),
+                p.bold(&sym.name),
+                p.dim(&format!("[{}]", sym.kind_label()))
+            )];
             match &sym.source {
                 Some(s) if s.starts_with("fn2:") || s.starts_with("fn:") => {
                     let rest = s
@@ -3724,9 +3934,9 @@ impl Session {
             }
             let poles = self.engine.poles_for(arg);
             if poles.is_empty() {
-                out.push(format!("  poles: (none)"));
+                out.push(format!("  {} {}", p.cyan("poles:"), p.dim("(none)")));
             } else {
-                out.push(format!("  poles ({}):", poles.len()));
+                out.push(format!("  {} ({})", p.cyan("poles"), poles.len()));
                 let data = self.engine.data();
                 for pole in poles {
                     if pole.bead_id < data.len() {
@@ -3736,15 +3946,22 @@ impl Session {
                             .map(|y| format!(" ({})", y))
                             .unwrap_or_default();
                         out.push(format!(
-                            "    {} #{} {} {}  {}",
-                            if pole.polarity > 0 { "+" } else { "-" },
-                            pole.bead_id,
+                            "    {} {} {} {}  {}",
+                            if pole.polarity > 0 {
+                                p.green("+")
+                            } else {
+                                p.red("-")
+                            },
+                            p.cyan(&format!("#{}", pole.bead_id)),
                             b.title,
-                            year,
-                            weight_label(pole.weight)
+                            p.dim(&year),
+                            p.dim(&weight_label(pole.weight))
                         ));
                         if !b.full_text.is_empty() {
-                            out.push(format!("       \"{}\"", truncate(&b.full_text, 110)));
+                            out.push(p.dim(&format!(
+                                "       \"{}\"",
+                                truncate(&b.full_text, 110)
+                            )));
                         }
                     }
                 }
@@ -3754,11 +3971,16 @@ impl Session {
         if let Some(lens) = self.engine.lens(arg) {
             let n = lens.total_count().max(self.engine.data().len());
             let scored = lens.scored_count();
-            let mut out = vec![p.bold(&format!(
-                "lens {}  [{} · coverage {}/{}]",
-                lens.name, lens.model, scored, n
-            ))];
-            out.push(format!("  rubric: {}", lens.rubric));
+            let mut out = vec![format!(
+                "{} {}  {}",
+                p.cyan("lens"),
+                p.bold(&lens.name),
+                p.dim(&format!(
+                    "[{} · coverage {}/{}]",
+                    lens.model, scored, n
+                ))
+            )];
+            out.push(format!("  {} {}", p.dim("rubric:"), lens.rubric));
             if let Some(crystal) = self.engine.lens_crystal(arg) {
                 out.extend(render_value_lines(
                     &Value::Crystal(crystal),
@@ -3786,12 +4008,12 @@ impl Session {
             return Err(GlasError::msg(format!("document '{}' has no beads", doc_key)));
         }
         let first = data.bead(ids[0]);
-        let mut out = vec![p.bold(&format!(
-            "{}  [{}]  · {} passage(s)",
-            first.title,
-            doc_key,
-            ids.len()
-        ))];
+        let mut out = vec![format!(
+            "{}  {}  {}",
+            p.bold(&first.title),
+            p.dim(&format!("[{}]", doc_key)),
+            p.dim(&format!("· {} passage(s)", ids.len()))
+        )];
         if let Some(c) = data.centroids.get(doc_key) {
             let _ = c;
         }
@@ -3800,8 +4022,11 @@ impl Session {
             .map(|y| y.to_string())
             .unwrap_or_else(|| "—".to_string());
         out.push(format!(
-            "  year {} · source: {}",
-            year, first.source_url
+            "  {} {} · {} {}",
+            p.dim("year"),
+            p.cyan(&year),
+            p.dim("source:"),
+            p.dim(&first.source_url)
         ));
         for (i, id) in ids.iter().take(8).enumerate() {
             let b = data.bead(*id);
@@ -3833,17 +4058,19 @@ impl Session {
         ins.sort();
         ins.dedup();
         out.push(format!(
-            "  → links: {}",
+            "  {} {}",
+            p.cyan("→ links:"),
             if outs.is_empty() {
-                "(none)".to_string()
+                p.dim("(none)").to_string()
             } else {
                 outs.join(", ")
             }
         ));
         out.push(format!(
-            "  ← ~links: {}",
+            "  {} {}",
+            p.cyan("← ~links:"),
             if ins.is_empty() {
-                "(none)".to_string()
+                p.dim("(none)").to_string()
             } else {
                 ins.join(", ")
             }
@@ -3855,16 +4082,21 @@ impl Session {
                     poles.push(format!(
                         "{}{} {}",
                         name,
-                        if pole.polarity > 0 { "+" } else { "-" },
-                        weight_label(pole.weight)
+                        if pole.polarity > 0 {
+                            p.green("+")
+                        } else {
+                            p.red("-")
+                        },
+                        p.dim(&weight_label(pole.weight))
                     ));
                 }
             }
         }
         out.push(format!(
-            "  poles: {}",
+            "  {} {}",
+            p.cyan("poles:"),
             if poles.is_empty() {
-                "(none)".to_string()
+                p.dim("(none)").to_string()
             } else {
                 poles.join(", ")
             }
@@ -3906,11 +4138,11 @@ impl Session {
                     })
                     .unwrap_or_else(|| "(bead poles only)".to_string());
                 out.push(format!(
-                    "  {:<16} {:<8} +{}/-{}  {}",
-                    name,
-                    sym.kind_label(),
-                    pos,
-                    neg,
+                    "  {} {} {}/{}  {}",
+                    p.bold(&format!("{:<16}", name)),
+                    p.dim(&format!("{:<8}", sym.kind_label())),
+                    p.green(&format!("+{}", pos)),
+                    p.red(&format!("-{}", neg)),
                     truncate(&detail, 60)
                 ));
             }
@@ -3919,11 +4151,11 @@ impl Session {
             if let Some(lens) = self.engine.lens(&name) {
                 let scored = lens.scores.iter().filter(|s| !s.is_nan()).count();
                 out.push(format!(
-                    "  {:<16} {:<8} {}/{} scored  {}",
-                    name,
-                    "lens",
-                    scored,
-                    self.engine.data().len(),
+                    "  {} {} {} {}  {}",
+                    p.bold(&format!("{:<16}", name)),
+                    p.dim(&format!("{:<8}", "lens")),
+                    p.cyan(&format!("{}/{}", scored, self.engine.data().len())),
+                    p.dim("scored"),
                     truncate(&lens.rubric, 60)
                 ));
             }
@@ -3937,8 +4169,16 @@ impl Session {
         for node in self.nodes.iter().skip(1) {
             let depth = self.node_depth(node.id);
             let indent = "  ".repeat(depth);
-            let mark = if node.id == self.current { "*" } else { " " };
-            let kind = if node.is_move { " " } else { "·" };
+            let mark = if node.id == self.current {
+                p.green("*").to_string()
+            } else {
+                " ".to_string()
+            };
+            let kind = if node.is_move {
+                " ".to_string()
+            } else {
+                p.dim("·").to_string()
+            };
             let mut variant = String::new();
             if let Some(parent_id) = node.parent {
                 let parent = &self.nodes[parent_id];
@@ -3954,10 +4194,10 @@ impl Session {
                 "   ".to_string()
             };
             out.push(format!(
-                "{}{} #{:<3} {} {}{} {}",
+                "{}{} {} {} {}{} {}",
                 mark,
                 kind,
-                node.id,
+                p.dim(&format!("#{:<3}", node.id)),
                 mnum,
                 indent,
                 variant,
@@ -4017,10 +4257,14 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
         names: completion_names.clone(),
         color,
     }));
+    let banner = Paint { color };
     println!(
-        "glas — Glasperlenspiel {} cartridge: {} bead(s) · :help for moves",
-        session.engine.law.name(),
-        session.engine.data().len()
+        "{} — {} {} cartridge: {} bead(s) · {}",
+        banner.bold("glas"),
+        banner.bold("Glasperlenspiel"),
+        banner.cyan(session.engine.law.name()),
+        banner.cyan(&session.engine.data().len().to_string()),
+        banner.dim(":help for moves")
     );
     let mut pending = String::new();
     loop {
@@ -4051,7 +4295,8 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                 }
                 let bal = brace_balance_delta(&pending);
                 if bal < 0 {
-                    println!("! unbalanced closing brace");
+                    let ep = Paint { color };
+                    println!("{} unbalanced closing brace", ep.red("!"));
                     pending.clear();
                     session.engine.clear_interrupt();
                     crate::interrupt::clear();
@@ -4072,14 +4317,20 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                     let arg = trimmed.strip_prefix(":color").unwrap_or("").trim();
                     let new_color = match arg.to_ascii_lowercase().as_str() {
                         "" => {
-                            println!("color: {}", if color { "on" } else { "off" });
+                            let cp = Paint { color };
+                            println!(
+                                "{} {}",
+                                cp.cyan("color:"),
+                                cp.bold(if color { "on" } else { "off" })
+                            );
                             continue;
                         }
                         "auto" => repl_color_auto(),
                         "on" | "always" | "true" | "1" => true,
                         "off" | "never" | "false" | "0" => false,
                         _ => {
-                            println!("! usage: :color [auto|on|off]");
+                            let cp = Paint { color };
+                            println!("{} usage: :color [auto|on|off]", cp.red("!"));
                             continue;
                         }
                     };
@@ -4088,7 +4339,12 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                         names: completion_names.clone(),
                         color,
                     }));
-                    println!("color → {}", if color { "on" } else { "off" });
+                    let cp = Paint { color };
+                    println!(
+                        "{} {}",
+                        cp.cyan("color →"),
+                        cp.bold(if color { "on" } else { "off" })
+                    );
                     continue;
                 }
                 let is_load = trimmed == ":load" || trimmed.starts_with(":load ");
@@ -4107,10 +4363,11 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                     }
                     Err(e) => {
                         let msg = e.to_string();
+                        let ep = Paint { color };
                         if msg == "interrupted" {
-                            println!("interrupted");
+                            println!("{}", ep.dim("interrupted"));
                         } else {
-                            println!("! {}", msg);
+                            println!("{} {}", ep.red("!"), msg);
                         }
                         session.engine.clear_interrupt();
                         crate::interrupt::clear();
@@ -4131,7 +4388,8 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
             }
             Err(ReadlineError::Eof) => break,
             Err(e) => {
-                println!("! input error: {}", e);
+                let ep = Paint { color };
+                println!("{} input error: {}", ep.red("!"), e);
                 break;
             }
         }

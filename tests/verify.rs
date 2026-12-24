@@ -7426,3 +7426,78 @@ fn map_dense_cluster_guarantees_external_pulls() {
     assert!(map_lines.contains("→ pulls:"), "got: {}", map_lines);
     assert!(map_lines.contains("External Pull"), "got: {}", map_lines);
 }
+
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(ch) = chars.next() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[test]
+fn colored_outputs_preserve_plain_text_and_apply_ansi() {
+    let (_tmp, dir) = build_general();
+    let mut plain = Session::new(Engine::open(&dir).unwrap());
+    let mut colored = Session::new(Engine::open(&dir).unwrap());
+    let commands = [
+        "let me = @\"Alpha One\" + @\"Beta One\"",
+        "@\"Alpha One\"",
+        ":open 1",
+        "bridge @\"Alpha One\", @\"Beta One\"",
+        "solve x { x = @\"Alpha One\" }",
+        "every x: me { x != () }",
+        "me in @\"Beta Two\"",
+        ":law",
+        ":law naive",
+        ":law glas",
+        ":symbols",
+        ":unfold me",
+        ":tree",
+        ":map me",
+        ":peek",
+        "?me",
+    ];
+    for cmd in commands {
+        let p = plain.handle_line(cmd, false).unwrap();
+        let c = colored.handle_line(cmd, true).unwrap();
+        assert_eq!(
+            strip_ansi_codes(&c.join("\n")),
+            p.join("\n"),
+            "colored plain mismatch for `{}`",
+            cmd
+        );
+        if !p.is_empty() {
+            assert!(
+                c.join("\n").contains("\x1b["),
+                "expected ANSI color for `{}`: {}",
+                cmd,
+                c.join("\n")
+            );
+        }
+    }
+    let fake_p = WhyFakeChat::new("- dry line.");
+    let p_why = plain
+        .handle_why_with_chat("me", false, &fake_p)
+        .unwrap()
+        .join("\n");
+    let fake_c = WhyFakeChat::new("- dry line.");
+    let c_why = colored
+        .handle_why_with_chat("me", true, &fake_c)
+        .unwrap()
+        .join("\n");
+    assert!(c_why.contains("\x1b["), "why should be colored: {}", c_why);
+    assert_eq!(strip_ansi_codes(&c_why), p_why);
+}

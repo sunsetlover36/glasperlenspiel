@@ -81,7 +81,7 @@ First moves to try inside the REPL:
 bridge @"Solaris (novel)", @"TempleOS"
 ```
 
-Use `:open 1` to read the full passage and links of witness `#1`, `:help` for commands, and `Tab` to autocomplete your `let` symbols and lenses.
+Use `:open 1` to read the full passage and links of witness `#1`, `:help` for commands, and `Tab` to autocomplete your `let` symbols and lenses. ANSI styling is automatic on terminals; set `NO_COLOR=1` or use `:color off` to disable it.
 
 ---
 
@@ -192,6 +192,7 @@ Meta-commands do not increment the move counter.
 | `:solve full` / `:solve default` | Scan all candidates instead of the coarse top-400 |
 | `:legacy [on\|off]` | Toggle legacy mode where `"Title"` resolves corpus titles |
 | `:clear` / `:cls` | Clear terminal screen and scrollback |
+| `:color [auto\|on\|off]` | Toggle ANSI styling (also honors `NO_COLOR` and `GLAS_COLOR=always\|never`) |
 
 ---
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
@@ -637,6 +638,7 @@ pub fn complete_symbol_prefix(line: &str, pos: usize, names: &[String]) -> (usiz
 
 struct GlasHelper {
     names: Arc<Mutex<Vec<String>>>,
+    color: bool,
 }
 
 impl Completer for GlasHelper {
@@ -668,7 +670,23 @@ impl rustyline::Helper for GlasHelper {}
 impl Hinter for GlasHelper {
     type Hint = String;
 }
-impl Highlighter for GlasHelper {}
+impl Highlighter for GlasHelper {
+    fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        if !self.color || line.is_empty() {
+            return Cow::Borrowed(line);
+        }
+        Cow::Owned(highlight_input_line(line))
+    }
+
+    fn highlight_char(
+        &self,
+        _line: &str,
+        _pos: usize,
+        _kind: rustyline::highlight::CmdKind,
+    ) -> bool {
+        self.color
+    }
+}
 impl Validator for GlasHelper {}
 
 #[derive(Debug, Clone, PartialEq)]
@@ -882,20 +900,138 @@ struct Paint {
 }
 
 impl Paint {
-    fn bold(&self, s: &str) -> String {
+    fn style(&self, code: &str, s: &str) -> String {
         if self.color {
-            format!("\x1b[1m{}\x1b[0m", s)
+            format!("\x1b[{}m{}\x1b[0m", code, s)
         } else {
             s.to_string()
         }
+    }
+    fn bold(&self, s: &str) -> String {
+        self.style("1", s)
     }
     fn dim(&self, s: &str) -> String {
-        if self.color {
-            format!("\x1b[2m{}\x1b[0m", s)
-        } else {
-            s.to_string()
-        }
+        self.style("2", s)
     }
+    fn green(&self, s: &str) -> String {
+        self.style("2;32", s)
+    }
+    fn yellow(&self, s: &str) -> String {
+        self.style("2;33", s)
+    }
+    fn red(&self, s: &str) -> String {
+        self.style("2;31", s)
+    }
+    fn cyan(&self, s: &str) -> String {
+        self.style("2;36", s)
+    }
+}
+
+/// Colorize the interactive input line without changing its visible width.
+fn highlight_input_line(line: &str) -> String {
+    const RESET: &str = "\x1b[0m";
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // Comments: `//...` and `#...` (but `#1` is a witness reference).
+        if (c == '/' && i + 1 < chars.len() && chars[i + 1] == '/')
+            || (c == '#' && !(i + 1 < chars.len() && chars[i + 1].is_ascii_digit()))
+        {
+            let start = i;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            let seg: String = chars[start..i].iter().collect();
+            out.push_str(&format!("\x1b[2m{}{}", seg, RESET));
+            continue;
+        }
+        // Explicit corpus reference `@"..."` / `@'...'`.
+        if c == '@' && i + 1 < chars.len() && (chars[i + 1] == '"' || chars[i + 1] == '\'') {
+            let start = i;
+            let quote = chars[i + 1];
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let seg: String = chars[start..i].iter().collect();
+            out.push_str(&format!("\x1b[2;36m{}{}", seg, RESET));
+            continue;
+        }
+        // Arbitrary text literal `"..."` / `'...'`.
+        if c == '"' || c == '\'' {
+            let start = i;
+            let quote = c;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let seg: String = chars[start..i].iter().collect();
+            out.push_str(&format!("\x1b[2;33m{}{}", seg, RESET));
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if matches!(
+                word.as_str(),
+                "solve" | "every" | "let" | "bridge" | "in" | "link" | "links"
+            ) {
+                out.push_str(&format!("\x1b[1;36m{}{}", word, RESET));
+            } else {
+                out.push_str(&word);
+            }
+            continue;
+        }
+        // Multi-character operators.
+        if c == '>' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            out.push_str("\x1b[1;36m>>\x1b[0m");
+            i += 2;
+            continue;
+        }
+        if c == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
+            out.push_str("\x1b[1;36m::\x1b[0m");
+            i += 2;
+            continue;
+        }
+        if c == '!' && i + 2 < chars.len() && chars[i + 1] == 'i' && chars[i + 2] == 'n' {
+            let boundary = i + 3 >= chars.len()
+                || !(chars[i + 3].is_alphanumeric() || chars[i + 3] == '_');
+            if boundary {
+                out.push_str("\x1b[1;36m!in\x1b[0m");
+                i += 3;
+                continue;
+            }
+        }
+        if matches!(c, '&' | ':' | '=' | '+' | '-' | '*' | '@') {
+            out.push_str(&format!("\x1b[1;36m{}{}", c, RESET));
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn is_legacy_pragma(line: &str) -> bool {
@@ -1031,6 +1167,23 @@ fn crystal_label(c: &Crystal) -> String {
     }
 }
 
+fn render_witness_line(p: &Paint, rank: usize, w: &ScoredBead) -> String {
+    let title = truncate(&w.title, 42);
+    let year = w
+        .year
+        .map(|y| format!(" ({})", y))
+        .unwrap_or_default();
+    let snippet = truncate(&w.snippet, 64);
+    format!(
+        "  {}  {}{}   {}  {}",
+        p.cyan(&format!("#{}", rank)),
+        title,
+        p.dim(&year),
+        p.cyan(&format!("{:.2}", w.score)),
+        p.dim(&format!("\"{}\"", snippet))
+    )
+}
+
 pub fn render_value_lines(
     value: &Value,
     _data: &CartridgeData,
@@ -1042,8 +1195,8 @@ pub fn render_value_lines(
     match value {
         Value::Crystal(c) => {
             let header = if c.is_probe {
-                format!(
-                    "? boundary probe  [fit {:.2} · {}{}]",
+                let rest = format!(
+                    "  [fit {:.2} · {}{}]",
                     c.max_score,
                     law.name(),
                     if c.witnesses.is_empty() {
@@ -1051,89 +1204,73 @@ pub fn render_value_lines(
                     } else {
                         ""
                     }
-                )
+                );
+                format!("{}{}", p.cyan("? boundary probe"), p.bold(&rest))
             } else {
                 match &c.outcome {
                     Outcome::Named {
                         title,
                         fit,
                         coherence,
-                    } => format!(
-                        "● {}  [fit {:.2} · coh {:.2} · {}]",
-                        title,
-                        fit,
-                        coherence,
-                        law.name()
-                    ),
-                    Outcome::Unnamed { fit, coherence } => format!(
-                        "◇ [unnamed crystal · fit {:.2} · coh {:.2} · {}]",
-                        fit,
-                        coherence,
-                        law.name()
-                    ),
+                    } => {
+                        let rest = format!(
+                            "  [fit {:.2} · coh {:.2} · {}]",
+                            fit,
+                            coherence,
+                            law.name()
+                        );
+                        format!(
+                            "{} {}{}",
+                            p.green("●"),
+                            p.bold(title),
+                            p.bold(&rest)
+                        )
+                    }
+                    Outcome::Unnamed { fit, coherence } => {
+                        let rest = format!(
+                            " [unnamed crystal · fit {:.2} · coh {:.2} · {}]",
+                            fit,
+                            coherence,
+                            law.name()
+                        );
+                        format!("{}{}", p.yellow("◇"), p.bold(&rest))
+                    }
                     Outcome::Empty { max_score } => {
-                        if *max_score < TAU_FLOOR {
+                        let rest = if *max_score < TAU_FLOOR {
                             format!(
-                                "∅ [silence · max {:.2} < {:.2} · {}]",
+                                " [silence · max {:.2} < {:.2} · {}]",
                                 max_score,
                                 TAU_FLOOR,
                                 law.name()
                             )
                         } else {
                             format!(
-                                "∅ [silence · max {:.2} · coh < {:.2} · {}]",
+                                " [silence · max {:.2} · coh < {:.2} · {}]",
                                 max_score,
                                 COHERENCE_MIN,
                                 law.name()
                             )
-                        }
+                        };
+                        format!("{}{}", p.red("∅"), p.dim(&rest))
                     }
                 }
             };
-            lines.push(p.bold(&header));
+            lines.push(header);
             // Up to 4 distinct-source witnesses (already doc_key-deduplicated).
             for (i, w) in c.witnesses.iter().take(4).enumerate() {
-                let title = truncate(&w.title, 42);
-                let year = w
-                    .year
-                    .map(|y| format!(" ({})", y))
-                    .unwrap_or_default();
-                let snippet = truncate(&w.snippet, 64);
-                let line = format!(
-                    "  #{}  {}{}   {:.2}  \"{}\"",
-                    i + 1,
-                    title,
-                    year,
-                    w.score,
-                    snippet
-                );
-                lines.push(p.dim(&line));
+                lines.push(render_witness_line(&p, i + 1, w));
             }
         }
         Value::Rotor(r) => {
-            let header = format!(
-                "⟳ rotor  {} → {}  [{}]",
+            let rest = format!(
+                " rotor  {} → {}  [{}]",
                 crystal_label(&r.from),
                 crystal_label(&r.to),
                 law.name()
             );
-            lines.push(p.bold(&header));
+            lines.push(format!("{}{}", p.cyan("⟳"), p.bold(&rest)));
             for (i, w) in r.to.witnesses.iter().take(4).enumerate() {
-                let title = truncate(&w.title, 42);
-                let year = w
-                    .year
-                    .map(|y| format!(" ({})", y))
-                    .unwrap_or_default();
-                let snippet = truncate(&w.snippet, 64);
-                let line = format!(
-                    "  #{}  {}{}   {:.2}  \"{}\"",
-                    i + 1,
-                    title,
-                    year,
-                    w.score,
-                    snippet
-                );
-                lines.push(p.dim(&line));
+                lines.push(render_witness_line(&p, i + 1, w));
             }
         }
     }
@@ -1146,15 +1283,15 @@ pub fn render_map_lines(
     color: bool,
 ) -> Vec<String> {
     let p = Paint { color };
-    let mut header = format!(
-        "map · {}  [{} source(s) · {} cluster(s) · thr {:.2}",
+    let mut rest = format!(
+        " · {}  [{} source(s) · {} cluster(s) · thr {:.2}",
         expr_source, report.total_sources, report.cluster_count, report.threshold
     );
     if report.neg_count > 0 {
-        header.push_str(&format!(" · {} neg", report.neg_count));
+        rest.push_str(&format!(" · {} neg", report.neg_count));
     }
-    header.push(']');
-    let mut lines = vec![p.bold(&header)];
+    rest.push(']');
+    let mut lines = vec![format!("{}{}", p.cyan("map"), p.bold(&rest))];
     for cluster in &report.clusters {
         let mut list: Vec<String> = cluster.sources.iter().take(5).cloned().collect();
         if cluster.sources.len() > 5 {
@@ -1172,9 +1309,9 @@ pub fn render_map_lines(
             )
         };
         lines.push(format!(
-            "  ^{}  [{}]  {}",
-            cluster.index,
-            meta,
+            "  {}  [{}]  {}",
+            p.yellow(&format!("^{}", cluster.index)),
+            p.dim(&meta),
             list.join(", ")
         ));
         if !cluster.external_pulls.is_empty() {
@@ -1200,14 +1337,15 @@ pub fn render_solve_lines(
         .lens_coverage
         .map(|(s, t)| format!(" (lens {}/{} scored)", s, t))
         .unwrap_or_default();
-    lines.push(p.bold(&format!(
-        "solve · {}  {}  [scanned {}{} · {}]",
+    let rest = format!(
+        " · {}  {}  [scanned {}{} · {}]",
         report.kind,
         eq,
         report.scanned,
         coverage,
         law.name()
-    )));
+    );
+    lines.push(format!("{}{}", p.cyan("solve"), p.bold(&rest)));
     let label = if report.kind == "op-search" {
         "op"
     } else if report.kind == "system" {
@@ -1229,15 +1367,15 @@ pub fn render_solve_lines(
             .as_ref()
             .map(|d| format!("  [@\"{}\"]", d))
             .unwrap_or_default();
-        lines.push(p.dim(&format!(
-            "  #{}  {} = {}   {:.2}{}{}",
-            i + 1,
+        lines.push(format!(
+            "  {}  {} = {}   {}{}{}",
+            p.cyan(&format!("#{}", i + 1)),
             label,
             sol.label,
-            sol.score,
-            alias,
-            title
-        )));
+            p.cyan(&format!("{:.2}", sol.score)),
+            p.dim(&alias),
+            p.dim(&title)
+        ));
     }
     if let Some(win) = report.solutions.first() {
         lines.push(p.dim(&format!(
@@ -1260,18 +1398,19 @@ pub fn render_every_lines(
     } else {
         ((report.held as f32 / report.total as f32) * 100.0).round() as i32
     };
-    let verdict = if report.counterexamples.is_empty() {
-        "✓ holds"
+    let holds = report.counterexamples.is_empty();
+    let verdict = if holds { "✓ holds" } else { "✗ refuted" };
+    let verdict_styled = if holds {
+        p.green(verdict)
     } else {
-        "✗ refuted"
+        p.red(verdict)
     };
     let coverage = report
         .lens_coverage
         .map(|(s, t)| format!(" · lens {}/{} scored", s, t))
         .unwrap_or_default();
-    lines.push(p.bold(&format!(
-        "{} · every {}: {}  [held {}/{} ({}%){} · {}]",
-        verdict,
+    let head = format!(
+        " · every {}: {}  [held {}/{} ({}%){} · {}]",
         report.var,
         report.horizon,
         report.held,
@@ -1279,7 +1418,8 @@ pub fn render_every_lines(
         pct,
         coverage,
         law.name()
-    )));
+    );
+    lines.push(format!("{}{}", verdict_styled, p.bold(&head)));
     if !report.counterexamples.is_empty() {
         lines.push(p.dim("  counterexamples:"));
         for (i, it) in report.counterexamples.iter().take(4).enumerate() {
@@ -1294,15 +1434,15 @@ pub fn render_every_lines(
                 .as_deref()
                 .map(|f| format!("  fails: {}", truncate(f, 56)))
                 .unwrap_or_default();
-            lines.push(p.dim(&format!(
-                "    #{}  {} = {}   {:.2}{}{}",
-                i + 1,
+            lines.push(format!(
+                "    {}  {} = {}   {}{}{}",
+                p.cyan(&format!("#{}", i + 1)),
                 report.var,
                 it.label,
-                it.score,
-                fail,
-                title
-            )));
+                p.cyan(&format!("{:.2}", it.score)),
+                p.red(&fail),
+                p.dim(&title)
+            ));
         }
         let holding_summary = if report.holding.is_empty() {
             "  holding (0): none".to_string()
@@ -1334,15 +1474,15 @@ pub fn render_every_lines(
                 .as_ref()
                 .map(|d| format!("  [@\"{}\"]", d))
                 .unwrap_or_default();
-            lines.push(p.dim(&format!(
-                "    #{}  {} = {}   {:.2}{}{}",
-                i + 1,
+            lines.push(format!(
+                "    {}  {} = {}   {}{}{}",
+                p.cyan(&format!("#{}", i + 1)),
                 report.var,
                 it.label,
-                it.score,
-                alias,
-                title
-            )));
+                p.cyan(&format!("{:.2}", it.score)),
+                p.dim(&alias),
+                p.dim(&title)
+            ));
         }
         lines.push(p.dim(&format!(
             "  _ = {}  (chief witness)",
@@ -1360,24 +1500,28 @@ pub fn render_check_member_lines(
     let p = Paint { color };
     let op = if report.negated { "!in" } else { "in" };
     if report.unscored {
-        let line = format!(
-            "? unscored · {} {} {}  [0/{} beads scored by lens · {}]",
+        let rest = format!(
+            " · {} {} {}  [0/{} beads scored by lens · {}]",
             truncate(&report.lhs, 42),
             op,
             truncate(&report.rhs, 42),
             report.total_count,
             law.name()
         );
-        return vec![p.bold(&line)];
+        return vec![format!("{}{}", p.cyan("? unscored"), p.bold(&rest))];
     }
     let verdict = if report.holds { "✓ true" } else { "✗ false" };
+    let verdict_styled = if report.holds {
+        p.green(verdict)
+    } else {
+        p.red(verdict)
+    };
     let cmp = match (report.negated, report.holds) {
         (false, true) | (true, false) => ">=",
         (false, false) | (true, true) => "<",
     };
-    let line = format!(
-        "{} · {} {} {}  [support {:.2} {} {:.2} · {}]",
-        verdict,
+    let rest = format!(
+        " · {} {} {}  [support {:.2} {} {:.2} · {}]",
         truncate(&report.lhs, 42),
         op,
         truncate(&report.rhs, 42),
@@ -1386,7 +1530,7 @@ pub fn render_check_member_lines(
         report.threshold,
         law.name()
     );
-    vec![p.bold(&line)]
+    vec![format!("{}{}", verdict_styled, p.bold(&rest))]
 }
 
 #[derive(Clone)]
@@ -1644,7 +1788,7 @@ impl Session {
             }
             RunResult::Defined { detail, .. } => {
                 let p = Paint { color };
-                let lines = vec![p.dim(&format!("✓ {}", detail))];
+                let lines = vec![format!("{} {}", p.green("✓"), p.dim(&detail))];
                 self.push_node(trimmed, lines.clone(), None, Vec::new(), false);
                 Ok(lines)
             }
@@ -1896,7 +2040,7 @@ impl Session {
                 "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                 "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y] [by <expr>]".into(),
                 "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
-                "     :clear (clear the terminal screen; alias :cls) · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
+                "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
             ]),
             ":clear" | ":cls" => Ok(vec![CLEAR_SCREEN.to_string()]),
             ":quit" | ":q" | ":exit" => {
@@ -3010,7 +3154,7 @@ impl Session {
                 }
             }
             let mnum = if node.is_move {
-                format!("{:02}>", self.move_number_for_node(node.id))
+                p.cyan(&format!("{:02}>", self.move_number_for_node(node.id)))
             } else {
                 "   ".to_string()
             };
@@ -3031,17 +3175,29 @@ impl Session {
 
 pub const CLEAR_SCREEN: &str = "\x1b[2J\x1b[3J\x1b[H";
 
+fn repl_color_auto() -> bool {
+    if env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    match env::var("GLAS_COLOR").ok().as_deref() {
+        Some("always") | Some("on") | Some("1") | Some("true") => true,
+        Some("never") | Some("off") | Some("0") | Some("false") => false,
+        _ => io::stdout().is_terminal(),
+    }
+}
+
 pub fn run_repl(mut engine: Engine) -> Result<()> {
     crate::interrupt::install();
     engine.set_interrupt_flag(crate::interrupt::global_flag());
     let mut session = Session::new(engine);
-    let color = io::stdout().is_terminal() && env::var("NO_COLOR").is_err();
     let completion_names = Arc::new(Mutex::new(session.engine.completion_names()));
     let mut rl: Editor<GlasHelper, DefaultHistory> =
         Editor::with_config(Config::builder().completion_type(CompletionType::List).build())
             .map_err(|e| GlasError::msg(format!("failed to start line editor: {}", e)))?;
+    let mut color = repl_color_auto();
     rl.set_helper(Some(GlasHelper {
         names: completion_names.clone(),
+        color,
     }));
     println!(
         "glas — Glasperlenspiel {} cartridge: {} bead(s) · :help for moves",
@@ -3094,6 +3250,29 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
                 session.engine.clear_interrupt();
                 crate::interrupt::clear();
                 let trimmed = complete.trim();
+                if trimmed == ":color" || trimmed.starts_with(":color ") {
+                    let arg = trimmed.strip_prefix(":color").unwrap_or("").trim();
+                    let new_color = match arg.to_ascii_lowercase().as_str() {
+                        "" => {
+                            println!("color: {}", if color { "on" } else { "off" });
+                            continue;
+                        }
+                        "auto" => repl_color_auto(),
+                        "on" | "always" | "true" | "1" => true,
+                        "off" | "never" | "false" | "0" => false,
+                        _ => {
+                            println!("! usage: :color [auto|on|off]");
+                            continue;
+                        }
+                    };
+                    color = new_color;
+                    rl.set_helper(Some(GlasHelper {
+                        names: completion_names.clone(),
+                        color,
+                    }));
+                    println!("color → {}", if color { "on" } else { "off" });
+                    continue;
+                }
                 let is_load = trimmed == ":load" || trimmed.starts_with(":load ");
                 match session.handle_line(&complete, color) {
                     Ok(lines) => {
@@ -3181,4 +3360,65 @@ pub fn run_play(file: &Path, engine: Engine, color: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn paint_respects_color_flag() {
+        let plain = Paint { color: false };
+        assert_eq!(plain.green("●"), "●");
+        assert_eq!(plain.red("∅"), "∅");
+        assert_eq!(plain.yellow("◇"), "◇");
+        assert_eq!(plain.cyan("#1"), "#1");
+        assert_eq!(plain.bold("x"), "x");
+        assert_eq!(plain.dim("x"), "x");
+
+        let colored = Paint { color: true };
+        assert!(colored.green("●").contains("\x1b[2;32m●\x1b[0m"));
+        assert!(colored.red("∅").contains("\x1b[2;31m∅\x1b[0m"));
+        assert!(colored.yellow("◇").contains("\x1b[2;33m◇\x1b[0m"));
+        assert!(colored.cyan("#1").contains("\x1b[2;36m#1\x1b[0m"));
+    }
+
+    #[test]
+    fn input_highlighter_distinguishes_doc_and_text_literals() {
+        let line = r#"let x = @"Solaris" + "Solaris"  # keep"#;
+        let colored = highlight_input_line(line);
+        assert!(colored.contains("\x1b[2;36m@\"Solaris\"\x1b[0m"));
+        assert!(colored.contains("\x1b[2;33m\"Solaris\"\x1b[0m"));
+        assert!(colored.contains("\x1b[2m# keep\x1b[0m"));
+        assert_eq!(strip_ansi(&colored), line);
+    }
+
+    #[test]
+    fn input_highlighter_preserves_operators_and_ignores_strings() {
+        let line = r#"TempleOS >> ?link"#;
+        let colored = highlight_input_line(line);
+        assert!(colored.contains("\x1b[1;36m>>\x1b[0m"));
+        assert!(!highlight_input_line("\"quoted >> text\"").contains("\x1b[1;36m>>\x1b[0m"));
+        assert_eq!(strip_ansi(&highlight_input_line("A >> B")), "A >> B");
+    }
 }

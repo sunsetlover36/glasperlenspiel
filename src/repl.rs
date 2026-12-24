@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -474,6 +474,116 @@ pub fn build_inspect_items(
         });
     }
     items
+}
+
+/// Parse a `pick` selection such as `K1 K3`, `K1,K3`, `K1-K3`, `all`, or `none`.
+pub fn parse_pick_selection(arg: &str, items: &[InspectItem]) -> Result<BTreeSet<String>> {
+    let tokens: Vec<&str> = arg
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Err(GlasError::msg(
+            "usage: pick K1 K3 [K4-K6 | all | none]",
+        ));
+    }
+    let mut selected = BTreeSet::new();
+    for token in &tokens {
+        let token = *token;
+        let lower = token.to_ascii_lowercase();
+        if matches!(lower.as_str(), "all" | "kept" | "keep") {
+            for item in items.iter().filter(|i| i.kept) {
+                selected.insert(item.id.clone());
+            }
+            continue;
+        }
+        if matches!(lower.as_str(), "none" | "clear") {
+            if tokens.len() != 1 {
+                return Err(GlasError::msg("pick none cannot be combined with other ids"));
+            }
+            return Ok(BTreeSet::new());
+        }
+        if let Some((a, b)) = token.split_once('-') {
+            let (a, b) = (a.trim(), b.trim());
+            let start = parse_kept_id_number(a).ok_or_else(|| {
+                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3)", token))
+            })?;
+            let end = parse_kept_id_number(b).ok_or_else(|| {
+                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3)", token))
+            })?;
+            if start > end {
+                return Err(GlasError::msg(format!(
+                    "invalid pick range '{}': start is greater than end",
+                    token
+                )));
+            }
+            for n in start..=end {
+                let id = format!("K{}", n);
+                let item = items
+                    .iter()
+                    .find(|it| it.id.eq_ignore_ascii_case(&id))
+                    .ok_or_else(|| GlasError::msg(format!("unknown inspect item '{}'", id)))?;
+                if !item.kept {
+                    return Err(GlasError::msg(format!(
+                        "rejected items cannot be ingested: '{}' (use show/open)",
+                        id
+                    )));
+                }
+                selected.insert(item.id.clone());
+            }
+            continue;
+        }
+        let Some(item) = items.iter().find(|it| it.id.eq_ignore_ascii_case(token)) else {
+            return Err(GlasError::msg(format!(
+                "unknown inspect item '{}' (use K1..K{}; rejected R* cannot be ingested)",
+                token,
+                items.iter().filter(|it| it.kept).count()
+            )));
+        };
+        if !item.kept {
+            return Err(GlasError::msg(format!(
+                "rejected items cannot be ingested: '{}' (use show/open to inspect)",
+                item.id
+            )));
+        }
+        selected.insert(item.id.clone());
+    }
+    Ok(selected)
+}
+
+/// Return only the kept `.jsonl` rows belonging to the selected `K#` documents.
+pub fn selected_keep_rows(
+    keep_rows: &[serde_json::Value],
+    items: &[InspectItem],
+    ids: &BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+    keep_rows
+        .iter()
+        .filter(|row| {
+            let dk = row
+                .get("doc_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = row
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            items.iter().any(|it| {
+                it.kept && ids.contains(&it.id) && it.doc_key == dk && it.title == title
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+fn parse_kept_id_number(token: &str) -> Option<usize> {
+    let rest = token.strip_prefix('K').or_else(|| token.strip_prefix('k'))?;
+    let n = rest.parse::<usize>().ok()?;
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
 }
 
 pub fn format_inspect_lines(items: &[InspectItem]) -> Vec<String> {
@@ -2232,12 +2342,36 @@ impl Session {
                 kept_docs, kept_chunks
             ))];
             out.extend(format_inspect_lines(&inspect_items));
-            out.push(p.dim("  (commands: open K1|R2 · show K1|R2 · y · n)"));
+            out.push(p.dim("  (commands: open K1|R2 · show K1|R2 · pick K1|K3 · y · n)"));
             out
         };
 
-        let mut do_ingest = || -> Result<Vec<String>> {
-            let inserted = ingest::ingest_path_with_options(&out_path, &cart_dir, None, false)?;
+        let write_selected_rows = |ids: &BTreeSet<String>| -> Result<Option<PathBuf>> {
+            let mut body = String::new();
+            for row in selected_keep_rows(&keep_rows, &inspect_items, ids) {
+                body.push_str(&serde_json::to_string(&row)?);
+                body.push('\n');
+            }
+            if body.is_empty() {
+                return Ok(None);
+            }
+            let path = stage_dir.join("selected.jsonl");
+            fs::write(&path, body)?;
+            Ok(Some(path))
+        };
+
+        let selection_stats = |ids: &BTreeSet<String>| -> (usize, usize) {
+            let docs = ids.len();
+            let chunks = inspect_items
+                .iter()
+                .filter(|it| ids.contains(&it.id))
+                .map(|it| it.chunks)
+                .sum();
+            (docs, chunks)
+        };
+
+        let mut do_ingest = |target: &Path| -> Result<Vec<String>> {
+            let inserted = ingest::ingest_path_with_options(target, &cart_dir, None, false)?;
             let total = self.engine.reload_cartridge()?;
             Ok(vec![
                 format!("ingested {} bead(s)", inserted),
@@ -2251,7 +2385,7 @@ impl Session {
 
         if parsed.yes {
             let mut all = lines;
-            all.extend(do_ingest()?);
+            all.extend(do_ingest(&out_path)?);
             return Ok(all);
         }
 
@@ -2262,9 +2396,10 @@ impl Session {
             }
             handle.flush()?;
         }
+        let mut selected_ids: Option<BTreeSet<String>> = None;
         loop {
             print!(
-                "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect] ",
+                "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect/pick] ",
                 kept_chunks,
                 kept_docs,
                 cart_dir.display()
@@ -2273,9 +2408,47 @@ impl Session {
             let mut answer = String::new();
             io::stdin().read_line(&mut answer)?;
             let trimmed_answer = answer.trim();
-            let lower_answer = trimmed_answer.to_ascii_lowercase();
-            match lower_answer.as_str() {
-                "" | "y" | "yes" => return do_ingest(),
+            let mut parts = trimmed_answer.splitn(2, char::is_whitespace);
+            let cmd = parts
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let rest = parts.next().unwrap_or("").trim();
+            match cmd.as_str() {
+                "" | "y" | "yes" => {
+                    let ids = if rest.is_empty() {
+                        match &selected_ids {
+                            Some(ids) if ids.is_empty() => {
+                                println!("nothing selected · use pick K1 K3 first");
+                                continue;
+                            }
+                            Some(ids) => Some(ids.clone()),
+                            None => None,
+                        }
+                    } else {
+                        match parse_pick_selection(rest, &inspect_items) {
+                            Ok(ids) if ids.is_empty() => {
+                                println!("nothing selected");
+                                continue;
+                            }
+                            Ok(ids) => Some(ids),
+                            Err(e) => {
+                                println!("{}", e);
+                                continue;
+                            }
+                        }
+                    };
+                    let target = if let Some(ids) = ids {
+                        let Some(path) = write_selected_rows(&ids)? else {
+                            println!("nothing selected");
+                            continue;
+                        };
+                        path
+                    } else {
+                        out_path.clone()
+                    };
+                    return do_ingest(&target);
+                }
                 "n" | "no" => return Ok(vec![p.dim("cancelled")]),
                 "i" | "inspect" => {
                     let mut handle = io::stdout().lock();
@@ -2284,43 +2457,58 @@ impl Session {
                     }
                     handle.flush()?;
                 }
-                _ => {
-                    let mut parts = trimmed_answer.splitn(2, char::is_whitespace);
-                    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
-                    let target_id = parts.next().unwrap_or("").trim();
-                    if matches!(cmd.as_str(), "open" | "o" | "show" | "s") {
-                        if target_id.is_empty() {
-                            println!("usage: open K1|R2 or show K1|R2");
-                            continue;
+                "pick" | "p" => {
+                    match parse_pick_selection(rest, &inspect_items) {
+                        Ok(ids) => {
+                            let (docs, chunks) = selection_stats(&ids);
+                            if docs == 0 {
+                                println!("selected 0 doc(s) · pick cleared");
+                            } else {
+                                println!(
+                                    "selected {} doc(s) · {} chunk(s) · [Y to ingest, pick none to clear]",
+                                    docs, chunks
+                                );
+                            }
+                            selected_ids = Some(ids);
                         }
-                        let Some(item) = inspect_items
-                            .iter()
-                            .find(|it| it.id.eq_ignore_ascii_case(target_id))
-                        else {
-                            println!(
-                                "unknown inspect item '{}' (use K1..K{} or R1..R{})",
-                                target_id,
-                                inspect_items.iter().filter(|it| it.kept).count(),
-                                inspect_items.iter().filter(|it| !it.kept).count()
-                            );
-                            continue;
-                        };
-                        if matches!(cmd.as_str(), "open" | "o") {
-                            println!("opening {}  {}", item.id, item.source_url);
-                            let _ = io::stdout().flush();
-                            if let Err(e) = open_url_in_browser(&item.source_url) {
-                                println!("{}", e);
-                            }
-                        } else {
-                            let mut handle = io::stdout().lock();
-                            for l in inspect_item_detail_lines(item) {
-                                writeln!(handle, "{}", l)?;
-                            }
-                            handle.flush()?;
+                        Err(e) => println!("{}", e),
+                    }
+                }
+                "open" | "o" | "show" | "s" => {
+                    if rest.is_empty() {
+                        println!("usage: open K1|R2 or show K1|R2");
+                        continue;
+                    }
+                    let Some(item) = inspect_items
+                        .iter()
+                        .find(|it| it.id.eq_ignore_ascii_case(rest))
+                    else {
+                        println!(
+                            "unknown inspect item '{}' (use K1..K{} or R1..R{})",
+                            rest,
+                            inspect_items.iter().filter(|it| it.kept).count(),
+                            inspect_items.iter().filter(|it| !it.kept).count()
+                        );
+                        continue;
+                    };
+                    if matches!(cmd.as_str(), "open" | "o") {
+                        println!("opening {}  {}", item.id, item.source_url);
+                        let _ = io::stdout().flush();
+                        if let Err(e) = open_url_in_browser(&item.source_url) {
+                            println!("{}", e);
                         }
                     } else {
-                        println!("please answer y, n, inspect, open K1|R2, or show K1|R2");
+                        let mut handle = io::stdout().lock();
+                        for l in inspect_item_detail_lines(item) {
+                            writeln!(handle, "{}", l)?;
+                        }
+                        handle.flush()?;
                     }
+                }
+                _ => {
+                    println!(
+                        "please answer y, n, inspect, pick K1 K3, open K1|R2, or show K1|R2"
+                    );
                 }
             }
         }

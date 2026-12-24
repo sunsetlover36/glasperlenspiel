@@ -8,7 +8,7 @@ Instead of chatting with an LLM or scrolling a feed, you load a local library of
 - **Refract one idea through another** (`A >> B`, non-commutative)
 - **Follow citations & analogies** (`A >> links`, `A : B :: C : ?`)
 - **Travel in time** (`(A @ 1960..1978) - (A @ 2005..2025)`)
-- **Cultivate personal taste** (`let me`, `me += ...`, `me -= ...`), inspect your taste map (`:map me`), and steer a web crawler with it (`:crawl <url> by me`)
+- **Cultivate personal taste** (`let me`, `me += ...`, `me -= ...`), inspect your taste map (`:map me`), and steer a web crawler with it (`:crawl <url> by me`; use `pick K1 K3` in the staging preview to ingest only chosen documents)
 - **Solve equations & test universal claims** (`solve`, `every`)
 
 Once a cartridge is embedded on disk, **all play is 100% offline with zero generative LLM calls** (except optional `:why`, `:prepare`, and Jev `:lens` commands).
@@ -256,7 +256,7 @@ Or live inside the REPL without leaving your game:
 :crawl https://example.com/essay --max-pages 20 by me - "crypto casino"
 ```
 
-When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Interactive terminals show a single live spinner status line; `-q/--quiet` keeps only the final summary, while `-v/--verbose` prints per-page and link-steering traces. On completion, preview `[Y/n/inspect]` lets you inspect `K1..` / `R1..` (`open K1`, `show K1`) and hot-reload the live cartridge in place without losing your move tree, `_`, symbols, or law mode.
+When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Interactive terminals show a single live spinner status line; `-q/--quiet` keeps only the final summary, while `-v/--verbose` prints per-page and link-steering traces. On completion, preview `[Y/n/inspect/pick]` lets you inspect `K1..` / `R1..` (`open K1`, `show K1`), select a subset with `pick K1 K3` or `pick K1-K3` (rejected `R*` are never ingestible), then `y` to ingest the selection and hot-reload the live cartridge in place without losing your move tree, `_`, symbols, or law mode.
 
 ### 5. Calibrated Jev Lenses (`glas lens` & `:lens`)
 

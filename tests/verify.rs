@@ -6185,6 +6185,50 @@ fn repl_add_accepts_rubric_and_min_score() {
 }
 
 #[test]
+fn pick_selection_parses_ranges_and_filters_kept_rows() {
+    use serde_json::json;
+    let kept = vec![
+        json!({"doc_key":"alpha","title":"Alpha","snippet":"a1"}),
+        json!({"doc_key":"alpha","title":"Alpha","snippet":"a2"}),
+        json!({"doc_key":"beta","title":"Beta","snippet":"b1"}),
+    ];
+    let rejected = vec![json!({
+        "doc_key":"reject",
+        "title":"Reject",
+        "reason":"jev_below_threshold",
+        "source_url":"https://example.com/reject"
+    })];
+    let items = glas::repl::build_inspect_items(&kept, &rejected);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].id, "K1");
+    assert_eq!(items[1].id, "K2");
+    assert_eq!(items[2].id, "R1");
+
+    let one = glas::repl::parse_pick_selection("K2", &items).unwrap();
+    assert_eq!(one.iter().cloned().collect::<Vec<_>>(), vec!["K2"]);
+    let rows = glas::repl::selected_keep_rows(&kept, &items, &one);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["doc_key"], "beta");
+
+    let range = glas::repl::parse_pick_selection("K1-K2", &items).unwrap();
+    assert_eq!(range.len(), 2);
+    let rows = glas::repl::selected_keep_rows(&kept, &items, &range);
+    assert_eq!(rows.len(), 3);
+
+    let all = glas::repl::parse_pick_selection("all", &items).unwrap();
+    assert_eq!(all.len(), 2);
+    let none = glas::repl::parse_pick_selection("none", &items).unwrap();
+    assert!(none.is_empty());
+
+    let err = glas::repl::parse_pick_selection("R1", &items)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rejected items cannot be ingested"), "{}", err);
+    assert!(glas::repl::parse_pick_selection("K9", &items).is_err());
+    assert!(glas::repl::parse_pick_selection("K2-K1", &items).is_err());
+}
+
+#[test]
 fn inspect_items_are_numbered_and_show_openable_urls() {
     use serde_json::json;
     let kept = vec![

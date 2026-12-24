@@ -3175,19 +3175,38 @@ impl Session {
 
 pub const CLEAR_SCREEN: &str = "\x1b[2J\x1b[3J\x1b[H";
 
-fn repl_color_auto() -> bool {
-    if env::var_os("NO_COLOR").is_some()
-        || env::var("TERM")
-            .map(|t| t.eq_ignore_ascii_case("dumb"))
-            .unwrap_or(false)
-    {
+fn repl_color_for(
+    no_color: bool,
+    term: Option<&str>,
+    glas_color: Option<&str>,
+    is_tty: bool,
+) -> bool {
+    if no_color {
         return false;
     }
-    match env::var("GLAS_COLOR").ok().as_deref() {
+    match glas_color {
         Some("always") | Some("on") | Some("1") | Some("true") => true,
         Some("never") | Some("off") | Some("0") | Some("false") => false,
-        _ => io::stdout().is_terminal(),
+        _ => {
+            if term
+                .map(|t| t.eq_ignore_ascii_case("dumb"))
+                .unwrap_or(false)
+            {
+                false
+            } else {
+                is_tty
+            }
+        }
     }
+}
+
+fn repl_color_auto() -> bool {
+    repl_color_for(
+        env::var_os("NO_COLOR").is_some(),
+        env::var("TERM").ok().as_deref(),
+        env::var("GLAS_COLOR").ok().as_deref(),
+        io::stdout().is_terminal(),
+    )
 }
 
 pub fn run_repl(mut engine: Engine) -> Result<()> {
@@ -3388,6 +3407,16 @@ mod color_tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn color_auto_respects_no_color_dumb_term_and_override() {
+        assert!(repl_color_for(false, Some("xterm-256color"), None, true));
+        assert!(!repl_color_for(false, Some("xterm-256color"), None, false));
+        assert!(!repl_color_for(true, Some("xterm-256color"), None, true));
+        assert!(!repl_color_for(false, Some("dumb"), None, true));
+        assert!(repl_color_for(false, Some("dumb"), Some("always"), true));
+        assert!(!repl_color_for(false, Some("xterm"), Some("never"), true));
     }
 
     #[test]

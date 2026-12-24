@@ -256,7 +256,7 @@ Or live inside the REPL without leaving your game:
 :crawl https://example.com/essay --max-pages 20 by me - "crypto casino"
 ```
 
-When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages. On completion, preview `[Y/n/inspect]` lets you inspect `K1..` / `R1..` (`open K1`, `show K1`) and hot-reload the live cartridge in place without losing your move tree, `_`, symbols, or law mode.
+When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Interactive terminals show a single live spinner status line; `-q/--quiet` keeps only the final summary, while `-v/--verbose` prints per-page and link-steering traces. On completion, preview `[Y/n/inspect]` lets you inspect `K1..` / `R1..` (`open K1`, `show K1`) and hot-reload the live cartridge in place without losing your move tree, `_`, symbols, or law mode.
 
 ### 5. Calibrated Jev Lenses (`glas lens` & `:lens`)
 

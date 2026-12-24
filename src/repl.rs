@@ -699,6 +699,8 @@ pub struct ParsedAddCommand {
     pub min_score: Option<f32>,
     pub no_jev: bool,
     pub yes: bool,
+    pub quiet: bool,
+    pub verbose: bool,
     pub by_expr: Option<String>,
 }
 
@@ -813,6 +815,8 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
     let mut min_score = None;
     let mut no_jev = false;
     let mut yes = false;
+    let mut quiet = false;
+    let mut verbose = false;
     let mut i = 0usize;
     while i < tokens.len() {
         let t = &tokens[i];
@@ -853,6 +857,8 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
             }
             "--no-jev" | "--no-jev-gate" => no_jev = true,
             "-y" | "--yes" => yes = true,
+            "-q" | "--quiet" => quiet = true,
+            "-v" | "--verbose" => verbose = true,
             other if other.starts_with("--") => {
                 return Err(GlasError::msg(format!("unknown :add/:crawl option '{}'", other)));
             }
@@ -869,7 +875,7 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         i += 1;
     }
     let target = target.ok_or_else(|| {
-        GlasError::msg("usage: :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y|--yes] [by <expr>]")
+        GlasError::msg("usage: :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q|--quiet] [-v|--verbose] [-y|--yes] [by <expr>]")
     })?;
     if focus.is_some() && by_expr.is_some() {
         return Err(GlasError::msg(
@@ -891,6 +897,8 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         min_score,
         no_jev,
         yes,
+        quiet,
+        verbose,
         by_expr,
     })
 }
@@ -2038,7 +2046,7 @@ impl Session {
                 "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :tree".into(),
                 "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                 "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
-                "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y] [by <expr>]".into(),
+                "     :add <url-or-path> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
                 "     :crawl <url> ... (same options; hot-reloads active cartridge after preview/ingest)".into(),
                 "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
             ]),
@@ -2135,6 +2143,8 @@ impl Session {
                 focus: parsed.focus.clone(),
                 steer,
                 cache_dir: Some(staging_root.clone()),
+                quiet: parsed.quiet,
+                verbose: parsed.verbose,
             };
             let summary = crawl::crawl_url(&parsed.target, &opts, scorer)?;
             (

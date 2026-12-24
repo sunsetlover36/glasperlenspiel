@@ -1,9 +1,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
 use rusqlite::{params, Connection, OpenFlags};
@@ -100,6 +103,23 @@ fn urlencode_component(s: &str) -> String {
     out
 }
 
+fn is_noise_wikipedia_link(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    lower.starts_with("list of ")
+        || lower.starts_with("outline of ")
+        || lower.starts_with("index of ")
+        || lower.contains("(disambiguation)")
+        || matches!(
+            lower.as_str(),
+            "isbn (identifier)"
+                | "doi (identifier)"
+                | "wayback machine"
+                | "issn"
+                | "oclc"
+                | "pubmed"
+        )
+}
+
 /// Returns `(language, title)` when `url` points at a Wikipedia article
 /// (`https://<lang>.wikipedia.org/wiki/<Title>`), excluding project and
 /// special namespaces such as `Special:`, `File:`, `Help:`, `Category:`,
@@ -167,7 +187,7 @@ fn fetch_wikipedia_extract(
     original_url: &str,
 ) -> Result<FetchedPage> {
     let api_url = format!(
-        "https://{}.wikipedia.org/w/api.php?action=query&prop=extracts%7Cinfo&explaintext=1&inprop=url&redirects=1&format=json&titles={}",
+        "https://{}.wikipedia.org/w/api.php?action=query&prop=extracts%7Cinfo%7Clinks&explaintext=1&inprop=url&plnamespace=0&pllimit=max&redirects=1&format=json&titles={}",
         lang,
         urlencode_component(title)
     );
@@ -183,12 +203,14 @@ fn fetch_wikipedia_extract(
             content_type: "text/plain; charset=utf-8".to_string(),
             final_url: original_url.to_string(),
             body: String::new(),
+            extra_anchors: Vec::new(),
         });
     }
     let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     let pages = parsed.pointer("/query/pages").and_then(|v| v.as_object());
     let mut extract = String::new();
     let mut resolved_url = original_url.to_string();
+    let mut extra_anchors = Vec::new();
     if let Some(obj) = pages {
         if let Some(page) = obj.values().next() {
             if let Some(e) = page.get("extract").and_then(|v| v.as_str()) {
@@ -199,6 +221,26 @@ fn fetch_wikipedia_extract(
                     resolved_url = u.to_string();
                 }
             }
+            if let Some(links) = page.get("links").and_then(|v| v.as_array()) {
+                for link in links {
+                    let Some(link_title) = link.get("title").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if is_noise_wikipedia_link(link_title) {
+                        continue;
+                    }
+                    let encoded = urlencode_component(&link_title.replace(' ', "_"));
+                    let target = format!("https://{}.wikipedia.org/wiki/{}", lang, encoded);
+                    let Some(canon) = canonicalize_url(&target) else {
+                        continue;
+                    };
+                    extra_anchors.push(AnchorCandidate {
+                        target_url: canon,
+                        anchor_text: link_title.to_string(),
+                        surrounding_context: String::new(),
+                    });
+                }
+            }
         }
     }
     Ok(FetchedPage {
@@ -206,6 +248,7 @@ fn fetch_wikipedia_extract(
         content_type: "text/plain; charset=utf-8".to_string(),
         final_url: resolved_url,
         body: extract,
+        extra_anchors,
     })
 }
 
@@ -232,6 +275,8 @@ pub struct CrawlOptions {
     pub focus: Option<String>,
     pub steer: Option<SteerTarget>,
     pub cache_dir: Option<PathBuf>,
+    pub quiet: bool,
+    pub verbose: bool,
 }
 
 impl CrawlOptions {
@@ -266,12 +311,106 @@ pub struct CrawlSummary {
     pub top_docs: Vec<(String, Option<f32>, Option<f32>)>,
 }
 
+struct CrawlProgress {
+    enabled: bool,
+    state: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CrawlProgress {
+    fn new(enabled: bool) -> Self {
+        let state = Arc::new(Mutex::new(String::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = if enabled {
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            Some(thread::spawn(move || {
+                const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let mut frame = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(line) = state.lock() {
+                        if !line.is_empty() {
+                            eprint!("\r\x1b[2K{} {}", FRAMES[frame % FRAMES.len()], *line);
+                            let _ = io::stderr().flush();
+                        }
+                    }
+                    frame = frame.wrapping_add(1);
+                    thread::sleep(Duration::from_millis(90));
+                }
+            }))
+        } else {
+            None
+        };
+        Self {
+            enabled,
+            state,
+            stop,
+            handle,
+        }
+    }
+
+    fn set(&self, text: impl Into<String>) {
+        if !self.enabled {
+            return;
+        }
+        if let Ok(mut line) = self.state.lock() {
+            *line = text.into();
+        }
+    }
+
+    fn clear_line(&self) {
+        if self.enabled {
+            eprint!("\r\x1b[2K");
+            let _ = io::stderr().flush();
+        }
+    }
+}
+
+impl Drop for CrawlProgress {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.clear_line();
+    }
+}
+
+fn compact_url_for_progress(raw: &str) -> String {
+    let short = if let Ok(u) = Url::parse(raw) {
+        let host = u.host_str().unwrap_or("");
+        let path = u.path().trim_end_matches('/');
+        if path.is_empty() {
+            host.to_string()
+        } else {
+            format!("{}{}", host, path)
+        }
+    } else {
+        raw.to_string()
+    };
+    if short.chars().count() > 48 {
+        let tail: String = short
+            .chars()
+            .rev()
+            .take(45)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{}", tail)
+    } else {
+        short
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FetchedPage {
     pub status: u16,
     pub content_type: String,
     pub final_url: String,
     pub body: String,
+    pub extra_anchors: Vec<AnchorCandidate>,
 }
 
 pub trait PageFetcher {
@@ -314,11 +453,12 @@ impl PageFetcher for ReqwestFetcher {
             content_type,
             final_url,
             body,
+            extra_anchors: Vec::new(),
         })
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AnchorCandidate {
     pub target_url: String,
     pub anchor_text: String,
@@ -361,13 +501,14 @@ impl CrawlCache {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS http_cache (
+            "            CREATE TABLE IF NOT EXISTS http_cache (
                 url TEXT PRIMARY KEY,
                 status INTEGER NOT NULL,
                 content_type TEXT NOT NULL,
                 final_url TEXT NOT NULL,
                 body TEXT NOT NULL,
-                fetched_at INTEGER NOT NULL
+                fetched_at INTEGER NOT NULL,
+                extra_anchors TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS jev_cache (
                 model TEXT NOT NULL,
@@ -377,20 +518,28 @@ impl CrawlCache {
                 PRIMARY KEY(model, rubric, key)
             );",
         )?;
+        // Existing crawl caches predate extra_anchors; add the column lazily.
+        let _ = conn.execute(
+            "ALTER TABLE http_cache ADD COLUMN extra_anchors TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
         Ok(Self { conn })
     }
 
     fn get_http(&self, url: &str) -> Result<Option<FetchedPage>> {
         let mut stmt = self.conn.prepare(
-            "SELECT status, content_type, final_url, body FROM http_cache WHERE url = ?1",
+            "SELECT status, content_type, final_url, body, extra_anchors FROM http_cache WHERE url = ?1",
         )?;
         let mut rows = stmt.query(params![url])?;
         if let Some(row) = rows.next()? {
+            let raw_anchors: String = row.get(4).unwrap_or_else(|_| "[]".to_string());
+            let extra_anchors = serde_json::from_str(&raw_anchors).unwrap_or_default();
             Ok(Some(FetchedPage {
                 status: row.get::<_, i64>(0)? as u16,
                 content_type: row.get(1)?,
                 final_url: row.get(2)?,
                 body: row.get(3)?,
+                extra_anchors,
             }))
         } else {
             Ok(None)
@@ -402,16 +551,19 @@ impl CrawlCache {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let extra_anchors = serde_json::to_string(&page.extra_anchors)
+            .unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
-            "INSERT OR REPLACE INTO http_cache (url, status, content_type, final_url, body, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO http_cache (url, status, content_type, final_url, body, fetched_at, extra_anchors)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 url,
                 page.status as i64,
                 page.content_type,
                 page.final_url,
                 page.body,
-                now
+                now,
+                extra_anchors
             ],
         )?;
         Ok(())
@@ -536,6 +688,11 @@ pub fn crawl_url_with_fetcher(
 
     let cache = CrawlCache::open(&opts.cache_path())?;
     let existing = ExistingIndex::load(opts.cartridge.as_deref())?;
+    let progress_enabled = !opts.quiet
+        && io::stderr().is_terminal()
+        && env::var("TERM").map(|t| t != "dumb").unwrap_or(true);
+    let progress = CrawlProgress::new(progress_enabled);
+    progress.set(format!("crawl starting · {}", compact_url_for_progress(&seed)));
 
     let mut rejected: Vec<RejectedItem> = Vec::new();
     let mut docs: Vec<CrawledDoc> = Vec::new();
@@ -551,14 +708,21 @@ pub fn crawl_url_with_fetcher(
 
     if opts.skip_existing {
         if let Some((dk, title)) = existing.urls.get(&seed) {
-            rejected.push(RejectedItem {
-                doc_key: dk.clone(),
-                title: title.clone(),
-                reason: "existing_source_url".to_string(),
-                jev_score: None,
-                full_text: String::new(),
-                source_url: seed.clone(),
-            });
+            if opts.depth > 0 && opts.max_pages > 1 {
+                // Existing hub/index pages still need to be traversed so their
+                // outgoing links can surface new articles.
+                seen_urls.insert(seed.clone());
+                queue.push_back((seed.clone(), 0));
+            } else {
+                rejected.push(RejectedItem {
+                    doc_key: dk.clone(),
+                    title: title.clone(),
+                    reason: "existing_source_url".to_string(),
+                    jev_score: None,
+                    full_text: String::new(),
+                    source_url: seed.clone(),
+                });
+            }
         } else {
             seen_urls.insert(seed.clone());
             queue.push_back((seed.clone(), 0));
@@ -585,28 +749,44 @@ pub fn crawl_url_with_fetcher(
         }
 
         // A Wikipedia article whose normalized title/doc_key already exists in
-        // the cartridge is skipped before spending a fetch on the API.
+        // the cartridge is skipped before spending a fetch on the API, unless
+        // we still need to traverse its outgoing links.
         if opts.skip_existing {
             if let Some((_, wtitle)) = wikipedia_article_url(&url) {
                 if let Some(dk) = existing.by_norm.get(&normalize_ref(&wtitle)) {
-                    rejected.push(RejectedItem {
-                        doc_key: dk.clone(),
-                        title: wtitle,
-                        reason: "existing_doc_key".to_string(),
-                        jev_score: None,
-                        full_text: String::new(),
-                        source_url: url.clone(),
-                    });
-                    continue;
+                    if depth >= opts.depth || opts.max_pages <= 1 {
+                        rejected.push(RejectedItem {
+                            doc_key: dk.clone(),
+                            title: wtitle,
+                            reason: "existing_doc_key".to_string(),
+                            jev_score: None,
+                            full_text: String::new(),
+                            source_url: url.clone(),
+                        });
+                        continue;
+                    }
                 }
             }
         }
 
+        progress.set(format!(
+            "crawl {}/{} · kept {} · rej {} · jev {} · fetching {}",
+            pages_fetched + 1,
+            opts.max_pages,
+            docs.len(),
+            rejected.len(),
+            jev_checked,
+            compact_url_for_progress(&url)
+        ));
         pages_fetched += 1;
-        let (page, cached) = match cache.get_http(&url)? {
-            Some(p) => (p, true),
-            None => {
-                let fetched = match fetcher.fetch(&url) {
+        let needs_anchor_refresh =
+            wikipedia_article_url(&url).is_some() && depth < opts.depth;
+        let (page, cached) = {
+            let cached_page = cache.get_http(&url)?;
+            match cached_page {
+                Some(p) if !(needs_anchor_refresh && p.extra_anchors.is_empty()) => (p, true),
+                _ => {
+                    let fetched = match fetcher.fetch(&url) {
                     Ok(p) => p,
                     Err(e) => {
                         rejected.push(RejectedItem {
@@ -622,15 +802,28 @@ pub fn crawl_url_with_fetcher(
                 };
                 cache.put_http(&url, &fetched)?;
                 (fetched, false)
+                }
             }
         };
-        eprintln!(
-            "[crawling {}/{}] {}{}",
+        if opts.verbose {
+            progress.clear_line();
+            eprintln!(
+                "[crawling {}/{}] {}{}",
+                pages_fetched,
+                opts.max_pages,
+                url,
+                if cached { " (cached)" } else { "" }
+            );
+        }
+        progress.set(format!(
+            "crawl {}/{} · kept {} · rej {} · jev {} · {}",
             pages_fetched,
             opts.max_pages,
-            url,
-            if cached { " (cached)" } else { "" }
-        );
+            docs.len(),
+            rejected.len(),
+            jev_checked,
+            compact_url_for_progress(&url)
+        ));
 
         if !(200..300).contains(&page.status) {
             rejected.push(RejectedItem {
@@ -658,11 +851,14 @@ pub fn crawl_url_with_fetcher(
             continue;
         }
 
-        let extracted = if mime == "text/plain" {
+        let mut extracted = if mime == "text/plain" {
             extract_plain_text(&page.body, &page.final_url)
         } else {
             extract_html_article(&page.body, &page.final_url)
         };
+        if !page.extra_anchors.is_empty() {
+            extracted.anchors.extend(page.extra_anchors.clone());
+        }
         let source_url = extracted
             .canonical_url
             .clone()
@@ -687,25 +883,17 @@ pub fn crawl_url_with_fetcher(
             continue;
         }
 
-        if opts.skip_existing
-            && (existing.doc_keys.contains(&base_key.to_lowercase())
-                || existing.urls.contains_key(&source_url))
-        {
-            let reason = if existing.doc_keys.contains(&base_key.to_lowercase()) {
-                "existing_doc_key"
+        let existing_skip_reason = if opts.skip_existing {
+            if existing.doc_keys.contains(&base_key.to_lowercase()) {
+                Some("existing_doc_key")
+            } else if existing.urls.contains_key(&source_url) {
+                Some("existing_source_url")
             } else {
-                "existing_source_url"
-            };
-            rejected.push(RejectedItem {
-                doc_key: base_key,
-                title,
-                reason: reason.to_string(),
-                jev_score: None,
-                full_text: extracted.full_text,
-                source_url,
-            });
-            continue;
-        }
+                None
+            }
+        } else {
+            None
+        };
 
         let mut doc_key = base_key.clone();
         let mut suffix = 2usize;
@@ -716,7 +904,7 @@ pub fn crawl_url_with_fetcher(
 
         let mut jev_score: Option<f32> = None;
         let mut jev_rejected: Option<f32> = None;
-        if opts.jev_gate {
+        if opts.jev_gate && existing_skip_reason.is_none() {
             let scorer = jev.expect("checked above");
             let rubric = opts.rubric.trim();
             if rubric.is_empty() {
@@ -735,10 +923,24 @@ pub fn crawl_url_with_fetcher(
                 jev_fetched += 1;
                 prob
             };
-            eprintln!(
-                "[jev gate {}] {} -> {:.3}",
-                jev_checked, source_url, score
-            );
+            if opts.verbose {
+                progress.clear_line();
+                eprintln!(
+                    "[jev gate {}] {} -> {:.3}",
+                    jev_checked, source_url, score
+                );
+            }
+            progress.set(format!(
+                "crawl {}/{} · kept {} · rej {} · jev {}/{} -> {:.2} · {}",
+                pages_fetched,
+                opts.max_pages,
+                docs.len(),
+                rejected.len(),
+                jev_checked,
+                pages_fetched,
+                score,
+                compact_url_for_progress(&source_url)
+            ));
             if score < opts.min_score {
                 jev_rejected = Some(score);
             } else {
@@ -848,7 +1050,10 @@ pub fn crawl_url_with_fetcher(
                         .take(5)
                         .map(|(score, cand)| format!("{} ({:.2})", steer_trace_label(cand), score))
                         .collect();
-                    eprintln!("[steer] top links: {}", top_trace.join(", "));
+                    if opts.verbose {
+                        progress.clear_line();
+                        eprintln!("[steer] top links: {}", top_trace.join(", "));
+                    }
                     candidates = scored.into_iter().take(free).map(|(_, c)| c).collect();
                 } else if let Some(focus) = opts.focus.as_deref() {
                     if candidates.len() > free {
@@ -879,13 +1084,16 @@ pub fn crawl_url_with_fetcher(
                                 jev_fetched += 1;
                                 prob
                             };
-                            eprintln!(
-                                "[jev focus {}/{}] {} -> {:.3}",
-                                idx + 1,
-                                focus_checked,
-                                cand.target_url,
-                                score
-                            );
+                            if opts.verbose {
+                                progress.clear_line();
+                                eprintln!(
+                                    "[jev focus {}/{}] {} -> {:.3}",
+                                    idx + 1,
+                                    focus_checked,
+                                    cand.target_url,
+                                    score
+                                );
+                            }
                             if score >= opts.min_score {
                                 scored.push((score, cand));
                             }
@@ -907,6 +1115,18 @@ pub fn crawl_url_with_fetcher(
                     }
                 }
             }
+        }
+
+        if let Some(reason) = existing_skip_reason {
+            rejected.push(RejectedItem {
+                doc_key: base_key,
+                title,
+                reason: reason.to_string(),
+                jev_score: None,
+                full_text: extracted.full_text,
+                source_url,
+            });
+            continue;
         }
 
         if let Some(score) = jev_rejected {
@@ -1051,15 +1271,14 @@ pub fn crawl_url_with_fetcher(
         jev_fetched,
         top_docs,
     };
+    drop(progress);
     eprintln!(
-        "[crawl] summary: fetched {} page(s) · kept {} docs / {} chunks · rejected {} · links {} · jev cache hits {} / fetched {}",
+        "✓ crawl: {} page(s) · {} doc(s) / {} chunk(s) · {} rejected · {} link(s)",
         summary.pages_fetched,
         summary.kept_docs,
         summary.kept_chunks,
         summary.rejected,
         summary.links_resolved,
-        summary.jev_cache_hits,
-        summary.jev_fetched
     );
     Ok(summary)
 }

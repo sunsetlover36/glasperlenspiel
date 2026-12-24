@@ -4416,6 +4416,7 @@ impl CrawlFakeFetcher {
                     content_type: ct.to_string(),
                     final_url: final_url.to_string(),
                     body,
+                    extra_anchors: Vec::new(),
                 },
             );
         }
@@ -4485,6 +4486,8 @@ fn crawl_opts(out: PathBuf) -> crawl::CrawlOptions {
         focus: None,
         steer: None,
         cache_dir: None,
+        quiet: true,
+        verbose: false,
     }
 }
 
@@ -5553,6 +5556,119 @@ fn wikipedia_article_detection_and_existing_skip_before_fetch() {
 }
 
 #[test]
+fn existing_hub_still_traverses_child_links_when_depth_is_positive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cart_dir = tmp.path().join("cart");
+    let mut items = Vec::new();
+    add_doc(
+        &mut items,
+        "existing_hub",
+        "Existing Hub",
+        Some(2001),
+        vec![vec![1.0; ingest::LOCAL_DIM]],
+    );
+    Cartridge::create(&cart_dir, &items, &[]).unwrap();
+
+    let seed = "https://example.com/hub";
+    let child = "https://example.com/child";
+    let hub_html = crawl_html_doc(
+        "Existing Hub",
+        &[crawl_long_para("Existing hub navigation text.", 170)],
+        &[(child, "Child Essay")],
+    );
+    let child_html = crawl_html_doc(
+        "Child Essay",
+        &[crawl_long_para("New child essay body.", 170)],
+        &[],
+    );
+    let fetcher = CrawlFakeFetcher::new(vec![
+        (seed, 200, "text/html", seed, hub_html),
+        (child, 200, "text/html", child, child_html),
+    ]);
+
+    let out = tmp.path().join("out.jsonl");
+    let mut opts = crawl_opts(out);
+    opts.cartridge = Some(cart_dir);
+    opts.skip_existing = true;
+    opts.depth = 1;
+    opts.max_pages = 5;
+    let summary = crawl::crawl_url_with_fetcher(seed, &opts, &fetcher, None).unwrap();
+    assert_eq!(summary.pages_fetched, 2);
+    assert_eq!(summary.kept_docs, 1);
+    let kept = crawl::parse_rejected_rows(&opts.out).unwrap();
+    assert!(
+        kept.iter().any(|r| r["doc_key"] == "child_essay"),
+        "child essay should be kept: {:?}",
+        opts.out
+    );
+    let rejected = crawl::parse_rejected_rows(&opts.rejected_path()).unwrap();
+    assert!(
+        rejected.iter().any(|r| r["reason"] == "existing_doc_key"),
+        "{:?}",
+        rejected
+    );
+}
+
+#[test]
+fn crawl_traverses_extra_anchors_from_plain_text_wikipedia_fetcher() {
+    struct ExtraAnchorFetcher {
+        child: String,
+        child_html: String,
+    }
+    impl crawl::PageFetcher for ExtraAnchorFetcher {
+        fn fetch(&self, url: &str) -> glas::Result<crawl::FetchedPage> {
+            if url.ends_with("/wiki/Seed") {
+                Ok(crawl::FetchedPage {
+                    status: 200,
+                    content_type: "text/plain; charset=utf-8".to_string(),
+                    final_url: url.to_string(),
+                    body: format!(
+                        "Seed Title\n\n{}",
+                        crawl_long_para("Wikipedia seed article body.", 170)
+                    ),
+                    extra_anchors: vec![crawl::AnchorCandidate {
+                        target_url: self.child.clone(),
+                        anchor_text: "Child".to_string(),
+                        surrounding_context: String::new(),
+                    }],
+                })
+            } else {
+                Ok(crawl::FetchedPage {
+                    status: 200,
+                    content_type: "text/html".to_string(),
+                    final_url: url.to_string(),
+                    body: self.child_html.clone(),
+                    extra_anchors: Vec::new(),
+                })
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = "https://en.wikipedia.org/wiki/Seed";
+    let child = "https://en.wikipedia.org/wiki/Child";
+    let fetcher = ExtraAnchorFetcher {
+        child: child.to_string(),
+        child_html: crawl_html_doc(
+            "Child",
+            &[crawl_long_para("Child article body.", 170)],
+            &[],
+        ),
+    };
+    let out = tmp.path().join("out.jsonl");
+    let mut opts = crawl_opts(out);
+    opts.depth = 1;
+    opts.max_pages = 5;
+    opts.skip_existing = false;
+    let summary = crawl::crawl_url_with_fetcher(seed, &opts, &fetcher, None).unwrap();
+    assert_eq!(summary.pages_fetched, 2);
+    assert_eq!(summary.kept_docs, 2);
+    let kept = crawl::parse_rejected_rows(&opts.out).unwrap();
+    assert!(kept.iter().any(|r| r["doc_key"] == "seed_title"), "{:?}", kept);
+    assert!(kept.iter().any(|r| r["doc_key"] == "child"), "{:?}", kept);
+}
+
+#[test]
 fn steer_trace_labels_include_host_for_short_anchors() {
     let short = crawl::AnchorCandidate {
         target_url: "https://example.substack.com/p/deep-essay".to_string(),
@@ -6058,6 +6174,9 @@ fn repl_add_accepts_rubric_and_min_score() {
     assert_eq!(local.rubric.as_deref(), Some("Personal notes"));
     assert_eq!(local.min_score, Some(0.2));
     assert!(local.yes);
+
+    let quiet = glas::repl::parse_add_command("https://example.com -q -v").unwrap();
+    assert!(quiet.quiet && quiet.verbose);
 
     assert!(glas::repl::parse_add_command("https://example.com --min-score 1.5").is_err());
     assert!(glas::repl::parse_add_command("https://example.com --min-score nope").is_err());

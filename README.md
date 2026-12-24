@@ -31,7 +31,7 @@ Once a cartridge is embedded on disk, **all play is 100% offline with zero gener
 Requires Rust (`cargo`).
 
 ```sh
-git clone <repo-url>
+git clone https://github.com/sunsetlover36/glasperlenspiel.git
 cd glasperlenspiel
 cargo build --release
 ```

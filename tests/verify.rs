@@ -7095,6 +7095,135 @@ fn repl_links_preview_and_crawl_from_witness_expression() {
 }
 
 #[test]
+fn wave_crawl_globally_ranks_links_across_multiple_seeds() {
+    with_empty_embedding_keys(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_dir = tmp.path().join("wave-cart");
+        let dim = 64usize;
+        let alpha_text = "Alpha Signal — Alpha Signal";
+        let beta_text = "Beta Signal — Beta Signal";
+        let alpha_vec = ingest::hash_embed_dim(alpha_text, dim);
+        let beta_vec = ingest::hash_embed_dim(beta_text, dim);
+        let mut items = Vec::new();
+        items.push(NewBead {
+            doc_key: "alpha_doc".to_string(),
+            title: "Alpha Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha".to_string(),
+            snippet: "alpha".to_string(),
+            full_text: "alpha doc".to_string(),
+            model: "local-hash-64".to_string(),
+            vector: alpha_vec.clone(),
+        });
+        items.push(NewBead {
+            doc_key: "alpha_doc_2".to_string(),
+            title: "Alpha Doc Two".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://alpha2".to_string(),
+            snippet: "alpha2".to_string(),
+            full_text: "alpha doc two".to_string(),
+            model: "local-hash-64".to_string(),
+            vector: alpha_vec.clone(),
+        });
+        items.push(NewBead {
+            doc_key: "beta_doc".to_string(),
+            title: "Beta Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://beta".to_string(),
+            snippet: "beta".to_string(),
+            full_text: "beta doc".to_string(),
+            model: "local-hash-64".to_string(),
+            vector: beta_vec.clone(),
+        });
+        for i in 10..16usize {
+            let mut v = vec![0.0f32; dim];
+            v[i] = 1.0;
+            items.push(NewBead {
+                doc_key: format!("distractor_{}", i),
+                title: format!("Distractor {}", i),
+                section: "Lead".to_string(),
+                year: None,
+                source_url: format!("test://d/{}", i),
+                snippet: "distractor".to_string(),
+                full_text: format!("distractor {}", i),
+                model: "local-hash-64".to_string(),
+                vector: v,
+            });
+        }
+        Cartridge::create(&cart_dir, &items, &[]).unwrap();
+        let mut engine = Engine::open(&cart_dir).unwrap();
+        engine
+            .execute("let me = @\"Alpha Doc\" + @\"Alpha Doc Two\"")
+            .unwrap();
+        engine.execute("let B = @\"Beta Doc\"").unwrap();
+        let crystal = engine.eval_steer_crystal("me - B").unwrap();
+        let steer = crawl::SteerTarget {
+            crystal,
+            data: engine.cartridge.data.clone(),
+            mode: engine.law,
+            cartridge_dir: cart_dir.clone(),
+        };
+
+        let seed1 = "https://seed-one.example/page";
+        let seed2 = "https://seed-two.example/page";
+        let high1 = "https://good.example/one";
+        let high2 = "https://good.example/two";
+        let low1 = "https://bad.example/one";
+        let low2 = "https://bad.example/two";
+        let seed1_html = format!(
+            "<!doctype html><html><head><title>Seed One</title></head><body><article><h1>Seed One</h1>\
+             <p>{}</p><p><a href=\"{}\">Beta Signal</a></p>\
+             <p><a href=\"{}\">Beta Signal</a></p></article></body></html>",
+            crawl_long_para("Seed one prose.", 170),
+            low1,
+            low2
+        );
+        let seed2_html = format!(
+            "<!doctype html><html><head><title>Seed Two</title></head><body><article><h1>Seed Two</h1>\
+             <p>{}</p><p><a href=\"{}\">Alpha Signal</a></p>\
+             <p><a href=\"{}\">Alpha Signal</a></p></article></body></html>",
+            crawl_long_para("Seed two prose.", 170),
+            high1,
+            high2
+        );
+        let child = |title: &str, body: &str| {
+            crawl_html_doc(title, &[crawl_long_para(body, 170)], &[])
+        };
+        let fetcher = CrawlFakeFetcher::new(vec![
+            (seed1, 200, "text/html", seed1, seed1_html),
+            (seed2, 200, "text/html", seed2, seed2_html),
+            (high1, 200, "text/html", high1, child("High One", "High one prose.")),
+            (high2, 200, "text/html", high2, child("High Two", "High two prose.")),
+            (low1, 200, "text/html", low1, child("Low One", "Low one prose.")),
+            (low2, 200, "text/html", low2, child("Low Two", "Low two prose.")),
+        ]);
+        let out = tmp.path().join("wave.jsonl");
+        let mut opts = crawl_opts(out);
+        opts.cartridge = Some(cart_dir.clone());
+        opts.depth = 1;
+        opts.max_pages = 4;
+        opts.skip_existing = true;
+        opts.steer = Some(steer);
+        let seeded = vec![seed1.to_string(), seed2.to_string()];
+        crawl::crawl_urls_with_fetcher(&seeded, &opts, &fetcher, None).unwrap();
+        let calls = fetcher.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|u| u == high1) && calls.iter().any(|u| u == high2),
+            "global steer must select seed #2 high-scoring links: {:?}",
+            calls
+        );
+        assert!(
+            !calls.iter().any(|u| u == low1) && !calls.iter().any(|u| u == low2),
+            "seed #1 low-scoring links must not fill the wave budget: {:?}",
+            calls
+        );
+    });
+}
+
+#[test]
 fn map_dense_cluster_guarantees_external_pulls() {
     let (_tmp, dir) = build_dense_pull_fixture();
     let mut session = Session::new(Engine::open(&dir).unwrap());

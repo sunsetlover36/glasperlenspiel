@@ -821,10 +821,25 @@ pub fn crawl_urls_with_fetcher(
         queue.push_back((seed.clone(), 0));
     }
 
-    while let Some((url, depth)) = queue.pop_front() {
+    while !queue.is_empty() {
         if pages_fetched >= opts.max_pages {
             break;
         }
+        let wave_depth = queue.front().map(|(_, d)| *d).unwrap_or(0);
+        let mut wave: Vec<String> = Vec::new();
+        while let Some((u, d)) = queue.pop_front() {
+            if d != wave_depth {
+                queue.push_front((u, d));
+                break;
+            }
+            wave.push(u);
+        }
+        let mut wave_candidates: Vec<AnchorCandidate> = Vec::new();
+        let mut wave_seen: HashSet<String> = HashSet::new();
+        for url in wave {
+            if pages_fetched >= opts.max_pages {
+                break;
+            }
         if is_filtered_url(&url) {
             rejected.push(RejectedItem {
                 doc_key: ingest::slug(&title_from_url_str(&url)),
@@ -843,7 +858,7 @@ pub fn crawl_urls_with_fetcher(
         if opts.skip_existing {
             if let Some((_, wtitle)) = wikipedia_article_url(&url) {
                 if let Some(dk) = existing.by_norm.get(&normalize_ref(&wtitle)) {
-                    if depth >= opts.depth || opts.max_pages <= 1 {
+                    if wave_depth >= opts.depth || opts.max_pages <= 1 {
                         rejected.push(RejectedItem {
                             doc_key: dk.clone(),
                             title: wtitle,
@@ -869,7 +884,7 @@ pub fn crawl_urls_with_fetcher(
         ));
         pages_fetched += 1;
         let needs_anchor_refresh =
-            wikipedia_article_url(&url).is_some() && depth < opts.depth;
+            wikipedia_article_url(&url).is_some() && wave_depth < opts.depth;
         let (page, cached) = {
             let cached_page = cache.get_http(&url)?;
             match cached_page {
@@ -1037,12 +1052,10 @@ pub fn crawl_urls_with_fetcher(
             }
         }
 
-        // Enqueue links up to the remaining page budget (and rank by --focus if tight).
-        // A hub/index page rejected by the Jev gate is not kept as a document, but its
-        // outgoing links are still traversed so valuable references are not lost.
-        if depth < opts.depth {
-            let mut candidates: Vec<AnchorCandidate> = Vec::new();
-            let mut local_seen: HashSet<String> = HashSet::new();
+        // Collect all valid outbound candidates for this depth wave. A
+        // hub/index page rejected by the Jev gate is not kept as a document,
+        // but its outgoing links are still traversed.
+        if wave_depth < opts.depth {
             for a in &extracted.anchors {
                 let target = match canonicalize_url(&a.target_url) {
                     Some(t) => t,
@@ -1061,7 +1074,7 @@ pub fn crawl_urls_with_fetcher(
                         }
                     }
                 }
-                if !local_seen.insert(target.clone()) {
+                if !wave_seen.insert(target.clone()) {
                     continue;
                 }
                 if seen_urls.contains(&target) {
@@ -1082,17 +1095,60 @@ pub fn crawl_urls_with_fetcher(
                         continue;
                     }
                 }
-                candidates.push(AnchorCandidate {
+                wave_candidates.push(AnchorCandidate {
                     target_url: target,
                     anchor_text: a.anchor_text.clone(),
                     surrounding_context: a.surrounding_context.clone(),
                 });
             }
+        }
 
-            let free = opts
-                .max_pages
-                .saturating_sub(pages_fetched + queue.len());
-            if free > 0 && !candidates.is_empty() {
+        if let Some(reason) = existing_skip_reason {
+            rejected.push(RejectedItem {
+                doc_key: base_key,
+                title,
+                reason: reason.to_string(),
+                jev_score: None,
+                full_text: extracted.full_text,
+                source_url,
+            });
+            continue;
+        }
+
+        if let Some(score) = jev_rejected {
+            rejected.push(RejectedItem {
+                doc_key,
+                title,
+                reason: "jev_below_threshold".to_string(),
+                jev_score: Some(score),
+                full_text: extracted.full_text,
+                source_url,
+            });
+            continue;
+        }
+
+        used_doc_keys.insert(doc_key.to_lowercase());
+        let anchors = extracted.anchors;
+        let steer_score = steer_scores_by_url.get(&source_url).copied();
+        docs.push(CrawledDoc {
+            doc_key,
+            title,
+            year: extracted.year,
+            source_url,
+            full_text: extracted.full_text,
+            anchors,
+            resolved_links: Vec::new(),
+            jev_score,
+            steer_score,
+        });
+        }
+
+        // Rank the combined candidate pool from this entire depth wave
+        // globally, then enqueue only the top `free` links for the next wave.
+        if wave_depth < opts.depth && !wave_candidates.is_empty() {
+            let free = opts.max_pages.saturating_sub(pages_fetched);
+            if free > 0 {
+                let mut candidates = wave_candidates;
                 if let Some(steer) = &opts.steer {
                     let scored = score_anchors_with_steer(candidates, steer)?;
                     for (score, cand) in &scored {
@@ -1116,7 +1172,8 @@ pub fn crawl_urls_with_fetcher(
                         if rubric.is_empty() {
                             return Err(GlasError::msg("--focus rubric cannot be empty"));
                         }
-                        let mut scored: Vec<(f32, AnchorCandidate)> = Vec::with_capacity(candidates.len());
+                        let mut scored: Vec<(f32, AnchorCandidate)> =
+                            Vec::with_capacity(candidates.len());
                         for (idx, cand) in candidates.into_iter().enumerate() {
                             focus_checked += 1;
                             let key = format!("focus:{}", cand.target_url);
@@ -1164,50 +1221,11 @@ pub fn crawl_urls_with_fetcher(
                 }
                 for cand in candidates {
                     if seen_urls.insert(cand.target_url.clone()) {
-                        queue.push_back((cand.target_url, depth + 1));
+                        queue.push_back((cand.target_url, wave_depth + 1));
                     }
                 }
             }
         }
-
-        if let Some(reason) = existing_skip_reason {
-            rejected.push(RejectedItem {
-                doc_key: base_key,
-                title,
-                reason: reason.to_string(),
-                jev_score: None,
-                full_text: extracted.full_text,
-                source_url,
-            });
-            continue;
-        }
-
-        if let Some(score) = jev_rejected {
-            rejected.push(RejectedItem {
-                doc_key,
-                title,
-                reason: "jev_below_threshold".to_string(),
-                jev_score: Some(score),
-                full_text: extracted.full_text,
-                source_url,
-            });
-            continue;
-        }
-
-        used_doc_keys.insert(doc_key.to_lowercase());
-        let anchors = extracted.anchors;
-        let steer_score = steer_scores_by_url.get(&source_url).copied();
-        docs.push(CrawledDoc {
-            doc_key,
-            title,
-            year: extracted.year,
-            source_url,
-            full_text: extracted.full_text,
-            anchors,
-            resolved_links: Vec::new(),
-            jev_score,
-            steer_score,
-        });
     }
 
     // Resolve inter-article links across the kept crawl batch and existing cartridge.

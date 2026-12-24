@@ -6226,6 +6226,28 @@ fn pick_selection_parses_ranges_and_filters_kept_rows() {
     assert!(err.contains("rejected items cannot be ingested"), "{}", err);
     assert!(glas::repl::parse_pick_selection("K9", &items).is_err());
     assert!(glas::repl::parse_pick_selection("K2-K1", &items).is_err());
+
+    assert_eq!(
+        glas::repl::parse_show_selection("K1..K2", &items).unwrap(),
+        vec!["K1", "K2"]
+    );
+    assert_eq!(
+        glas::repl::parse_show_selection("K2, R1", &items).unwrap(),
+        vec!["K2", "R1"]
+    );
+    assert_eq!(
+        glas::repl::parse_show_selection("kept", &items).unwrap(),
+        vec!["K1", "K2"]
+    );
+    assert_eq!(
+        glas::repl::parse_show_selection("rejected", &items).unwrap(),
+        vec!["R1"]
+    );
+    assert_eq!(
+        glas::repl::parse_show_selection("all", &items).unwrap(),
+        vec!["K1", "K2", "R1"]
+    );
+    assert!(glas::repl::parse_show_selection("K1..K9", &items).is_err());
 }
 
 #[test]

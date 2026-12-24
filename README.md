@@ -185,7 +185,7 @@ Meta-commands do not increment the move counter.
 | `:symbols` | List cultivated personal symbols and Jev lenses |
 | `:lens <name> [@ <seed>] = "<rubric>"` | Score 120 distinct docs via Typesafe Jev, cache `jev_scores`, show coverage & card |
 | `:add <path> [-y]` | Stage local `.md`/`.txt`/`.jsonl`, preview kept/rejected, ingest & hot-reload |
-| `:add <url>` / `:crawl <url>` | Crawl URLs (no LLM) with optional `by <expr>` algebra steering, `--rubric`, `--min-score`, `[Y/n/inspect]`, hot-reload |
+| `:add <url>` / `:crawl <url>` | Crawl URLs (no LLM) with optional `by <expr>` algebra steering, `--rubric`, `--min-score`, `pick`/`show` staging, hot-reload |
 | `:why [<expr>] ["question"]` | Optional dry OpenRouter explainer: sends up to 4 witnesses (`full_text`) for concise grounded bullets |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |

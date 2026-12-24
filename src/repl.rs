@@ -503,13 +503,16 @@ pub fn parse_pick_selection(arg: &str, items: &[InspectItem]) -> Result<BTreeSet
             }
             return Ok(BTreeSet::new());
         }
-        if let Some((a, b)) = token.split_once('-') {
+        if let Some((a, b)) = token
+            .split_once("..")
+            .or_else(|| token.split_once('-'))
+        {
             let (a, b) = (a.trim(), b.trim());
             let start = parse_kept_id_number(a).ok_or_else(|| {
-                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3)", token))
+                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3 or K1..K3)", token))
             })?;
             let end = parse_kept_id_number(b).ok_or_else(|| {
-                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3)", token))
+                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3 or K1..K3)", token))
             })?;
             if start > end {
                 return Err(GlasError::msg(format!(
@@ -574,6 +577,107 @@ pub fn selected_keep_rows(
         })
         .cloned()
         .collect()
+}
+
+/// Parse targets for `show`: exact ids, ranges (`K1-K3`, `K1..K3`, `R1-R3`),
+/// comma/space lists, or `all` / `kept` / `rejected`.
+pub fn parse_show_selection(arg: &str, items: &[InspectItem]) -> Result<Vec<String>> {
+    let tokens: Vec<&str> = arg
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Err(GlasError::msg(
+            "usage: show K1-K3 | show K1,K3 | show R1..R5 | show all",
+        ));
+    }
+    let mut wanted = BTreeSet::new();
+    for token in &tokens {
+        let token = *token;
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "all" => {
+                wanted.extend(items.iter().map(|it| it.id.clone()));
+                continue;
+            }
+            "kept" | "keep" => {
+                wanted.extend(items.iter().filter(|it| it.kept).map(|it| it.id.clone()));
+                continue;
+            }
+            "rejected" | "reject" => {
+                wanted.extend(items.iter().filter(|it| !it.kept).map(|it| it.id.clone()));
+                continue;
+            }
+            _ => {}
+        }
+        if let Some((a, b)) = token
+            .split_once("..")
+            .or_else(|| token.split_once('-'))
+        {
+            let (a, b) = (a.trim(), b.trim());
+            let Some((pa, start)) = parse_any_id_number(a) else {
+                return Err(GlasError::msg(format!(
+                    "invalid show range '{}' (expected K1-K3 or R1-R3)",
+                    token
+                )));
+            };
+            let Some((pb, end)) = parse_any_id_number(b) else {
+                return Err(GlasError::msg(format!(
+                    "invalid show range '{}' (expected K1-K3 or R1-R3)",
+                    token
+                )));
+            };
+            if pa != pb {
+                return Err(GlasError::msg(format!(
+                    "invalid show range '{}': endpoints must have the same prefix",
+                    token
+                )));
+            }
+            if start > end {
+                return Err(GlasError::msg(format!(
+                    "invalid show range '{}': start is greater than end",
+                    token
+                )));
+            }
+            for n in start..=end {
+                let id = format!("{}{}", pa, n);
+                if let Some(item) = items.iter().find(|it| it.id.eq_ignore_ascii_case(&id)) {
+                    wanted.insert(item.id.clone());
+                } else {
+                    return Err(GlasError::msg(format!("unknown inspect item '{}'", id)));
+                }
+            }
+            continue;
+        }
+        let Some(item) = items.iter().find(|it| it.id.eq_ignore_ascii_case(token)) else {
+            return Err(GlasError::msg(format!(
+                "unknown inspect item '{}' (use K1..K{} or R1..R{})",
+                token,
+                items.iter().filter(|it| it.kept).count(),
+                items.iter().filter(|it| !it.kept).count()
+            )));
+        };
+        wanted.insert(item.id.clone());
+    }
+    Ok(items
+        .iter()
+        .filter(|it| wanted.contains(&it.id))
+        .map(|it| it.id.clone())
+        .collect())
+}
+
+fn parse_any_id_number(token: &str) -> Option<(char, usize)> {
+    let mut chars = token.chars();
+    let prefix = chars.next()?.to_ascii_uppercase();
+    if prefix != 'K' && prefix != 'R' {
+        return None;
+    }
+    let n = chars.as_str().parse::<usize>().ok()?;
+    if n == 0 {
+        None
+    } else {
+        Some((prefix, n))
+    }
 }
 
 fn parse_kept_id_number(token: &str) -> Option<usize> {
@@ -2342,7 +2446,6 @@ impl Session {
                 kept_docs, kept_chunks
             ))];
             out.extend(format_inspect_lines(&inspect_items));
-            out.push(p.dim("  (commands: open K1|R2 · show K1|R2 · pick K1|K3 · y · n)"));
             out
         };
 
@@ -2399,7 +2502,7 @@ impl Session {
         let mut selected_ids: Option<BTreeSet<String>> = None;
         loop {
             print!(
-                "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect/pick] ",
+                "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect/pick/show/open] ",
                 kept_chunks,
                 kept_docs,
                 cart_dir.display()
@@ -2474,9 +2577,32 @@ impl Session {
                         Err(e) => println!("{}", e),
                     }
                 }
-                "open" | "o" | "show" | "s" => {
+                "show" | "s" => {
                     if rest.is_empty() {
-                        println!("usage: open K1|R2 or show K1|R2");
+                        println!("usage: show K1-K3 | show K1,K3 | show R1..R5 | show all");
+                        continue;
+                    }
+                    match parse_show_selection(rest, &inspect_items) {
+                        Ok(ids) => {
+                            let mut handle = io::stdout().lock();
+                            for id in ids {
+                                if let Some(item) = inspect_items
+                                    .iter()
+                                    .find(|it| it.id.eq_ignore_ascii_case(&id))
+                                {
+                                    for l in inspect_item_detail_lines(item) {
+                                        writeln!(handle, "{}", l)?;
+                                    }
+                                }
+                            }
+                            handle.flush()?;
+                        }
+                        Err(e) => println!("{}", e),
+                    }
+                }
+                "open" | "o" => {
+                    if rest.is_empty() {
+                        println!("usage: open K1|R2");
                         continue;
                     }
                     let Some(item) = inspect_items
@@ -2491,23 +2617,15 @@ impl Session {
                         );
                         continue;
                     };
-                    if matches!(cmd.as_str(), "open" | "o") {
-                        println!("opening {}  {}", item.id, item.source_url);
-                        let _ = io::stdout().flush();
-                        if let Err(e) = open_url_in_browser(&item.source_url) {
-                            println!("{}", e);
-                        }
-                    } else {
-                        let mut handle = io::stdout().lock();
-                        for l in inspect_item_detail_lines(item) {
-                            writeln!(handle, "{}", l)?;
-                        }
-                        handle.flush()?;
+                    println!("opening {}  {}", item.id, item.source_url);
+                    let _ = io::stdout().flush();
+                    if let Err(e) = open_url_in_browser(&item.source_url) {
+                        println!("{}", e);
                     }
                 }
                 _ => {
                     println!(
-                        "please answer y, n, inspect, pick K1 K3, open K1|R2, or show K1|R2"
+                        "please answer y, n, inspect, pick K1 K3, show K1-K3, show all, or open K1|R2"
                     );
                 }
             }

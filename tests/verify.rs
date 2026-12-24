@@ -8396,3 +8396,157 @@ fn repl_delete_removes_symbols_and_lenses_persistently() {
     assert!(err.contains(":load replay scope"), "{}", err);
     assert!(session.engine.symbol("keep").is_some());
 }
+
+#[test]
+fn bracket_list_syntax_and_membership_semantics() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    assert!(glas::parser::parse_expr_str("[]").is_err());
+    assert!(glas::parser::parse_expr_str("[[alpha_1]]").is_err());
+    let list = glas::parser::parse_expr_str("[alpha_1, beta_1]").unwrap();
+    assert_eq!(list.to_string(), "[alpha_1, beta_1]");
+
+    session.handle_line("let team", false).unwrap();
+    session
+        .handle_line("team += @\"Alpha One\"", false)
+        .unwrap();
+    let out = session
+        .handle_line("@\"Alpha One\" in [team, @\"Beta One\"]", false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("✓ true"), "{}", out);
+    let out = session
+        .handle_line("@\"Gamma One\" in [team, @\"Beta One\"]", false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("✗ false"), "{}", out);
+    let out = session
+        .handle_line("@\"Gamma One\" !in [team, @\"Beta One\"]", false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("✓ true"), "{}", out);
+    let out = session
+        .handle_line("@\"Alpha One\" !in [team, @\"Beta One\"]", false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("✗ false"), "{}", out);
+
+    let err = session
+        .handle_line("[alpha_1, beta_1]", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("list literal"), "{}", err);
+}
+
+#[test]
+fn bracket_list_unscored_lens_membership_is_honest() {
+    let (_tmp, dir) = build_lens_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data().clone();
+    let id_a = data.centroids["doc_a"].bead_ids[0];
+    engine.cartridge.set_jev_score("lens", id_a, 0.9).unwrap();
+    engine
+        .cartridge
+        .upsert_jev_lens("lens", "R", "jev-latest", 1)
+        .unwrap();
+    drop(engine);
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let out = session
+        .handle_line("@\"Doc C\" !in [lens]", false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("? unscored"), "{}", out);
+    let out = session
+        .handle_line("@\"Doc A\" in [lens]", false)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("✓ true"), "{}", out);
+}
+
+#[test]
+fn bracket_list_horizons_union_solve_and_every() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session
+        .handle_line("let h1 = @\"Alpha One\"", false)
+        .unwrap();
+    session
+        .handle_line("let h2 = @\"Gamma One\"", false)
+        .unwrap();
+
+    let result = session
+        .engine
+        .execute("solve x: [h1, h2] { x != () }")
+        .unwrap();
+    match result {
+        RunResult::Solved(report) => {
+            let has_alpha = report
+                .solutions
+                .iter()
+                .any(|s| s.label == "alpha_1" || s.label == "h1");
+            let has_gamma = report
+                .solutions
+                .iter()
+                .any(|s| s.label == "gamma_1" || s.label == "h2");
+            assert!(has_alpha, "missing alpha horizon member: {:?}", report.solutions);
+            assert!(has_gamma, "missing gamma horizon member: {:?}", report.solutions);
+            assert!(
+                !report
+                    .solutions
+                    .iter()
+                    .any(|s| s.label == "beta_1" || s.label == "beta_2"),
+                "out-of-horizon beta leaked: {:?}",
+                report.solutions
+            );
+        }
+        _ => panic!("expected solve system report"),
+    }
+
+    let every_out = session
+        .handle_line("every x: [h1, h2] { x != () }", false)
+        .unwrap()
+        .join("\n");
+    assert!(every_out.contains("✓ holds"), "{}", every_out);
+}
+
+#[test]
+fn bracket_list_multi_seed_crawl_resolution_and_parse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cart = tmp.path().join("canon");
+    let mut items = Vec::new();
+    let ids_a = add_doc(
+        &mut items,
+        "web_a",
+        "Web A",
+        None,
+        vec![vec![1.0, 0.0, 0.0, 0.0]],
+    );
+    let ids_b = add_doc(
+        &mut items,
+        "web_b",
+        "Web B",
+        None,
+        vec![vec![0.0, 1.0, 0.0, 0.0]],
+    );
+    items[ids_a[0]].source_url = "https://example.org/a".to_string();
+    items[ids_b[0]].source_url = "https://example.org/b".to_string();
+    Cartridge::create(&cart, &items, &[]).unwrap();
+    let mut engine = Engine::open(&cart).unwrap();
+    let (label, seeds) = engine
+        .resolve_crawl_seeds("[@\"Web A\", @\"Web B\"]", 4)
+        .unwrap();
+    assert_eq!(label, "[@\"Web A\", @\"Web B\"]");
+    assert_eq!(
+        seeds,
+        vec![
+            "https://example.org/a".to_string(),
+            "https://example.org/b".to_string()
+        ]
+    );
+
+    let parsed = glas::repl::parse_add_command("[^1, ^3] --max-pages 15 by me").unwrap();
+    assert_eq!(parsed.target, "[^1, ^3]");
+    assert_eq!(parsed.max_pages, Some(15));
+    assert_eq!(parsed.by_expr.as_deref(), Some("me"));
+}

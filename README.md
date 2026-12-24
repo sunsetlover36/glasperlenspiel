@@ -126,6 +126,7 @@ Prompt is `01> `, switching to `03b> ` on chess-style branches (`..> ` for multi
 | `?A` | Boundary probe: highest-uncertainty bead near decision threshold |
 | `A >> ?` | Distant search outside `A`'s immediate neighborhood |
 | `A in B` / `A !in B` | First-class membership audit (works at prompt, in `solve`, and in `every`) |
+| `A in [B, C]` / `A !in [B, C]` | List membership: true if in **any** / **none** of the listed crystals (logical OR / NOR) |
 | `X * 2.5` / `0.5 * X` | Scale cultivation weight or operand influence |
 
 ### Symbols, Functions & Cultivation
@@ -160,6 +161,8 @@ solve x: (ars - me) {
     (x >> chaos) = (x >> order)
     x != @"Umberto Eco"
 }
+solve x: [craft, indep] { (x >> me) = (me >> x) }  # union of true horizon members
+solve x { (x >> ^1) = (x >> ^3); x !in [me, me24, ars] }
 
 # bridge(A, B) is a first-class expression, composable like any crystal:
 let mid = bridge(@"Lenin", @"Communism")
@@ -170,6 +173,8 @@ bridge(^1, ^7) @ 1960..1990
 every x: Religion { x in "Creator God" }
 every x: me { spark(x) != () }
 every x: Religion { x !in "RDBMS" }
+every x: ^1 { x in ["hypertext", "community", "craft"] }
+every x: [craft, indep] { x != () }        # union horizon; members of either
 
 # Chaordic solver: solve an equation from its local seeds into the open web
 :solve crawl x { (x >> ^1) = (x >> ^3); x !in me }
@@ -274,8 +279,10 @@ You can also crawl directly from the current board — `#1`, `_`, `%4#2`, `^1`, 
 ```text
 TempleOS >> "Socrates"
 :links #1 by me                         # preview uncrawled outbound links first
+:links [^1, ^3, @"The WELL"] by me      # multi-seed preview across several crystals
 :crawl #1 --max-pages 15 by me          # launch from the surfaced document(s)
 :crawl ^1 --max-pages 25 by me          # launch from a whole :map cluster
+:crawl [^2, ^4] --max-pages 15 by ^1    # multi-seed crawl (round-robin seed URLs)
 :crawl (#1 + #2) --max-pages 15 by ^1   # quoted/parenthesized expressions work too
 ```
 

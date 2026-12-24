@@ -488,6 +488,11 @@ fn collect_const_docs_walk(
                 }
             }
         }
+        Expr::List(items) => {
+            for e in items {
+                collect_const_docs_walk(symbols, e, doc_titles, idents, visited);
+            }
+        }
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             collect_const_docs_walk(symbols, e, doc_titles, idents, visited);
         }
@@ -665,34 +670,191 @@ fn web_horizon_score(
     }
 }
 
+#[derive(Clone)]
+struct HorizonSpec {
+    crystal: Crystal,
+    prep: Option<algebra::PreparedCenteredCore>,
+    h_naive: Option<Vec<f32>>,
+    pos_docs: BTreeSet<String>,
+    neg_docs: BTreeSet<String>,
+}
+
+impl HorizonSpec {
+    fn new(h: &Crystal, data: &CartridgeData, law: LawMode) -> Self {
+        let h_naive = algebra::crystal_centroid(&h.core).map(|v| algebra::normalize(&v));
+        let prep = if law == LawMode::Glas {
+            Some(algebra::PreparedCenteredCore::new(&h.core, &data.corpus_mean))
+        } else {
+            None
+        };
+        let pos_docs = h.core.pos.iter().filter_map(|w| w.doc_key.clone()).collect();
+        let neg_docs = h.core.neg.iter().filter_map(|w| w.doc_key.clone()).collect();
+        Self {
+            crystal: h.clone(),
+            prep,
+            h_naive,
+            pos_docs,
+            neg_docs,
+        }
+    }
+
+    fn allow_pos_doc(&self, dk: &str) -> bool {
+        self.pos_docs.contains(dk)
+            && !self.neg_docs.contains(dk)
+            && !self.crystal.core.excluded_docs.contains(dk)
+    }
+
+    fn doc_excluded(&self, dk: &str) -> bool {
+        self.crystal.core.excluded_docs.contains(dk)
+    }
+
+    fn doc_year_ok(&self, data: &CartridgeData, dk: &str) -> bool {
+        match self.crystal.core.year {
+            None => true,
+            Some((lo, hi)) => data
+                .centroids
+                .get(dk)
+                .map(|doc| {
+                    doc.bead_ids.iter().any(|id| {
+                        data.beads[*id]
+                            .year
+                            .map(|y| y >= lo && y <= hi)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false),
+        }
+    }
+
+    fn doc_score(&self, data: &CartridgeData, dk: &str, law: LawMode) -> f32 {
+        doc_horizon_score(
+            &self.crystal,
+            data,
+            dk,
+            self.prep.as_ref(),
+            self.h_naive.as_deref(),
+            law,
+        )
+    }
+
+    fn every_doc_score(&self, data: &CartridgeData, dk: &str, law: LawMode) -> f32 {
+        every_doc_horizon_score(
+            &self.crystal,
+            data,
+            dk,
+            self.prep.as_ref(),
+            self.h_naive.as_deref(),
+            law,
+        )
+    }
+
+    fn symbol_score(&self, c: &Crystal, data: &CartridgeData, law: LawMode) -> f32 {
+        symbol_horizon_score(
+            &self.crystal,
+            c,
+            data,
+            self.prep.as_ref(),
+            self.h_naive.as_deref(),
+            law,
+        )
+    }
+
+    fn web_score(&self, wc: &WebCandidate, data: &CartridgeData, law: LawMode) -> f32 {
+        web_horizon_score(
+            &self.crystal,
+            wc,
+            data,
+            self.prep.as_ref(),
+            self.h_naive.as_deref(),
+            law,
+        )
+    }
+}
+
+fn eval_horizon_crystals(
+    ctx: &EvalCtx<'_>,
+    expr: &Expr,
+    verb: &str,
+    label: &str,
+) -> Result<Vec<Crystal>> {
+    let exprs: Vec<&Expr> = match expr {
+        Expr::List(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    if exprs.is_empty() {
+        return Err(GlasError::msg("empty horizon list is not allowed"));
+    }
+    let mut out = Vec::with_capacity(exprs.len());
+    for item in exprs {
+        let value = eval_expr(ctx, item)?;
+        let crystal = match value {
+            Value::Crystal(c) => c,
+            Value::Rotor(_) => {
+                return Err(GlasError::msg(format!(
+                    "{} horizon must evaluate to a crystal, not a rotor",
+                    verb
+                )));
+            }
+        };
+        if !crystal.from_lens
+            && crystal.core.pos.is_empty()
+            && crystal.core.neg.is_empty()
+        {
+            if verb == "every" {
+                return Err(GlasError::msg(format!(
+                    "every horizon '{}' has neither a lens nor positive/negative poles",
+                    label
+                )));
+            }
+            return Err(GlasError::msg(format!(
+                "{} horizon has neither a lens nor positive/negative poles",
+                verb
+            )));
+        }
+        out.push(crystal);
+    }
+    Ok(out)
+}
+
 /// Convert ephemeral web candidates into solver candidates, skipping any whose
-/// `doc_key` already exists locally. When a horizon is supplied, enforce the
-/// same horizon affinity threshold as local documents.
+/// `doc_key` already exists locally. When horizons are supplied, enforce the
+/// same horizon affinity threshold as local documents against any member.
 fn build_extra_candidates(
     extra: &[WebCandidate],
     data: &CartridgeData,
     law: LawMode,
-    horizon: Option<(&Crystal, Option<&algebra::PreparedCenteredCore>, Option<&[f32]>)>,
+    horizons: Option<&[HorizonSpec]>,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
     for wc in extra {
         if data.centroids.contains_key(&wc.doc_key) {
             continue;
         }
-        let horizon_score = match horizon {
+        let horizon_score = match horizons {
             None => None,
-            Some((h, prep, h_naive)) => {
-                let s = web_horizon_score(h, wc, data, prep, h_naive, law);
+            Some(specs) => {
                 let tau = horizon_tau(law);
-                let explicit_member = h
-                    .core
-                    .pos
-                    .iter()
-                    .any(|p| p.doc_key.as_deref() == Some(wc.doc_key.as_str()));
-                if s < tau && !explicit_member {
+                let mut best = 0.0f32;
+                let mut allowed = false;
+                for spec in specs {
+                    let s = spec.web_score(wc, data, law);
+                    let explicit_member = spec
+                        .crystal
+                        .core
+                        .pos
+                        .iter()
+                        .any(|p| p.doc_key.as_deref() == Some(wc.doc_key.as_str()));
+                    if s >= tau || explicit_member {
+                        allowed = true;
+                        if s > best {
+                            best = s;
+                        }
+                    }
+                }
+                if !allowed {
                     continue;
                 }
-                Some(s)
+                Some(best)
             }
         };
         out.push(Candidate {
@@ -1121,6 +1283,80 @@ fn eval_crystal_as_side(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Crystal> {
     }
 }
 
+fn combine_membership_details(
+    details: &[MembershipDetail],
+    mode: LawMode,
+) -> MembershipDetail {
+    if details.is_empty() {
+        return membership_detail(false, 0.0, membership_tau(mode));
+    }
+    let membership = details.iter().any(|d| d.membership);
+    let any_unscored = details.iter().any(|d| d.unscored);
+    let support = details
+        .iter()
+        .map(|d| d.support)
+        .fold(0.0f32, f32::max)
+        .clamp(0.0, 1.0);
+    let scored_count = details.iter().map(|d| d.scored_count).sum();
+    let total_count = details.iter().map(|d| d.total_count).sum();
+    let threshold = if membership {
+        details
+            .iter()
+            .filter(|d| d.membership)
+            .map(|d| d.threshold)
+            .fold(f32::INFINITY, f32::min)
+    } else {
+        details
+            .iter()
+            .map(|d| d.threshold)
+            .fold(0.0f32, f32::max)
+    };
+    let threshold = if threshold.is_finite() && threshold > 0.0 {
+        threshold
+    } else {
+        membership_tau(mode)
+    };
+    MembershipDetail {
+        membership,
+        support,
+        threshold,
+        unscored: !membership && any_unscored,
+        scored_count,
+        total_count,
+    }
+}
+
+/// Evaluate `lhs in rhs` / `lhs !in rhs` where `rhs` may be a single crystal
+/// expression or a bracket list (`[A, B, C]`). A list is logical OR: membership
+/// holds if any listed target contains `lhs`; `!in` (negated by callers)
+/// therefore requires none of them to contain `lhs`.
+fn eval_membership_rhs_detail(
+    ctx: &EvalCtx<'_>,
+    lc: &Crystal,
+    rhs: &Expr,
+) -> Result<MembershipDetail> {
+    match rhs {
+        Expr::List(items) => {
+            if items.is_empty() {
+                return Err(GlasError::msg("empty list [] is not allowed"));
+            }
+            let mut details = Vec::with_capacity(items.len());
+            for item in items {
+                if matches!(item, Expr::List(_)) {
+                    return Err(GlasError::msg("nested lists are not allowed"));
+                }
+                let rc = eval_crystal_as_side(ctx, item)?;
+                details.push(eval_membership_detail(ctx.data, lc, &rc, ctx.law));
+            }
+            Ok(combine_membership_details(&details, ctx.law))
+        }
+        _ => {
+            let rc = eval_crystal_as_side(ctx, rhs)?;
+            Ok(eval_membership_detail(ctx.data, lc, &rc, ctx.law))
+        }
+    }
+}
+
 fn evaluate_system_constraint(
     ctx: &EvalCtx<'_>,
     constraint: &SolveConstraint,
@@ -1181,24 +1417,22 @@ fn evaluate_system_constraint(
         }
         SolveConstraint::Member { lhs, rhs } => {
             let lc = eval_side_crystal(ctx, lhs)?;
-            let rc = eval_side_crystal(ctx, rhs)?;
-            let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
-            if ok {
-                Some(ConstraintScore::Positive(support.clamp(0.0, 1.0)))
+            let detail = eval_membership_rhs_detail(ctx, &lc, rhs).ok()?;
+            if detail.membership && !detail.unscored {
+                Some(ConstraintScore::Positive(detail.support.clamp(0.0, 1.0)))
             } else {
                 None
             }
         }
         SolveConstraint::NotMember { lhs, rhs } => {
             let lc = eval_side_crystal(ctx, lhs)?;
-            let rc = eval_side_crystal(ctx, rhs)?;
-            let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
-            if !ok {
-                let tau = membership_tau(ctx.law);
-                let margin = (1.0 - (support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                Some(ConstraintScore::Margin(margin))
-            } else {
+            let detail = eval_membership_rhs_detail(ctx, &lc, rhs).ok()?;
+            if detail.unscored || detail.membership {
                 None
+            } else {
+                let tau = membership_tau(ctx.law);
+                let margin = (1.0 - (detail.support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                Some(ConstraintScore::Margin(margin))
             }
         }
     }
@@ -1327,36 +1561,47 @@ fn evaluate_every_constraint(
                 _ => (false, None, 1.0),
             }
         }
-        SolveConstraint::Member { lhs, rhs } => {
-            match (eval_side_crystal(ctx, lhs), eval_side_crystal(ctx, rhs)) {
-                (Some(lc), Some(rc)) => {
-                    let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
-                    let tau = membership_tau(ctx.law);
-                    if ok {
-                        (true, Some(ConstraintScore::Positive(support.clamp(0.0, 1.0))), 0.0)
+        SolveConstraint::Member { lhs, rhs } => match eval_side_crystal(ctx, lhs) {
+            Some(lc) => match eval_membership_rhs_detail(ctx, &lc, rhs) {
+                Ok(detail) => {
+                    let tau = if detail.threshold > 0.0 {
+                        detail.threshold
                     } else {
-                        let sev = (1.0 - (support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        (false, None, sev)
+                        membership_tau(ctx.law)
+                    };
+                    if detail.membership && !detail.unscored {
+                        (
+                            true,
+                            Some(ConstraintScore::Positive(detail.support.clamp(0.0, 1.0))),
+                            0.0,
+                        )
+                    } else {
+                        let sev =
+                            (1.0 - (detail.support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        (false, None, if detail.unscored { 1.0 } else { sev })
                     }
                 }
-                _ => (false, None, 1.0),
-            }
-        }
-        SolveConstraint::NotMember { lhs, rhs } => {
-            match (eval_side_crystal(ctx, lhs), eval_side_crystal(ctx, rhs)) {
-                (Some(lc), Some(rc)) => {
-                    let (ok, support) = eval_membership(ctx.data, &lc, &rc, ctx.law);
-                    let tau = membership_tau(ctx.law);
-                    if !ok {
-                        let margin = (1.0 - (support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                Err(_) => (false, None, 1.0),
+            },
+            None => (false, None, 1.0),
+        },
+        SolveConstraint::NotMember { lhs, rhs } => match eval_side_crystal(ctx, lhs) {
+            Some(lc) => match eval_membership_rhs_detail(ctx, &lc, rhs) {
+                Ok(detail) => {
+                    if detail.unscored {
+                        (false, None, 1.0)
+                    } else if !detail.membership {
+                        let tau = membership_tau(ctx.law);
+                        let margin = (1.0 - (detail.support / tau).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                         (true, Some(ConstraintScore::Margin(margin)), 0.0)
                     } else {
-                        (false, None, support.clamp(0.40, 1.0))
+                        (false, None, detail.support.clamp(0.40, 1.0))
                     }
                 }
-                _ => (false, None, 1.0),
-            }
-        }
+                Err(_) => (false, None, 1.0),
+            },
+            None => (false, None, 1.0),
+        },
     }
 }
 
@@ -1645,13 +1890,15 @@ impl Engine {
 
         if let SolveKind::System(sys) = kind {
             if let Some(h) = &sys.horizon {
-                if let Ok(Value::Crystal(c)) = self.eval_ast(h) {
-                    for w in &c.witnesses {
-                        push_const_doc(&mut const_docs, &mut doc_seen, w.doc_key.clone());
-                    }
-                    for p in &c.core.pos {
-                        if let Some(dk) = &p.doc_key {
-                            push_const_doc(&mut const_docs, &mut doc_seen, dk.clone());
+                if let Ok(cs) = self.eval_expr_crystal_list(h) {
+                    for c in cs {
+                        for w in &c.witnesses {
+                            push_const_doc(&mut const_docs, &mut doc_seen, w.doc_key.clone());
+                        }
+                        for p in &c.core.pos {
+                            if let Some(dk) = &p.doc_key {
+                                push_const_doc(&mut const_docs, &mut doc_seen, dk.clone());
+                            }
                         }
                     }
                 }
@@ -1738,9 +1985,11 @@ impl Engine {
         let mut parts: Vec<Crystal> = Vec::new();
         if let SolveKind::System(sys) = kind {
             if let Some(h) = &sys.horizon {
-                if let Ok(Value::Crystal(c)) = self.eval_ast(h) {
-                    if !c.is_empty() {
-                        parts.push(c);
+                if let Ok(cs) = self.eval_expr_crystal_list(h) {
+                    for c in cs {
+                        if !c.is_empty() {
+                            parts.push(c);
+                        }
                     }
                 }
             }
@@ -1783,6 +2032,26 @@ impl Engine {
         Engine::new(cartridge)
     }
 
+
+    fn eval_expr_crystal_list(&mut self, expr: &Expr) -> Result<Vec<Crystal>> {
+        let items: Vec<&Expr> = match expr {
+            Expr::List(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match self.eval_ast(item)? {
+                Value::Crystal(c) => out.push(c),
+                Value::Rotor(_) => {
+                    return Err(GlasError::msg(
+                        "horizon must evaluate to a crystal, not a rotor",
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Evaluate a steering expression in the current REPL state and return a
     /// non-empty Crystal (used by algebra-steered crawling).
     pub fn eval_steer_crystal(&mut self, expr_src: &str) -> Result<Crystal> {
@@ -1819,57 +2088,77 @@ impl Engine {
         }
         let expr = parser::parse_expr_str(&label)
             .map_err(|e| GlasError::msg(format!("invalid crawl seed expression '{}': {}", label, e)))?;
-        let value = self.eval_ast(&expr)?;
-        let crystal = match value {
-            Value::Crystal(c) => c,
-            Value::Rotor(_) => {
-                return Err(GlasError::msg(format!(
-                    "crawl seed expression '{}' must evaluate to a Crystal, not a Rotor",
-                    label
-                )))
-            }
+        let exprs: Vec<&Expr> = match &expr {
+            Expr::List(items) => items.iter().collect(),
+            _ => vec![&expr],
         };
-        let max_seeds = max_seeds.max(1);
-        let mut seeds: Vec<String> = Vec::new();
-        let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut seen_docs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        {
-            let data = &self.cartridge.data;
-            for w in &crystal.witnesses {
-                if seeds.len() >= max_seeds {
-                    break;
+        if exprs.is_empty() {
+            return Err(GlasError::msg("empty list [] is not allowed"));
+        }
+        let mut crystals: Vec<Crystal> = Vec::with_capacity(exprs.len());
+        for item in exprs {
+            match self.eval_ast(item)? {
+                Value::Crystal(c) => crystals.push(c),
+                Value::Rotor(_) => {
+                    return Err(GlasError::msg(format!(
+                        "crawl seed expression '{}' must evaluate to a Crystal, not a Rotor",
+                        label
+                    )))
                 }
+            }
+        }
+        let max_seeds = max_seeds.max(1);
+        let data = &self.cartridge.data;
+        let mut per_crystal: Vec<Vec<String>> = Vec::with_capacity(crystals.len());
+        for crystal in &crystals {
+            let mut urls: Vec<String> = Vec::new();
+            let mut seen_urls: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut seen_docs: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for w in &crystal.witnesses {
                 push_seed_bead(
                     data,
                     w.bead_id,
-                    max_seeds,
-                    &mut seeds,
+                    usize::MAX,
+                    &mut urls,
                     &mut seen_urls,
                     &mut seen_docs,
                 );
             }
-            if seeds.len() < max_seeds {
-                for wv in &crystal.core.pos {
-                    if seeds.len() >= max_seeds {
-                        break;
-                    }
-                    let Some(dk) = wv.doc_key.as_deref() else {
-                        continue;
-                    };
-                    let Some(doc) = data.centroids.get(dk) else {
-                        continue;
-                    };
-                    for id in doc.bead_ids.iter().take(4) {
-                        push_seed_bead(
-                            data,
-                            *id,
-                            max_seeds,
-                            &mut seeds,
-                            &mut seen_urls,
-                            &mut seen_docs,
-                        );
+            for wv in &crystal.core.pos {
+                let Some(dk) = wv.doc_key.as_deref() else {
+                    continue;
+                };
+                let Some(doc) = data.centroids.get(dk) else {
+                    continue;
+                };
+                for id in doc.bead_ids.iter().take(4) {
+                    push_seed_bead(
+                        data,
+                        *id,
+                        usize::MAX,
+                        &mut urls,
+                        &mut seen_urls,
+                        &mut seen_docs,
+                    );
+                }
+            }
+            per_crystal.push(urls);
+        }
+        // Round-robin across crystal members so a verbose first operand does
+        // not consume every seed slot in `[A, B, C]`.
+        let mut seeds: Vec<String> = Vec::new();
+        let mut global_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let max_len = per_crystal.iter().map(|urls| urls.len()).max().unwrap_or(0);
+        'outer: for round in 0..max_len {
+            for urls in &per_crystal {
+                if let Some(url) = urls.get(round) {
+                    if global_seen.insert(url.clone()) {
+                        seeds.push(url.clone());
                         if seeds.len() >= max_seeds {
-                            break;
+                            break 'outer;
                         }
                     }
                 }
@@ -2254,6 +2543,11 @@ impl Engine {
                     }
                 }
             }
+            Expr::List(items) => {
+                for e in items {
+                    Self::collect_literals_walk(symbols, e, out, seen_texts, visited_symbols);
+                }
+            }
             Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
                 Self::collect_literals_walk(symbols, e, out, seen_texts, visited_symbols);
             }
@@ -2524,13 +2818,12 @@ impl Engine {
                 Ok(RunResult::Every(report))
             }
             Stmt::CheckMember { lhs, rhs, negated } => {
-                let (lc, rc) = algebra::with_peek(false, || -> Result<(Crystal, Crystal)> {
+                let (lc, detail) = algebra::with_peek(false, || -> Result<(Crystal, MembershipDetail)> {
                     let ctx = self.base_ctx();
                     let lc = eval_crystal_as_side(&ctx, &lhs)?;
-                    let rc = eval_crystal_as_side(&ctx, &rhs)?;
-                    Ok((lc, rc))
+                    let detail = eval_membership_rhs_detail(&ctx, &lc, &rhs)?;
+                    Ok((lc, detail))
                 })?;
-                let detail = eval_membership_detail(self.data(), &lc, &rc, self.law);
                 let holds = if detail.unscored {
                     false
                 } else if negated {
@@ -4070,35 +4363,15 @@ impl Engine {
     fn build_system_candidates(
         &self,
         system: &SolveSystem,
-        horizon_crystal: Option<&Crystal>,
+        horizon_specs: Option<&[HorizonSpec]>,
         extra: &[WebCandidate],
     ) -> Result<(Vec<Candidate>, usize)> {
         let data = self.data();
         let all_exprs = system.all_exprs();
         let referenced_notes = self.referenced_note_docs(&all_exprs, &system.var);
 
-        if let Some(h) = horizon_crystal {
+        if let Some(specs) = horizon_specs {
             let tau = horizon_tau(self.law);
-            let h_naive = algebra::crystal_centroid(&h.core).map(|v| algebra::normalize(&v));
-            let prep = if self.law == LawMode::Glas {
-                Some(algebra::PreparedCenteredCore::new(&h.core, &data.corpus_mean))
-            } else {
-                None
-            };
-            let h_pos_docs: BTreeSet<String> = h
-                .core
-                .pos
-                .iter()
-                .filter_map(|w| w.doc_key.clone())
-                .collect();
-            let h_neg_docs: BTreeSet<String> = h
-                .core
-                .neg
-                .iter()
-                .filter_map(|w| w.doc_key.clone())
-                .collect();
-            let h_excluded = &h.core.excluded_docs;
-
             let (symbol_candidates, alias_docs) =
                 self.collect_symbol_candidates(
                     &BTreeSet::new(),
@@ -4110,29 +4383,25 @@ impl Engine {
                 Doc(String),
             }
             let mut items: Vec<(f32, String, HorizonItem)> = Vec::new();
-            let allow_pos_doc = |dk: &str| -> bool {
-                h_pos_docs.contains(dk)
-                    && !h_neg_docs.contains(dk)
-                    && !h_excluded.contains(dk)
-            };
 
             for mut cand in symbol_candidates {
-                let hscore = match &cand.value {
-                    Value::Crystal(cr) => symbol_horizon_score(
-                        h,
-                        cr,
-                        data,
-                        prep.as_ref(),
-                        h_naive.as_deref(),
-                        self.law,
-                    ),
-                    Value::Rotor(_) => 0.0,
-                };
-                let allowed_by_source = cand
-                    .alias_doc
-                    .as_deref()
-                    .map(allow_pos_doc)
-                    .unwrap_or(false);
+                let mut hscore = 0.0f32;
+                let mut allowed_by_source = false;
+                for spec in specs {
+                    let s = match &cand.value {
+                        Value::Crystal(cr) => spec.symbol_score(cr, data, self.law),
+                        Value::Rotor(_) => 0.0,
+                    };
+                    if s > hscore {
+                        hscore = s;
+                    }
+                    if let Some(alias) = cand.alias_doc.as_deref() {
+                        if spec.allow_pos_doc(alias) {
+                            allowed_by_source = true;
+                        }
+                    }
+                }
+                let hscore = if hscore.is_finite() { hscore } else { 0.0 };
                 if hscore >= tau || allowed_by_source {
                     cand.horizon_score = Some(hscore);
                     items.push((hscore, cand.label.clone(), HorizonItem::Symbol(cand)));
@@ -4146,35 +4415,27 @@ impl Engine {
                 if dk.starts_with("note:") && !referenced_notes.contains(dk) {
                     continue;
                 }
-                if h_excluded.contains(dk) {
-                    continue;
-                }
-                if let Some((lo, hi)) = h.core.year {
-                    let in_year = data
-                        .centroids
-                        .get(dk)
-                        .map(|doc| {
-                            doc.bead_ids.iter().any(|id| {
-                                data.beads[*id]
-                                    .year
-                                    .map(|y| y >= lo && y <= hi)
-                                    .unwrap_or(false)
-                            })
-                        })
-                        .unwrap_or(false);
-                    if !in_year {
+                let mut hscore = 0.0f32;
+                let mut any_valid = false;
+                let mut explicit = false;
+                for spec in specs {
+                    if spec.doc_excluded(dk) || !spec.doc_year_ok(data, dk) {
                         continue;
                     }
+                    any_valid = true;
+                    if spec.allow_pos_doc(dk) {
+                        explicit = true;
+                    }
+                    let s = spec.doc_score(data, dk, self.law);
+                    if s > hscore {
+                        hscore = s;
+                    }
                 }
-                let hscore = doc_horizon_score(
-                    h,
-                    data,
-                    dk,
-                    prep.as_ref(),
-                    h_naive.as_deref(),
-                    self.law,
-                );
-                if hscore >= tau || allow_pos_doc(dk) {
+                if !any_valid {
+                    continue;
+                }
+                let hscore = if hscore.is_finite() { hscore } else { 0.0 };
+                if hscore >= tau || explicit {
                     items.push((hscore, dk.clone(), HorizonItem::Doc(dk.clone())));
                 }
             }
@@ -4242,12 +4503,7 @@ impl Engine {
                 }
             }
             if !extra.is_empty() {
-                let extras = build_extra_candidates(
-                    extra,
-                    data,
-                    self.law,
-                    Some((h, prep.as_ref(), h_naive.as_deref())),
-                );
+                let extras = build_extra_candidates(extra, data, self.law, Some(specs));
                 out.extend(extras);
             }
             let scanned = out.len();
@@ -4308,56 +4564,69 @@ impl Engine {
     fn build_every_horizon_members(
         &self,
         system: &EverySystem,
-        h: &Crystal,
+        horizons: &[Crystal],
     ) -> Result<Vec<Candidate>> {
         let data = self.data();
         let all_exprs = system.all_exprs();
         let referenced_notes = self.referenced_note_docs(&all_exprs, &system.var);
-        let horizon_ident = match &system.horizon {
-            Expr::Ident(name) if self.symbols.contains_key(name) => Some(name.clone()),
-            _ => None,
-        };
-        let h_naive = algebra::crystal_centroid(&h.core).map(|v| algebra::normalize(&v));
-        let prep = if self.law == LawMode::Glas {
-            Some(algebra::PreparedCenteredCore::new(&h.core, &data.corpus_mean))
-        } else {
-            None
-        };
-        let h_pos_docs: BTreeSet<String> = h
-            .core
-            .pos
+        let specs: Vec<HorizonSpec> = horizons
             .iter()
-            .filter_map(|w| w.doc_key.clone())
+            .map(|h| HorizonSpec::new(h, data, self.law))
             .collect();
-        let h_neg_docs: BTreeSet<String> = h
-            .core
-            .neg
-            .iter()
-            .filter_map(|w| w.doc_key.clone())
-            .collect();
-        let h_excluded = &h.core.excluded_docs;
-        let allow_pos_doc = |dk: &str| -> bool {
-            h_pos_docs.contains(dk)
-                && !h_neg_docs.contains(dk)
-                && !h_excluded.contains(dk)
-        };
-        let lens_note = lens_override_coverage(h)
-            .map(|(s, t)| format!(" (lens {}/{} scored)", s, t))
-            .unwrap_or_default();
-
-        let category_name: Option<String> = match &system.horizon {
-            Expr::Str(s) | Expr::Doc(s) => Some(s.trim().to_lowercase()),
-            Expr::Ident(name)
-                if !self.symbols.contains_key(name) && !self.lenses.contains_key(name) =>
-            {
-                Some(name.trim().to_lowercase())
+        let horizon_idents: BTreeSet<String> = match &system.horizon {
+            Expr::Ident(name) if self.symbols.contains_key(name) => {
+                let mut s = BTreeSet::new();
+                s.insert(name.clone());
+                s
             }
-            _ => None,
+            Expr::List(items) => items
+                .iter()
+                .filter_map(|e| match e {
+                    Expr::Ident(name) if self.symbols.contains_key(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        let lens_cov: Vec<(usize, usize)> = horizons
+            .iter()
+            .filter_map(lens_override_coverage)
+            .collect();
+        let lens_note = if lens_cov.len() == 1 {
+            format!(" (lens {}/{} scored)", lens_cov[0].0, lens_cov[0].1)
+        } else if !lens_cov.is_empty() {
+            format!(
+                " (lens coverage {})",
+                lens_cov
+                    .iter()
+                    .map(|(s, t)| format!("{}/{}", s, t))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
+
+        let category_for = |e: &Expr| -> Option<String> {
+            match e {
+                Expr::Str(s) | Expr::Doc(s) => Some(s.trim().to_lowercase()),
+                Expr::Ident(name)
+                    if !self.symbols.contains_key(name)
+                        && !self.lenses.contains_key(name) =>
+                {
+                    Some(name.trim().to_lowercase())
+                }
+                _ => None,
+            }
+        };
+        let category_names: Vec<String> = match &system.horizon {
+            Expr::List(items) => items.iter().filter_map(category_for).collect(),
+            other => category_for(other).into_iter().collect(),
         };
         let is_meta_echo = |dk: &str| -> bool {
-            let Some(cat) = &category_name else {
+            if category_names.is_empty() {
                 return false;
-            };
+            }
             let title = data
                 .centroids
                 .get(dk)
@@ -4366,14 +4635,16 @@ impl Engine {
                 .unwrap_or("");
             let nt = title.trim().to_lowercase();
             let nk = dk.replace('_', " ").trim().to_lowercase();
-            nt == *cat
-                || nk == *cat
-                || nt.starts_with("outline of ")
-                || nt.starts_with("list of ")
-                || nt.starts_with("index of ")
-                || nk.starts_with("outline of ")
-                || nk.starts_with("list of ")
-                || nk.starts_with("index of ")
+            category_names.iter().any(|cat| {
+                nt == *cat
+                    || nk == *cat
+                    || nt.starts_with("outline of ")
+                    || nt.starts_with("list of ")
+                    || nt.starts_with("index of ")
+                    || nk.starts_with("outline of ")
+                    || nk.starts_with("list of ")
+                    || nk.starts_with("index of ")
+            })
         };
 
         #[derive(Clone)]
@@ -4394,29 +4665,27 @@ impl Engine {
         let (symbol_candidates, alias_docs) =
             self.collect_symbol_candidates(&BTreeSet::new(), &BTreeSet::new(), false);
         for cand in symbol_candidates {
-            if horizon_ident.as_deref() == Some(cand.label.as_str())
-                && cand.alias_doc.is_none()
-            {
+            if horizon_idents.contains(&cand.label) && cand.alias_doc.is_none() {
                 // The horizon symbol names the domain; its constituent
                 // documents/notes are the members, not the container itself.
                 continue;
             }
-            let explicit = cand
-                .alias_doc
-                .as_deref()
-                .map(allow_pos_doc)
-                .unwrap_or(false);
-            let mut hscore = match &cand.value {
-                Value::Crystal(cr) => symbol_horizon_score(
-                    h,
-                    cr,
-                    data,
-                    prep.as_ref(),
-                    h_naive.as_deref(),
-                    self.law,
-                ),
-                Value::Rotor(_) => 0.0,
-            };
+            let mut explicit = false;
+            let mut hscore = 0.0f32;
+            for spec in &specs {
+                if let Some(alias) = cand.alias_doc.as_deref() {
+                    if spec.allow_pos_doc(alias) {
+                        explicit = true;
+                    }
+                }
+                let s = match &cand.value {
+                    Value::Crystal(cr) => spec.symbol_score(cr, data, self.law),
+                    Value::Rotor(_) => 0.0,
+                };
+                if s > hscore {
+                    hscore = s;
+                }
+            }
             if explicit {
                 hscore = hscore.max(0.85);
             }
@@ -4443,38 +4712,28 @@ impl Engine {
             if alias_docs.contains(dk) {
                 continue;
             }
-            let explicit = allow_pos_doc(dk);
+            let mut explicit = false;
+            let mut hscore = 0.0f32;
+            let mut any_valid = false;
+            for spec in &specs {
+                if spec.doc_excluded(dk) || !spec.doc_year_ok(data, dk) {
+                    continue;
+                }
+                any_valid = true;
+                if spec.allow_pos_doc(dk) {
+                    explicit = true;
+                }
+                let s = spec.every_doc_score(data, dk, self.law);
+                if s > hscore {
+                    hscore = s;
+                }
+            }
+            if !any_valid {
+                continue;
+            }
             if dk.starts_with("note:") && !referenced_notes.contains(dk) && !explicit {
                 continue;
             }
-            if h_excluded.contains(dk) {
-                continue;
-            }
-            if let Some((lo, hi)) = h.core.year {
-                let in_year = data
-                    .centroids
-                    .get(dk)
-                    .map(|doc| {
-                        doc.bead_ids.iter().any(|id| {
-                            data.beads[*id]
-                                .year
-                                .map(|y| y >= lo && y <= hi)
-                                .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false);
-                if !in_year {
-                    continue;
-                }
-            }
-            let mut hscore = every_doc_horizon_score(
-                h,
-                data,
-                dk,
-                prep.as_ref(),
-                h_naive.as_deref(),
-                self.law,
-            );
             if explicit {
                 hscore = hscore.max(0.85);
             }
@@ -4642,30 +4901,12 @@ impl Engine {
         let horizon_str = system.horizon.to_string();
         let all_exprs = system.all_exprs();
         let const_docs = self.collect_const_docs_for_exprs(&all_exprs, &system.var)?;
-        let horizon_crystal = {
+        let horizon_crystals = {
             let mut hctx = self.base_ctx();
             hctx.const_docs = Some(&const_docs);
-            let value = eval_expr(&hctx, &system.horizon)?;
-            let crystal = match value {
-                Value::Crystal(c) => c,
-                Value::Rotor(_) => {
-                    return Err(GlasError::msg(
-                        "every horizon must evaluate to a crystal, not a rotor",
-                    ));
-                }
-            };
-            if !crystal.from_lens
-                && crystal.core.pos.is_empty()
-                && crystal.core.neg.is_empty()
-            {
-                return Err(GlasError::msg(format!(
-                    "every horizon '{}' has neither a lens nor positive/negative poles",
-                    horizon_str
-                )));
-            }
-            crystal
+            eval_horizon_crystals(&hctx, &system.horizon, "every", &horizon_str)?
         };
-        let members = self.build_every_horizon_members(system, &horizon_crystal)?;
+        let members = self.build_every_horizon_members(system, &horizon_crystals)?;
         if self.is_interrupted() {
             return Err(GlasError::msg("interrupted"));
         }
@@ -4820,7 +5061,11 @@ impl Engine {
             winner_is_counterexample,
             witnesses,
             scanned,
-            lens_coverage: lens_override_coverage(&horizon_crystal),
+            lens_coverage: if horizon_crystals.len() == 1 {
+                lens_override_coverage(&horizon_crystals[0])
+            } else {
+                None
+            },
         })
     }
 
@@ -4832,36 +5077,23 @@ impl Engine {
         let equation = system.summary();
         let all_exprs = system.all_exprs();
         let const_docs = self.collect_const_docs_for_exprs(&all_exprs, &system.var)?;
-        let horizon_crystal = if let Some(h_expr) = &system.horizon {
+        let horizon_crystals = if let Some(h_expr) = &system.horizon {
             let mut hctx = self.base_ctx();
             hctx.const_docs = Some(&const_docs);
-            let value = eval_expr(&hctx, h_expr)?;
-            let crystal = match value {
-                Value::Crystal(c) => c,
-                Value::Rotor(_) => {
-                    return Err(GlasError::msg(
-                        "solve horizon must evaluate to a crystal, not a rotor",
-                    ));
-                }
-            };
-            if !crystal.from_lens
-                && crystal.core.pos.is_empty()
-                && crystal.core.neg.is_empty()
-            {
-                return Err(GlasError::msg(
-                    "solve horizon has neither a lens nor positive/negative poles",
-                ));
-            }
-            Some(crystal)
+            let label = system.horizon.as_ref().map(|e| e.to_string()).unwrap_or_default();
+            Some(eval_horizon_crystals(&hctx, h_expr, "solve", &label)?)
         } else {
             None
         };
 
-        let lens_coverage = horizon_crystal
+        let lens_coverage = horizon_crystals
             .as_ref()
-            .and_then(lens_override_coverage);
+            .and_then(|hs| if hs.len() == 1 { lens_override_coverage(&hs[0]) } else { None });
+        let horizon_specs = horizon_crystals
+            .as_ref()
+            .map(|hs| hs.iter().map(|h| HorizonSpec::new(h, &self.data(), self.law)).collect::<Vec<_>>());
         let (candidates, scanned) =
-            self.build_system_candidates(system, horizon_crystal.as_ref(), extra)?;
+            self.build_system_candidates(system, horizon_specs.as_deref(), extra)?;
         if candidates.is_empty() {
             if let Some((scored, total)) = lens_coverage {
                 return Err(GlasError::msg(format!(
@@ -5470,6 +5702,9 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
             c.core.outer_scale = scale;
             Ok(Value::Crystal(c))
         }
+        Expr::List(_) => Err(GlasError::msg(
+            "list literal [ ... ] is only valid as RHS of in/!in, a horizon (solve/every), or :links/:crawl seeds",
+        )),
         Expr::Binary { op, lhs, rhs } => eval_binary(ctx, *op, lhs, rhs),
     }
 }

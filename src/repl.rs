@@ -95,6 +95,8 @@ fn token_source(token: &Token) -> Option<String> {
         Token::MinusEq => "-=".into(),
         Token::LParen => "(".into(),
         Token::RParen => ")".into(),
+        Token::LBracket => "[".into(),
+        Token::RBracket => "]".into(),
         Token::LBrace => "{".into(),
         Token::RBrace => "}".into(),
         Token::Semi => ";".into(),
@@ -123,6 +125,7 @@ fn tokens_to_source(tokens: &[Token]) -> String {
             let no_space_before = matches!(
                 token,
                 Token::RParen
+                    | Token::RBracket
                     | Token::RBrace
                     | Token::Comma
                     | Token::DotDot
@@ -133,6 +136,7 @@ fn tokens_to_source(tokens: &[Token]) -> String {
             let no_space_after_prev = matches!(
                 p,
                 Token::LParen
+                    | Token::LBracket
                     | Token::LBrace
                     | Token::At
                     | Token::Question
@@ -161,6 +165,7 @@ fn token_can_end_expr(token: &Token) -> bool {
             | Token::Str(_)
             | Token::Number(_)
             | Token::RParen
+            | Token::RBracket
             | Token::RBrace
             | Token::Underscore
             | Token::WitnessRef(_)
@@ -941,13 +946,13 @@ fn meta_tokens(input: &str) -> Vec<(usize, usize, String)> {
                 }
                 quote = Some(ch);
             }
-            '(' => {
+            '(' | '[' => {
                 if start.is_none() {
                     start = Some(i);
                 }
                 depth += 1;
             }
-            ')' => {
+            ')' | ']' => {
                 if start.is_none() {
                     start = Some(i);
                 }
@@ -1319,13 +1324,13 @@ fn take_add_target_prefix(input: &str) -> Result<(String, String)> {
             end = i + ch.len_utf8();
             continue;
         }
-        if !single && !double {
-            if ch == '(' {
+            if !single && !double {
+            if ch == '(' || ch == '[' {
                 depth += 1;
                 end = i + ch.len_utf8();
                 continue;
             }
-            if ch == ')' {
+            if ch == ')' || ch == ']' {
                 depth = depth.saturating_sub(1);
                 end = i + ch.len_utf8();
                 continue;
@@ -2538,6 +2543,11 @@ fn why_collect_meta(
         Expr::MoveRef(n) => move_refs.push((*n, None)),
         Expr::MoveWitnessRef(n, k) => move_refs.push((*n, Some(*k))),
         Expr::ClusterRef(n) => cluster_refs.push(*n),
+        Expr::List(items) => {
+            for e in items {
+                why_collect_meta(e, idents, move_refs, cluster_refs, has_underscore);
+            }
+        }
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             why_collect_meta(e, idents, move_refs, cluster_refs, has_underscore);
         }
@@ -3142,13 +3152,15 @@ impl Session {
                     "       X * 2.5 or 0.5 * X scales weight/influence; :load replays in a session-only scope".into(),
                     "       () or ∅ = empty crystal | solve { ... } · solve x: H { ... } (multi-line blocks ok)".into(),
                     "       every x: H { ... } universal claim across horizon H (surfaces Socratic counterexamples)".into(),
-                    "       A in B | A !in B first-class membership audit (also inside solve/every constraints)".into(),
+                    "       A in B | A !in B first-class membership audit; lists [A, B, C] = any/none (also in solve/every)".into(),
+                    "       solve/every horizons accept lists: solve x: [craft, indep] { ... } (union, not mixed)".into(),
+                    "       :links [^1, ^3] by me and :crawl [^2, ^4] --max-pages 15 by ^1 take multi-seed lists".into(),
                     "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
                     "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :delete <name> · :tree".into(),
                     "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
                     "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                     "     :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y]  (local .md/.txt/.jsonl only)".into(),
-                    "     :crawl <url-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
+                    "     :crawl <url-or-expr|[...]> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
                     "       :crawl accepts a URL or a glas expression (#1, _, ^1, %4#2, @\"Title\", symbol); hot-reloads after ingest".into(),
                     "       bridge(A, B) midpoint between two crystals; composable in any expression".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),

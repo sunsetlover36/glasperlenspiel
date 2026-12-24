@@ -24,6 +24,8 @@ pub enum Token {
     MinusEq,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     LBrace,
     RBrace,
     Semi,
@@ -278,6 +280,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                 out.push(Token::RParen);
                 i += 1;
             }
+            '[' => {
+                out.push(Token::LBracket);
+                i += 1;
+            }
+            ']' => {
+                out.push(Token::RBracket);
+                i += 1;
+            }
             '{' => {
                 out.push(Token::LBrace);
                 brace_depth += 1;
@@ -502,6 +512,7 @@ impl Parser {
                     self.peek(),
                     Token::Eof
                         | Token::RParen
+                        | Token::RBracket
                         | Token::Comma
                         | Token::Assign
                         | Token::Neq
@@ -522,6 +533,40 @@ impl Parser {
                     self.expect(&Token::RParen, "')'")?;
                     Ok(e)
                 }
+            }
+            Token::LBracket => {
+                if self.peek() == &Token::RBracket {
+                    return Err(GlasError::msg(
+                        "empty list [] is not allowed (list at least one operand)",
+                    ));
+                }
+                let mut items = Vec::new();
+                loop {
+                    let item = self.parse_expr_bp(0)?;
+                    if matches!(item, Expr::List(_)) {
+                        return Err(GlasError::msg(
+                            "nested lists are not allowed",
+                        ));
+                    }
+                    items.push(item);
+                    match self.next() {
+                        Token::Comma => {
+                            if self.peek() == &Token::RBracket {
+                                return Err(GlasError::msg(
+                                    "trailing comma in list is not allowed",
+                                ));
+                            }
+                        }
+                        Token::RBracket => break,
+                        other => {
+                            return Err(GlasError::msg(format!(
+                                "expected ',' or ']' in list, found {:?}",
+                                other
+                            )));
+                        }
+                    }
+                }
+                Ok(Expr::List(items))
             }
             Token::Minus => {
                 let e = self.parse_prefix()?;

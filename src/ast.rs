@@ -93,6 +93,9 @@ pub enum Expr {
         factor: f32,
         expr: Box<Expr>,
     },
+    /// Bracket list of expressions (`[A, B, C]`). Allowed contextually for
+    /// `in`/`!in`, horizons, and multi-seed `:crawl`/`:links`.
+    List(Vec<Expr>),
     Binary {
         op: BinOp,
         lhs: Box<Expr>,
@@ -140,6 +143,16 @@ impl fmt::Display for Expr {
                 }
             }
             Expr::Scale { factor, expr } => write!(f, "({} * {})", factor, expr),
+            Expr::List(items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", item)?;
+                }
+                write!(f, "]")
+            }
             Expr::Binary { op, lhs, rhs } => {
                 write!(f, "({} {} {})", lhs, op.symbol(), rhs)
             }
@@ -301,6 +314,7 @@ pub fn contains_ident(expr: &Expr, name: &str) -> bool {
     match expr {
         Expr::Ident(s) => s == name,
         Expr::Call { args, .. } => args.iter().any(|a| contains_ident(a, name)),
+        Expr::List(items) => items.iter().any(|e| contains_ident(e, name)),
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             contains_ident(e, name)
         }
@@ -324,6 +338,11 @@ pub fn collect_idents(expr: &Expr, out: &mut Vec<String>) {
                 collect_idents(a, out);
             }
         }
+        Expr::List(items) => {
+            for e in items {
+                collect_idents(e, out);
+            }
+        }
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             collect_idents(e, out)
         }
@@ -342,6 +361,11 @@ pub fn collect_doc_refs(expr: &Expr, out: &mut Vec<String>) {
         Expr::Call { args, .. } => {
             for a in args {
                 collect_doc_refs(a, out);
+            }
+        }
+        Expr::List(items) => {
+            for e in items {
+                collect_doc_refs(e, out);
             }
         }
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
@@ -364,6 +388,11 @@ pub fn collect_cluster_refs(expr: &Expr, out: &mut Vec<usize>) {
                 collect_cluster_refs(a, out);
             }
         }
+        Expr::List(items) => {
+            for e in items {
+                collect_cluster_refs(e, out);
+            }
+        }
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             collect_cluster_refs(e, out)
         }
@@ -384,6 +413,11 @@ pub fn collect_text_literals(expr: &Expr, out: &mut Vec<String>) {
                 collect_text_literals(a, out);
             }
         }
+        Expr::List(items) => {
+            for e in items {
+                collect_text_literals(e, out);
+            }
+        }
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             collect_text_literals(e, out)
         }
@@ -400,6 +434,7 @@ pub fn contains_move_ref(expr: &Expr) -> bool {
     match expr {
         Expr::MoveRef(_) | Expr::MoveWitnessRef(_, _) => true,
         Expr::Call { args, .. } => args.iter().any(contains_move_ref),
+        Expr::List(items) => items.iter().any(contains_move_ref),
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             contains_move_ref(e)
         }
@@ -413,6 +448,7 @@ pub fn contains_cluster_ref(expr: &Expr) -> bool {
     match expr {
         Expr::ClusterRef(_) => true,
         Expr::Call { args, .. } => args.iter().any(contains_cluster_ref),
+        Expr::List(items) => items.iter().any(contains_cluster_ref),
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             contains_cluster_ref(e)
         }
@@ -429,6 +465,7 @@ pub fn contains_ephemeral_ref(expr: &Expr) -> bool {
     match expr {
         Expr::MoveRef(_) | Expr::MoveWitnessRef(_, _) | Expr::ClusterRef(_) => true,
         Expr::Call { args, .. } => args.iter().any(contains_ephemeral_ref),
+        Expr::List(items) => items.iter().any(contains_ephemeral_ref),
         Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
             contains_ephemeral_ref(e)
         }
@@ -470,6 +507,9 @@ pub fn legacy_strings_to_docs(expr: Expr) -> Expr {
             name,
             args: args.into_iter().map(legacy_strings_to_docs).collect(),
         },
+        Expr::List(items) => Expr::List(
+            items.into_iter().map(legacy_strings_to_docs).collect(),
+        ),
         Expr::Probe(e) => Expr::Probe(Box::new(legacy_strings_to_docs(*e))),
         Expr::TimeFilter { target, lo, hi } => Expr::TimeFilter {
             target: Box::new(legacy_strings_to_docs(*target)),

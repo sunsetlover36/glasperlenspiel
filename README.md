@@ -203,7 +203,7 @@ Meta-commands do not increment the move counter.
 | `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl` (file or dir), preview kept/rejected, ingest & hot-reload. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
 | `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`show`, hot-reload |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
-| `:ask "question"` / `:ask [<expr>] ["question"]` | Optional OpenRouter query: `:ask "question"` is general chat; `:ask <expr>` explains its witnesses; `:ask <expr> "question"` answers strictly from those passages |
+| `:ask "question"` / `:ask [<expr>] ["question"]` / `:ask [#3, #4] ["question"]` | Optional OpenRouter query: `:ask "question"` is general chat; `:ask <expr>` explains its witnesses; `:ask <expr> "question"` answers from those passages; `:ask [#3, #4]` selects exact witnesses from the last card |
 | `:help` / `:help "question"` | Static syntax reference, or ask the glas syntax tutor (LLM) how to express something |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |

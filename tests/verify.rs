@@ -6031,17 +6031,23 @@ fn why_collects_witness_full_text_and_is_read_only() {
 
     let system = fake.last_system.lock().unwrap().clone();
     assert!(system.contains("Never greet"));
+    assert!(system.contains("friendly, plain-spoken"));
     assert!(system.contains("3-4"));
-    assert!(system.contains("non-commutative refraction"));
-    assert!(system.contains("do not simplify algebraically"));
+    assert!(system.contains("look into B's world"));
+    assert!(system.contains("not arithmetic cancellation"));
+    assert!(system.contains("(A >> B) - B is not A"));
+    assert!(system.contains("cover every supplied passage"));
+    assert!(system.contains("Selected witness"));
     assert!(system.contains("established background knowledge"));
     assert!(system.contains("@\"Title\""));
     assert!(system.contains("@ 1960..1980"));
-    assert!(system.contains("not `∅` unless"));
+    assert!(system.contains("not empty when passages exist"));
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Expression: _"));
     assert!(user.contains("Expanded: _  [= @\"Alpha One\"]"), "expanded context missing: {}", user);
     assert!(user.contains("Question: why this passage?"));
+    assert!(user.contains("Answer like a friendly, smart friend"));
+    assert!(user.contains("discuss every supplied passage"));
     assert!(user.contains("Alpha One passage 1 with enough words"));
     assert!(user.contains("Doc key: alpha_1"));
 
@@ -6071,6 +6077,53 @@ fn why_collects_witness_full_text_and_is_read_only() {
         .join("\n");
     assert!(empty.contains("nothing to explain"));
     assert_eq!(fake2.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn ask_explicit_witness_list_selects_exact_passages() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("@\"Alpha One\"", false).unwrap();
+    let wits = session.engine.last_witnesses().to_vec();
+    assert!(wits.len() >= 4, "fixture should produce 4 witnesses");
+    let title3 = session.engine.data().bead(wits[2].bead_id).title.clone();
+    let title4 = session.engine.data().bead(wits[3].bead_id).title.clone();
+    let title1 = session.engine.data().bead(wits[0].bead_id).title.clone();
+
+    let fake = WhyFakeChat::new("- These two passages share a theme.");
+    let out = session
+        .handle_ask_with_chat("[#3, #4] \"почему вышли эти два?\"", false, &fake)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("ask · [#3, #4]"), "header: {}", out);
+    assert!(out.contains("2 passage(s)"), "should send exactly two passages: {}", out);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(user.contains("Question: почему вышли эти два?"));
+    assert!(user.contains(&format!("Title: {}", title3)), "witness #3 missing: {}", user);
+    assert!(user.contains(&format!("Title: {}", title4)), "witness #4 missing: {}", user);
+    assert!(!user.contains(&format!("Title: {}\n", title1)), "witness #1 must not be selected: {}", user);
+    assert!(user.contains("Selected witness"));
+    assert!(!user.contains("Primary result (witness #1)"), "selector must not relabel as primary: {}", user);
+
+    let fake_no_q = WhyFakeChat::new("- Two passages compared.");
+    let out2 = session
+        .handle_ask_with_chat("[#3, #4]", false, &fake_no_q)
+        .unwrap()
+        .join("\n");
+    assert!(out2.contains("2 passage(s)"));
+
+    let err = session
+        .handle_ask_with_chat("[#9]", false, &fake)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("witness #9 not on the current card"), "got: {}", err);
+
+    let err2 = session
+        .handle_ask_with_chat("[me, craft]", false, &fake)
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("accepts witness refs only"), "got: {}", err2);
 }
 
 #[test]
@@ -6257,8 +6310,8 @@ fn why_resolves_repeated_underscore_and_prioritizes_named_witness() {
         user
     );
     let system = fake.last_system.lock().unwrap().clone();
-    assert!(system.contains("Answer the user's actual question directly"));
-    assert!(system.contains("do not list absent operations"));
+    assert!(system.contains("If the user asks what something is, explain the thing plainly"));
+    assert!(system.contains("Start with a short 1-2 sentence answer"));
 
     let fake2 = WhyFakeChat::new("- summary");
     session
@@ -6266,12 +6319,13 @@ fn why_resolves_repeated_underscore_and_prioritizes_named_witness() {
         .unwrap();
     let user2 = fake2.last_user.lock().unwrap().clone();
     assert!(
-        user2.contains("primary result") && user2.contains("3-4 concise bullet points"),
-        "no-question prompt should ask for a result summary rather than formula narration: {}",
+        user2.contains("what these passages are about")
+            && user2.contains("2-4 short bullet points"),
+        "no-question prompt should ask for a plain summary: {}",
         user2
     );
     let system2 = fake2.last_system.lock().unwrap().clone();
-    assert!(system2.contains("without narrating the formula"));
+    assert!(system2.contains("do not silently focus only on the first passage"));
     assert!(system2.contains("Supporting witness"));
 }
 

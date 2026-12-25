@@ -2441,6 +2441,7 @@ struct PreparedWhy {
     context_notes: Vec<String>,
     question: Option<String>,
     passages: Vec<WhyPassage>,
+    selected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2518,7 +2519,7 @@ Meta commands:
 
 const HELP_TUTOR_INSTRUCTIONS: &str = "You are a friendly, plain-spoken glas tutor — like a sharp friend explaining at a blackboard, not a manual. Answer only questions about glas syntax, semantics, commands, and how to compose expressions. Use only the canonical reference supplied below; never invent operators, flags, or commands. Start with the short answer in 1-2 human sentences: what the expression does and what the user will actually see or get. Then add at most 3-4 short bullets walking through it with concrete metaphors (“look into B's world”, “remove B's accent”) and a small example; avoid technical jargon like ‘non-commutative’, ‘horizon’, ‘cone’, or ‘resonance’ unless truly needed, and translate it into plain words when you use it. If the user's paraphrase is close but misses the direction or meaning, say “almost, but…” and show the corrected formula in a ```glas block. If the user asks how to express something, give one ready-to-paste formula and a brief explanation; do not give a syntax lecture. Do not claim exact numeric scores or fabricated outputs. If ambiguous, state your assumption and show one alternative. Never greet, never add filler, never ask follow-up questions. Respond in the language of the user's question.";
 
-const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Write clear, natural prose like a sharp encyclopedia editor, not a telegraphic chain of keywords. Answer the user's actual question directly. If the user asks what something is, explain the subject or concept, focusing on the Primary result and using supporting witnesses only when they clarify it. Do not narrate `_`, `%N`, or syntax mechanics, do not list absent operations, and do not discuss algebra operations unless the question asks why things are connected, how they differ, or how the expression produced its result. Respect glas algebra semantics when relevant: `>>` means \"A viewed through B\" (non-commutative refraction), not multiplication; `-` means removing B's direction, not arithmetic cancellation, so expressions do not simplify algebraically to one operand (e.g. (A >> B) - B is not A); `+` means combining directional cones; `&` means shared intersection/harmonic resonance; `()`/`∅` is silence; `@ 1960..1980` slices time, while `@\"Title\"` is an explicit corpus document reference (not a time slice); `%N` and `%N#K` refer to previous move results and witnesses; `_` is the previous move's result shown in `Expanded:` and is not `∅` unless the passages are empty; `?` probes uncertainty. You may use basic established background knowledge about named operands (for example who Socrates or TempleOS is) strictly to explain why the retrieved passages surfaced; keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Do not complain that an operand name or `_` does not literally appear in a passage snippet unless the question specifically asks about literal presence. Treat [Primary result] as the returned object; [Supporting witness] passages are optional context and need not all be mentioned. If a passage is marked as the focus witness, prioritize it. When no question is supplied, output 3-4 concise bullet points explaining what the primary result is and how the supporting material relates, without narrating the formula unless essential. When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
+const WHY_SYSTEM_PROMPT: &str = "You are a friendly, plain-spoken analytical explainer for a knowledge-game console — like a sharp friend explaining at a blackboard, not a spec. Never greet, never use filler or hedging, never ask follow-up questions. Start with a short 1-2 sentence answer in human language, then give at most 3-4 short points with concrete metaphors. If the user asks what something is, explain the thing plainly. If the question is about the result as a whole, or asks why 'these' came out, cover every supplied passage that matters and briefly say what each contributes — do not silently focus only on the first passage unless the others are clearly irrelevant. If one passage is clearly primary, mention why first. Avoid technical jargon such as 'non-commutative', 'horizon', 'cone', or 'resonance' unless needed, and translate it into plain words when used. Respect glas algebra plainly: A >> B means look into B's world for what resembles A (order matters, A >> B != B >> A); A - B removes B's accent/direction (not arithmetic cancellation; (A >> B) - B is not A); + combines, & keeps what fits both; ()/∅ means nothing matches; @ 1960..1980 is a time slice while @\"Title\" names a document; _ is the previous result shown in Expanded and is not empty when passages exist. You may use basic established background knowledge about named operands to explain why the passages surfaced, but keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Do not complain that an operand name or _ does not literally appear in a passage unless the question asks about literal presence. Treat [Primary result] as the returned object, [Selected witness] as explicitly chosen evidence, and [Supporting witness] as optional context. Respond in the language of the supplied question; otherwise use clear English.";
 
 fn why_focus_passage_index(question: &str, passages: &[WhyPassage]) -> Option<usize> {
     let q = question.to_lowercase();
@@ -4332,11 +4333,96 @@ impl Session {
         (expanded_expr, context_notes)
     }
 
+    fn resolve_ask_selector_witnesses(&self, items: &[Expr]) -> Result<Vec<ScoredBead>> {
+        if items.is_empty() {
+            return Err(GlasError::msg(":ask [...] requires at least one witness"));
+        }
+        if items.len() > 4 {
+            return Err(GlasError::msg(":ask [...] accepts at most 4 witnesses"));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let witness = match item {
+                Expr::WitnessRef(n) => {
+                    let wits = self.engine.last_witnesses();
+                    if *n == 0 || *n > wits.len() {
+                        return Err(GlasError::msg(format!(
+                            "witness #{} not on the current card (have {})",
+                            n,
+                            wits.len()
+                        )));
+                    }
+                    wits[*n - 1].clone()
+                }
+                Expr::MoveWitnessRef(n, k) => {
+                    let Some((_, wits)) = self.engine.move_snapshot(*n) else {
+                        return Err(GlasError::msg(format!(
+                            "move %{} is not on the active branch",
+                            n
+                        )));
+                    };
+                    if *k == 0 || *k > wits.len() {
+                        return Err(GlasError::msg(format!(
+                            "witness %{}#{} is not available (move {} has {})",
+                            n,
+                            k,
+                            n,
+                            wits.len()
+                        )));
+                    }
+                    wits[*k - 1].clone()
+                }
+                _ => {
+                    return Err(GlasError::msg(
+                        ":ask [...] accepts witness refs only (#1..#4, %N#K)",
+                    ));
+                }
+            };
+            out.push(witness);
+        }
+        Ok(out)
+    }
+
+    fn passages_from_witnesses(&self, witnesses: &[ScoredBead]) -> Vec<WhyPassage> {
+        let data = self.engine.data();
+        witnesses
+            .iter()
+            .map(|w| {
+                let bead = data.bead(w.bead_id);
+                WhyPassage {
+                    title: bead.title.clone(),
+                    year: bead.year,
+                    section: bead.section.clone(),
+                    doc_key: bead.doc_key.clone(),
+                    score: w.score,
+                    text: truncate_words(&bead.full_text, 300),
+                }
+            })
+            .collect()
+    }
+
     fn prepare_why_from_parsed(&mut self, parsed: &ParsedAskCommand) -> Result<PreparedWhy> {
         let expr = parser::parse_expr_str(&parsed.expr_source)
             .map_err(|e| GlasError::msg(format!("invalid :ask expression: {}", e)))?;
-        let (expanded_expr, context_notes) =
+        let (expanded_expr, op_context_notes) =
             self.why_expression_context(&parsed.expr_source, &expr);
+        let mut context_notes = op_context_notes;
+        if let Expr::List(items) = &expr {
+            let selected_witnesses = self.resolve_ask_selector_witnesses(items)?;
+            let passages = self.passages_from_witnesses(&selected_witnesses);
+            context_notes.push(format!(
+                "selected witnesses from the current card: {}",
+                parsed.expr_source
+            ));
+            return Ok(PreparedWhy {
+                expr_source: parsed.expr_source.clone(),
+                expanded_expr,
+                context_notes,
+                question: parsed.question.clone(),
+                passages,
+                selected: true,
+            });
+        }
         let value = self.engine.eval_ast(&expr)?;
         let witnesses = value.witnesses();
         if witnesses.is_empty() {
@@ -4346,27 +4432,17 @@ impl Session {
                 context_notes,
                 question: parsed.question.clone(),
                 passages: Vec::new(),
+                selected: false,
             });
         }
-        let data = self.engine.data();
-        let mut passages = Vec::new();
-        for w in witnesses.iter().take(4) {
-            let bead = data.bead(w.bead_id);
-            passages.push(WhyPassage {
-                title: bead.title.clone(),
-                year: bead.year,
-                section: bead.section.clone(),
-                doc_key: bead.doc_key.clone(),
-                score: w.score,
-                text: truncate_words(&bead.full_text, 300),
-            });
-        }
+        let passages = self.passages_from_witnesses(&witnesses[..witnesses.len().min(4)]);
         Ok(PreparedWhy {
             expr_source: parsed.expr_source.clone(),
             expanded_expr,
             context_notes,
             question: parsed.question.clone(),
             passages,
+            selected: false,
         })
     }
 
@@ -4397,22 +4473,28 @@ impl Session {
         for note in &prepared.context_notes {
             user.push_str(&format!("Context: {}\n", note));
         }
-        let focus_index = prepared
-            .question
-            .as_ref()
-            .and_then(|q| why_focus_passage_index(q, &prepared.passages));
+        let focus_index = if prepared.selected {
+            None
+        } else {
+            prepared
+                .question
+                .as_ref()
+                .and_then(|q| why_focus_passage_index(q, &prepared.passages))
+        };
         match &prepared.question {
             Some(q) => {
                 user.push_str(&format!("Question: {}\n", q));
-                user.push_str("Answer the question directly and concisely in clear, natural prose (1-4 short lines or bullets). Focus on the primary result unless the question names another passage. Mention algebra operations only if the question asks why/how things connect or how the result was produced. Use basic established background about named operands when helpful, but never fabricate quotes or citations.\n");
+                user.push_str("Answer like a friendly, smart friend at a blackboard: start with a 1-2 sentence direct answer, then 2-4 short points if useful. If the question is about the result as a whole or asks why these passages came out, discuss every supplied passage that materially differs and say briefly what each contributes. Explain algebra in plain words only when it clarifies why/how; never fabricate quotes or citations.\n");
             }
             None => {
-                user.push_str("Explain plainly what the primary result is about in 3-4 concise bullet points. Mention supporting witnesses or algebra operations only if they genuinely clarify the result. Avoid telegraphic keyword chains and do not narrate `_` or syntax mechanics.\n");
+                user.push_str("Explain plainly and humanly what these passages are about and how they relate, in 2-4 short bullet points. Cover all passages that materially differ, not just the first; avoid jargon and formula narration unless essential.\n");
             }
         }
         user.push_str("\nPassages:\n");
         for (i, passage) in prepared.passages.iter().enumerate() {
-            let role = if i == 0 {
+            let role = if prepared.selected {
+                "Selected witness"
+            } else if i == 0 {
                 "Primary result (witness #1)"
             } else if Some(i) == focus_index {
                 "Focus witness named in the question"

@@ -36,11 +36,7 @@ enum Commands {
         show: bool,
     },
     /// Open the interactive blackboard console
-    Repl {
-        /// Interpret plain "..." strings as legacy corpus document references
-        #[arg(long, default_value_t = false)]
-        legacy_strings: bool,
-    },
+    Repl,
     /// Seed a cartridge from Wikipedia + embed with OpenRouter (OpenAI fallback)
     Seed {
         /// Output cartridge directory
@@ -144,9 +140,6 @@ enum Commands {
         /// Force ANSI styling even when stdout is not a terminal
         #[arg(long, default_value_t = false)]
         color: bool,
-        /// Interpret plain "..." strings as legacy corpus document references
-        #[arg(long, default_value_t = false)]
-        legacy_strings: bool,
     },
     /// Compile a calibrated Typesafe Jev lens and cache its scores in meta.sqlite
     Lens {
@@ -337,14 +330,9 @@ fn main() {
                 );
             })
         }
-        Some(Commands::Play {
-            file,
-            color,
-            legacy_strings,
-        }) => Engine::open(&cartridge).and_then(|mut engine| {
-            engine.set_legacy_strings(legacy_strings);
-            repl::run_play(&file, engine, color)
-        }),
+        Some(Commands::Play { file, color }) => {
+            Engine::open(&cartridge).and_then(|engine| repl::run_play(&file, engine, color))
+        }
         Some(Commands::Lens {
             name,
             rubric,
@@ -378,12 +366,7 @@ fn main() {
                 Ok(())
             })
         }
-        Some(Commands::Repl { legacy_strings }) => {
-            Engine::open(&cartridge).and_then(|mut engine| {
-                engine.set_legacy_strings(legacy_strings);
-                repl::run_repl(engine)
-            })
-        }
+        Some(Commands::Repl) => Engine::open(&cartridge).and_then(repl::run_repl),
         None => Engine::open(&cartridge).and_then(repl::run_repl),
     };
     if let Err(e) = result {

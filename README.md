@@ -208,7 +208,6 @@ Meta-commands do not increment the move counter.
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |
 | `:solve full` / `:solve default` | Scan all candidates instead of the coarse top-400 |
 | `:solve crawl [flags] <solve-body>` | Offline solve → steered crawl of its seed URLs → re-solve with ephemeral `[web]` candidates; `[Y/n/pick]` ingests winners and hot-reloads. Flags: `--max-pages N`, `--depth D`, `--no-jev`, `--rubric "..."`, `--min-score F`, `-y`, `-n` |
-| `:legacy [on\|off]` | Toggle legacy mode where `"Title"` resolves corpus titles |
 | `:clear` / `:cls` | Clear terminal screen and scrollback |
 | `:color [auto\|on\|off]` | Toggle ANSI styling (also honors `NO_COLOR` and `GLAS_COLOR=always\|never`) |
 
@@ -332,9 +331,9 @@ Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0` and is 
 
 `:map [<expr>] [thr]` groups positive sources by `doc_key` (or scored Jev territory `>= 0.50` for lenses) and runs deterministic average-linkage agglomerative clustering in corpus-centered cosine space (default threshold `0.26`). Each cluster `^k` keeps parent negative guard-rails, computes internal coherence, and finds up to 2 external `→ pulls` outside the parent's sources. `^1..^K` are session-only operands (never persisted to `meta.sqlite` and disallowed inside `fn` definitions).
 
-### Replay Scope & Legacy Scripts
+### Replay Scope
 
-`:load` and `glas play` execute in a session-only overlay that never overwrites persistent `meta.sqlite` personal symbols or notes. Legacy scripts using `"Title"` for corpus documents run with `--legacy-strings`, `:legacy on`, or `#! legacy-strings`.
+`:load` and `glas play` execute in a session-only overlay that never overwrites persistent `meta.sqlite` personal symbols or notes. Plain `"..."` strings are always arbitrary text; corpus documents are referenced explicitly as `@"Title"`.
 
 ### Verification
 

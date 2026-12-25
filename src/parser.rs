@@ -843,7 +843,7 @@ impl Parser {
         }
         // `solve <var> { ... }` or `solve <var>: <horizon> { ... }`.
         // The colon is a horizon separator only when a `{...}` block follows;
-        // otherwise backtrack and parse legacy `solve x : B = C` (rotor).
+        // otherwise backtrack and parse `solve x : B = C` (rotor).
         if let Token::Ident(var) = self.peek().clone() {
             if self.peek_at(1) == &Token::LBrace {
                 self.next();

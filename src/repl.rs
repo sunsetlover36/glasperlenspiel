@@ -867,7 +867,6 @@ const META_COMMANDS: &[&str] = &[
     ":crawl",
     ":add",
     ":solve",
-    ":legacy",
     ":setup",
 ];
 
@@ -1867,13 +1866,6 @@ fn highlight_input_line(line: &str) -> String {
     out
 }
 
-fn is_legacy_pragma(line: &str) -> bool {
-    matches!(
-        line.trim(),
-        "#! legacy-strings" | "# glas: legacy-strings" | "# legacy-strings"
-    )
-}
-
 /// Lexer-aware brace balance for `{ ... }` blocks, ignoring braces inside
 /// single/double-quoted strings and `#` / `//` comments.
 pub fn brace_balance_delta(src: &str) -> i32 {
@@ -2831,37 +2823,6 @@ impl Session {
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
-            ":legacy" => {
-                if arg.is_empty() {
-                    let state = if self.engine.legacy_strings() { "on" } else { "off" };
-                    return Ok(vec![format!(
-                        "{} {}",
-                        p.cyan("legacy string mode:"),
-                        p.bold(state)
-                    )]);
-                }
-                match arg.trim().to_ascii_lowercase().as_str() {
-                    "on" | "true" | "1" => {
-                        self.engine.set_legacy_strings(true);
-                        Ok(vec![format!(
-                            "{} {} {}",
-                            p.cyan("legacy string mode →"),
-                            p.bold("on"),
-                            p.dim("(plain \"...\" = corpus title)")
-                        )])
-                    }
-                    "off" | "false" | "0" => {
-                        self.engine.set_legacy_strings(false);
-                        Ok(vec![format!(
-                            "{} {} {}",
-                            p.cyan("legacy string mode →"),
-                            p.bold("off"),
-                            p.dim("(plain \"...\" = arbitrary text)")
-                        )])
-                    }
-                    _ => Err(GlasError::msg("usage: :legacy [on|off]")),
-                }
-            }
             ":setup" => {
                 let mut cfg = config::GlasConfig::load()?;
                 if arg.trim().eq_ignore_ascii_case("show") || arg.trim() == "--show" {
@@ -3053,9 +3014,6 @@ impl Session {
                     }
                     lines.push(node.line.clone());
                 }
-                if self.engine.legacy_strings() {
-                    lines.insert(0, "#! legacy-strings".to_string());
-                }
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         fs::create_dir_all(parent)?;
@@ -3157,7 +3115,7 @@ impl Session {
                     "       :links [^1, ^3] by me and :crawl [^2, ^4] --max-pages 15 by ^1 take multi-seed lists".into(),
                     "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
                     "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :delete <name> · :tree".into(),
-                    "     :goto <n> · :back · :save <file> · :load <file> · :solve full · :legacy".into(),
+                    "     :goto <n> · :back · :save <file> · :load <file> · :solve full".into(),
                     "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                     "     :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y]  (local .md/.txt/.jsonl only)".into(),
                     "     :crawl <url-or-expr|[...]> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y] [by <expr>]".into(),
@@ -4544,9 +4502,6 @@ impl Session {
         let text = fs::read_to_string(path).map_err(|e| {
             GlasError::msg(format!("failed to read {}: {}", path.display(), e))
         })?;
-        if text.lines().any(is_legacy_pragma) {
-            self.engine.set_legacy_strings(true);
-        }
         let p = Paint { color };
         let snapshot = self.engine.snapshot_working_state();
         self.engine.begin_replay_scope()?;
@@ -4749,11 +4704,8 @@ impl Session {
                 p.dim(&format!("[{}]", sym.kind_label()))
             )];
             match &sym.source {
-                Some(s) if s.starts_with("fn2:") || s.starts_with("fn:") => {
-                    let rest = s
-                        .strip_prefix("fn2:")
-                        .or_else(|| s.strip_prefix("fn:"))
-                        .unwrap_or(s);
+                Some(s) if s.starts_with("fn:") => {
+                    let rest = &s[3..];
                     out.push(format!("  definition: {}", rest));
                     if matches!(&sym.kind, SymbolKind::Function { live: true, .. }) {
                         out.push(p.dim(
@@ -4966,10 +4918,7 @@ impl Session {
                     .source
                     .as_deref()
                     .map(|s| {
-                        if let Some(rest) = s
-                            .strip_prefix("fn2:")
-                            .or_else(|| s.strip_prefix("fn:"))
-                        {
+                        if let Some(rest) = s.strip_prefix("fn:") {
                             rest.to_string()
                         } else if s.starts_with("snap:") {
                             "frozen snapshot".to_string()
@@ -5258,9 +5207,6 @@ pub fn run_play(file: &Path, engine: Engine, color: bool) -> Result<()> {
         GlasError::msg(format!("failed to read {}: {}", file.display(), e))
     })?;
     let mut engine = engine;
-    if text.lines().any(is_legacy_pragma) {
-        engine.set_legacy_strings(true);
-    }
     engine.begin_replay_scope()?;
     let mut session = Session::new(engine);
     let statements = collect_script_statements(&text);

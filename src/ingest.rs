@@ -103,7 +103,7 @@ fn fnv_hex(s: &str) -> String {
     format!("{:016x}", fnv1a(s.as_bytes()))
 }
 
-/// Stable document key for a personal note bead created by `a += "text: ..."`.
+/// Stable document key for a personal note bead created by `a += "..."`.
 pub fn note_doc_key(text: &str) -> String {
     format!("note:{}", fnv_hex(text))
 }
@@ -440,17 +440,9 @@ fn decode_f32_blob(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn decode_legacy_json_vector(text: &str) -> Result<Vec<f32>> {
-    let vals: Vec<f64> = serde_json::from_str(text).map_err(|e| {
-        GlasError::msg(format!("invalid legacy embedding cache JSON vector: {}", e))
-    })?;
-    Ok(vals.into_iter().map(|v| v as f32).collect())
-}
-
 fn decode_cache_vector(value: SqlValue, expected_dim: usize) -> Result<Vec<f32>> {
     let vec = match value {
         SqlValue::Blob(bytes) => decode_f32_blob(&bytes)?,
-        SqlValue::Text(text) => decode_legacy_json_vector(&text)?,
         other => {
             return Err(GlasError::msg(format!(
                 "embedding cache vector has unsupported SQLite type {:?}",
@@ -468,67 +460,6 @@ fn decode_cache_vector(value: SqlValue, expected_dim: usize) -> Result<Vec<f32>>
     Ok(vec)
 }
 
-fn migrate_vector_table(tx: &rusqlite::Transaction<'_>, table: &str) -> Result<usize> {
-    let mut updates: Vec<(i64, i64, Vec<u8>)> = Vec::new();
-    {
-        let sql = format!(
-            "SELECT rowid, dim, vector FROM {table}"
-        );
-        let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                r.get::<_, SqlValue>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (rowid, dim, value) = row?;
-            let expected = if dim > 0 { dim as usize } else { 0 };
-            match value {
-                SqlValue::Blob(bytes) => {
-                    let vec = decode_f32_blob(&bytes)?;
-                    let actual = vec.len();
-                    if expected > 0 && actual != expected {
-                        return Err(GlasError::msg(format!(
-                            "{} row {} blob dimension {} mismatches dim {}",
-                            table, rowid, actual, expected
-                        )));
-                    }
-                    if dim <= 0 {
-                        updates.push((rowid, actual as i64, bytes));
-                    }
-                }
-                SqlValue::Text(text) => {
-                    let vec = decode_legacy_json_vector(&text)?;
-                    let actual = vec.len();
-                    if expected > 0 && actual != expected {
-                        return Err(GlasError::msg(format!(
-                            "{} row {} legacy vector dimension {} mismatches dim {}",
-                            table, rowid, actual, expected
-                        )));
-                    }
-                    updates.push((rowid, actual as i64, encode_f32_blob(&vec)));
-                }
-                other => {
-                    return Err(GlasError::msg(format!(
-                        "{} row {} has unsupported vector SQLite type {:?}",
-                        table, rowid, other
-                    )))
-                }
-            }
-        }
-    }
-    let changed = updates.len();
-    let sql = format!(
-        "UPDATE {table} SET vector=?1, dim=?2 WHERE rowid=?3"
-    );
-    for (rowid, dim, bytes) in updates {
-        tx.execute(&sql, params![bytes, dim, rowid])?;
-    }
-    Ok(changed)
-}
-
 struct EmbedCache {
     conn: Connection,
 }
@@ -540,27 +471,17 @@ impl EmbedCache {
             "CREATE TABLE IF NOT EXISTS embeddings(
                 key TEXT PRIMARY KEY,
                 dim INTEGER,
-                vector TEXT
+                vector BLOB
             );
             CREATE TABLE IF NOT EXISTS literal_embeddings(
                 model TEXT NOT NULL,
                 dim INTEGER NOT NULL,
                 text_hash TEXT NOT NULL,
                 text TEXT NOT NULL,
-                vector TEXT NOT NULL,
+                vector BLOB NOT NULL,
                 PRIMARY KEY(model, dim, text_hash)
             );",
         )?;
-        let changed = {
-            let tx = conn.unchecked_transaction()?;
-            let a = migrate_vector_table(&tx, "embeddings")?;
-            let b = migrate_vector_table(&tx, "literal_embeddings")?;
-            tx.commit()?;
-            a + b
-        };
-        if changed > 0 {
-            conn.execute_batch("VACUUM;")?;
-        }
         Ok(EmbedCache { conn })
     }
 

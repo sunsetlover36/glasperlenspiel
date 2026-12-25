@@ -474,11 +474,6 @@ pub fn contains_ephemeral_ref(expr: &Expr) -> bool {
     }
 }
 
-/// Backwards-compatible helper: collect explicit document reference strings.
-pub fn collect_strings(expr: &Expr, out: &mut Vec<String>) {
-    collect_doc_refs(expr, out)
-}
-
 pub fn collect_system_text_literals(system: &SolveSystem, out: &mut Vec<String>) {
     for e in system.all_exprs() {
         collect_text_literals(e, out);
@@ -498,33 +493,3 @@ pub fn collect_system_idents(system: &SolveSystem, out: &mut Vec<String>) {
 }
 
 
-/// Convert plain string tokens in an old persisted `fn:` body to explicit
-/// corpus document references, preserving old semantics without embedding calls.
-pub fn legacy_strings_to_docs(expr: Expr) -> Expr {
-    match expr {
-        Expr::Str(s) => Expr::Doc(s),
-        Expr::Call { name, args } => Expr::Call {
-            name,
-            args: args.into_iter().map(legacy_strings_to_docs).collect(),
-        },
-        Expr::List(items) => Expr::List(
-            items.into_iter().map(legacy_strings_to_docs).collect(),
-        ),
-        Expr::Probe(e) => Expr::Probe(Box::new(legacy_strings_to_docs(*e))),
-        Expr::TimeFilter { target, lo, hi } => Expr::TimeFilter {
-            target: Box::new(legacy_strings_to_docs(*target)),
-            lo,
-            hi,
-        },
-        Expr::Scale { factor, expr } => Expr::Scale {
-            factor,
-            expr: Box::new(legacy_strings_to_docs(*expr)),
-        },
-        Expr::Binary { op, lhs, rhs } => Expr::Binary {
-            op,
-            lhs: Box::new(legacy_strings_to_docs(*lhs)),
-            rhs: Box::new(legacy_strings_to_docs(*rhs)),
-        },
-        other => other,
-    }
-}

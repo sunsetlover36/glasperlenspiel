@@ -243,7 +243,6 @@ struct EvalCtx<'a> {
     poles: &'a HashMap<String, Vec<PoleRow>>,
     lenses: &'a HashMap<String, LensDef>,
     literals: &'a HashMap<String, LiteralEmbedding>,
-    legacy_strings: bool,
     last: Option<&'a Value>,
     last_witnesses: &'a [ScoredBead],
     move_history: &'a HashMap<usize, (Value, Vec<ScoredBead>)>,
@@ -294,7 +293,6 @@ pub struct Engine {
     poles: HashMap<String, Vec<PoleRow>>,
     lenses: HashMap<String, LensDef>,
     literals: HashMap<String, LiteralEmbedding>,
-    legacy_strings: bool,
     last: Option<Value>,
     last_witnesses: Vec<ScoredBead>,
     move_history: HashMap<usize, (Value, Vec<ScoredBead>)>,
@@ -2206,12 +2204,8 @@ impl Engine {
                     })?;
                     SymbolKind::Snapshot(core)
                 }
-                Some(s) if s.starts_with("fn2:") || s.starts_with("fn:") => {
-                    let (legacy, rest) = if let Some(rest) = s.strip_prefix("fn2:") {
-                        (false, rest)
-                    } else {
-                        (true, &s[3..])
-                    };
+                Some(s) if s.starts_with("fn:") => {
+                    let rest = &s[3..];
                     let (params_str, body_str) = rest.split_once(" = ").ok_or_else(|| {
                         GlasError::msg(format!("corrupt function source for {}", row.name))
                     })?;
@@ -2221,12 +2215,7 @@ impl Engine {
                         .filter(|p| !p.is_empty())
                         .map(|p| p.to_string())
                         .collect();
-                    let parsed = parser::parse_expr_str(body_str)?;
-                    let body = if legacy {
-                        ast::legacy_strings_to_docs(parsed)
-                    } else {
-                        parsed
-                    };
+                    let body = parser::parse_expr_str(body_str)?;
                     let live = params.is_empty();
                     SymbolKind::Function { params, body, live }
                 }
@@ -2275,7 +2264,6 @@ impl Engine {
             poles,
             lenses,
             literals: HashMap::new(),
-            legacy_strings: false,
             last: None,
             last_witnesses: Vec::new(),
             move_history: HashMap::new(),
@@ -2368,14 +2356,6 @@ impl Engine {
 
     pub fn set_law(&mut self, law: LawMode) {
         self.law = law;
-    }
-
-    pub fn set_legacy_strings(&mut self, enabled: bool) {
-        self.legacy_strings = enabled;
-    }
-
-    pub fn legacy_strings(&self) -> bool {
-        self.legacy_strings
     }
 
     pub fn last_value(&self) -> Option<&Value> {
@@ -2484,7 +2464,6 @@ impl Engine {
             poles: &self.poles,
             lenses: &self.lenses,
             literals: &self.literals,
-            legacy_strings: self.legacy_strings,
             last: self.last.as_ref(),
             last_witnesses: &self.last_witnesses,
             move_history: &self.move_history,
@@ -2560,9 +2539,6 @@ impl Engine {
     }
 
     fn prepare_literals(&mut self, roots: &[&Expr], include_all_functions: bool) -> Result<()> {
-        if self.legacy_strings {
-            return Ok(());
-        }
         let mut texts: Vec<String> = Vec::new();
         {
             let mut seen_texts: BTreeSet<String> = BTreeSet::new();
@@ -2721,12 +2697,7 @@ impl Engine {
                         name
                     )));
                 }
-                let source = format!(
-                    "{}{} = {}",
-                    if self.legacy_strings { "fn:" } else { "fn2:" },
-                    params.join(", "),
-                    body
-                );
+                let source = format!("fn:{} = {}", params.join(", "), body);
                 if !self.overlay_active {
                     let now = now_secs();
                     self.cartridge.upsert_symbol(&name, Some(&source), now)?;
@@ -3246,18 +3217,7 @@ impl Engine {
         let mut targets: Vec<(usize, i8, String, String, Option<f32>)> = Vec::new();
 
         let direct_text_note: Option<String> = match inner_rhs {
-            // New syntax needs no prefix, but tolerate the old `text: ` prefix
-            // on direct cultivation so saved scripts keep working.
-            Expr::Str(s) if !self.legacy_strings => Some(
-                s.trim_start()
-                    .strip_prefix("text:")
-                    .map(|note| note.trim().to_string())
-                    .unwrap_or_else(|| s.clone()),
-            ),
-            Expr::Str(s) if self.legacy_strings => s
-                .trim_start()
-                .strip_prefix("text:")
-                .map(|note| note.trim().to_string()),
+            Expr::Str(s) => Some(s.clone()),
             _ => None,
         };
 
@@ -3404,21 +3364,6 @@ impl Engine {
                         b.title.clone(),
                         explicit_factor,
                     ));
-                }
-                Expr::Str(s) if self.legacy_strings => {
-                    // Legacy plain string that is not `text: ...`: resolve as
-                    // an exact/prefix corpus document, never fuzzy neighbors.
-                    let dk = self.resolve_cultivation_doc(s).ok_or_else(|| {
-                        GlasError::msg(format!(
-                            "legacy cultivation could not match corpus title \"{}\"",
-                            s
-                        ))
-                    })?;
-                    targets = self
-                        .doc_cultivation_targets(&dk, sign, s)?
-                        .into_iter()
-                        .map(|(id, ss, l, t)| (id, ss, l, t, explicit_factor))
-                        .collect();
                 }
                 _ => {
                     let value = {
@@ -3988,18 +3933,10 @@ impl Engine {
                 docs.insert(dk);
             }
         }
-        if self.legacy_strings {
-            for s in texts {
-                if let Some(dk) = self.data().resolve_doc_title(&s) {
-                    docs.insert(dk);
-                }
-            }
-        } else {
-            // Arbitrary text never resolves a corpus title; avoid echoing an
-            // already-cultivated note with the exact literal text.
-            for s in texts {
-                docs.insert(ingest::note_doc_key(&s));
-            }
+        // Arbitrary text never resolves a corpus title; avoid echoing an
+        // already-cultivated note with the exact literal text.
+        for s in texts {
+            docs.insert(ingest::note_doc_key(&s));
         }
         // Pole symbols reference beads; include their documents as constants.
         for name in syms.clone() {
@@ -4035,7 +3972,9 @@ impl Engine {
             }
             if let Some(sym) = self.symbols.get(&name) {
                 if let SymbolKind::Snapshot(core) = &sym.kind {
-                    for w in core.pos.iter().chain(core.neg.iter()) {
+                    // Only positive poles should make a personal note eligible
+                    // as a solve candidate; negative poles are exclusions.
+                    for w in &core.pos {
                         if let Some(d) = &w.doc_key {
                             if d.starts_with("note:") {
                                 notes.insert(d.clone());
@@ -4046,6 +3985,9 @@ impl Engine {
             }
             if let Some(ps) = self.poles.get(&name) {
                 for p in ps {
+                    if p.polarity <= 0 {
+                        continue;
+                    }
                     if p.bead_id < self.data().len() {
                         let dk = &self.data().beads[p.bead_id].doc_key;
                         if dk.starts_with("note:") {
@@ -4056,6 +3998,35 @@ impl Engine {
             }
         }
         notes
+    }
+
+    /// Expressions that may positively reference a personal note candidate.
+    /// Negative constraints (`!in`, `!=`, `= ()`) and negative poles are
+    /// exclusions, not candidate sources.
+    fn referenced_note_docs_for_system(
+        &self,
+        horizon: Option<&Expr>,
+        constraints: &[SolveConstraint],
+        var: &str,
+    ) -> BTreeSet<String> {
+        let mut positive: Vec<&Expr> = Vec::new();
+        if let Some(h) = horizon {
+            positive.push(h);
+        }
+        for c in constraints {
+            match c {
+                SolveConstraint::Equation { lhs, rhs }
+                | SolveConstraint::Member { lhs, rhs } => {
+                    positive.push(lhs);
+                    positive.push(rhs);
+                }
+                SolveConstraint::Existence { lhs } => positive.push(lhs),
+                SolveConstraint::Silence { .. }
+                | SolveConstraint::NonIdentity { .. }
+                | SolveConstraint::NotMember { .. } => {}
+            }
+        }
+        self.referenced_note_docs(&positive, var)
     }
 
     fn alias_doc_for_core(&self, core: &CrystalCore) -> Option<String> {
@@ -4367,8 +4338,8 @@ impl Engine {
         extra: &[WebCandidate],
     ) -> Result<(Vec<Candidate>, usize)> {
         let data = self.data();
-        let all_exprs = system.all_exprs();
-        let referenced_notes = self.referenced_note_docs(&all_exprs, &system.var);
+        let referenced_notes =
+            self.referenced_note_docs_for_system(system.horizon.as_ref(), &system.constraints, &system.var);
 
         if let Some(specs) = horizon_specs {
             let tau = horizon_tau(self.law);
@@ -4567,8 +4538,11 @@ impl Engine {
         horizons: &[Crystal],
     ) -> Result<Vec<Candidate>> {
         let data = self.data();
-        let all_exprs = system.all_exprs();
-        let referenced_notes = self.referenced_note_docs(&all_exprs, &system.var);
+        let referenced_notes = self.referenced_note_docs_for_system(
+            Some(&system.horizon),
+            &system.constraints,
+            &system.var,
+        );
         let specs: Vec<HorizonSpec> = horizons
             .iter()
             .map(|h| HorizonSpec::new(h, data, self.law))
@@ -4946,7 +4920,6 @@ impl Engine {
                 poles: &self.poles,
                 lenses: &self.lenses,
                 literals: &self.literals,
-                legacy_strings: self.legacy_strings,
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
                 move_history: &self.move_history,
@@ -5145,7 +5118,6 @@ impl Engine {
                 poles: &self.poles,
                 lenses: &self.lenses,
                 literals: &self.literals,
-                legacy_strings: self.legacy_strings,
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
                 move_history: &self.move_history,
@@ -5424,7 +5396,6 @@ impl Engine {
                 poles: &self.poles,
                 lenses: &self.lenses,
                 literals: &self.literals,
-                legacy_strings: self.legacy_strings,
                 last: self.last.as_ref(),
                 last_witnesses: &self.last_witnesses,
                 move_history: &self.move_history,
@@ -5583,15 +5554,6 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
             }
         }
         Expr::Str(s) => {
-            if ctx.legacy_strings {
-                if let Some(dk) = ctx.data.resolve_doc_title(s) {
-                    return Ok(Value::Crystal(algebra::doc_crystal(ctx.data, &dk, ctx.law)));
-                }
-                return Err(GlasError::msg(format!(
-                    "no bead/document matches title '{}'",
-                    s
-                )));
-            }
             let lit = ctx.literals.get(s).ok_or_else(|| {
                 GlasError::msg(format!(
                     "text literal \"{}\" was not materialized before evaluation (internal pre-materialization error)",

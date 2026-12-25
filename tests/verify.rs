@@ -464,10 +464,6 @@ fn literal_rows(dir: &Path, text: &str) -> Vec<(String, i64, Vec<f32>)> {
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect::<Vec<f32>>(),
-            rusqlite::types::Value::Text(vtext) => {
-                let vals: Vec<f64> = serde_json::from_str(&vtext).unwrap();
-                vals.into_iter().map(|v| v as f32).collect()
-            }
             other => panic!("unexpected vector type {:?}", other),
         };
         out.push((model, d, vals));
@@ -1241,7 +1237,7 @@ fn arbitrary_text_literals_algebra_functions_and_cultivation() {
 }
 
 #[test]
-fn literal_vs_corpus_reference_temporal_and_legacy_mode() {
+fn literal_vs_corpus_reference_and_temporal() {
     let (_tmp, dir) = build_literal_fixture();
     let mut engine = Engine::open(&dir).unwrap();
 
@@ -1269,49 +1265,18 @@ fn literal_vs_corpus_reference_temporal_and_legacy_mode() {
     let engelbart_in = eval_crystal(&mut engine, "@\"Douglas Engelbart\" @ 1960..1975");
     assert!(engelbart_in.max_score > 0.5);
 
-    // Legacy mode: plain "..." means corpus title like the previous syntax,
-    // and old "text: ..." note prefix still works.
-    engine.set_legacy_strings(true);
-    let legacy_doc = eval_crystal(&mut engine, "\"Solaris\"");
-    assert_eq!(
-        legacy_doc.core.pos[0].doc_key.as_deref(),
-        Some("solaris_title")
-    );
+    // `"text: ..."` has no special meaning: it is just text.
     let before = engine.data().len();
     engine.execute("let old").unwrap();
     engine
-        .execute("old += \"text: legacy personal note\"")
+        .execute("old += \"text: literal personal note\"")
         .unwrap();
     assert_eq!(engine.data().len(), before + 1);
     assert!(engine
         .data()
         .beads
         .iter()
-        .any(|b| b.full_text == "legacy personal note"));
-
-    // Old persisted `fn:` sources are migrated to explicit document refs.
-    let solaris_cache_rows = literal_rows(&dir, "Solaris").len();
-    assert_eq!(solaris_cache_rows, 1); // from the earlier text literal test
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    engine
-        .cartridge
-        .upsert_symbol("oldfn", Some("fn:x = x & \"Solaris\""), now)
-        .unwrap();
-    drop(engine);
-    let mut engine2 = Engine::open(&dir).unwrap();
-    let res = eval_crystal(&mut engine2, "oldfn(@\"Solaris\")");
-    assert!(
-        res.core
-            .pos
-            .iter()
-            .any(|p| p.doc_key.as_deref() == Some("solaris_title")),
-        "old fn: source should resolve Solaris as a corpus document"
-    );
-    // Old legacy strings did not trigger any new text-literal cache write.
-    assert_eq!(literal_rows(&dir, "Solaris").len(), solaris_cache_rows);
+        .any(|b| b.full_text == "text: literal personal note"));
 }
 
 #[test]
@@ -1334,10 +1299,10 @@ fn literal_cache_reuse_duplicate_prevention_and_offline_replay() {
     // instead of recomputing from text and without any API credentials.
     let custom = unit(7);
     let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
-    let vals: Vec<f64> = custom.iter().map(|v| *v as f64).collect();
+    let blob: Vec<u8> = custom.iter().flat_map(|v| v.to_le_bytes()).collect();
     conn.execute(
         "UPDATE literal_embeddings SET vector=?1 WHERE text=?2",
-        rusqlite::params![serde_json::to_string(&vals).unwrap(), "Persisted phrase"],
+        rusqlite::params![blob, "Persisted phrase"],
     )
     .unwrap();
     drop(conn);
@@ -1565,7 +1530,7 @@ fn insert_literal_cache(dir: &Path, model: &str, text: &str, vector: &[f32]) {
             dim INTEGER NOT NULL,
             text_hash TEXT NOT NULL,
             text TEXT NOT NULL,
-            vector TEXT NOT NULL,
+            vector BLOB NOT NULL,
             PRIMARY KEY(model, dim, text_hash)
         );",
     )
@@ -1575,7 +1540,7 @@ fn insert_literal_cache(dir: &Path, model: &str, text: &str, vector: &[f32]) {
         .unwrap()
         .to_string();
     let text_hash = format!("{}:{:x}", fnv, text.len());
-    let vals: Vec<f64> = vector.iter().map(|v| *v as f64).collect();
+    let blob: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
     conn.execute(
         "INSERT OR REPLACE INTO literal_embeddings(model, dim, text_hash, text, vector)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1584,7 +1549,7 @@ fn insert_literal_cache(dir: &Path, model: &str, text: &str, vector: &[f32]) {
             vector.len() as i64,
             text_hash,
             text,
-            serde_json::to_string(&vals).unwrap()
+            blob
         ],
     )
     .unwrap();
@@ -1763,7 +1728,7 @@ fn wikipedia_chunker_strips_noisy_footer_sections() {
 * Citation list entry\n\n\
 == Further reading ==\nMore, Author. Another Book. 2001.\n\n\
 == External links ==\nhttps://example.invalid/some-page\n\n\
-== Legacy ==\nHis influence persisted through later generations of scholars.";
+== Aftermath ==\nHis influence persisted through later generations of scholars.";
     let chunks = ingest::chunk_text(text);
     let joined = chunks
         .iter()
@@ -2069,105 +2034,62 @@ fn load_replays_into_live_tree_and_preserves_partial_progress() {
 }
 
 #[test]
-fn embed_cache_migrates_legacy_json_to_f32_blob_and_rolls_back_on_error() {
+fn embed_cache_stores_f32_blobs_and_rejects_text_vectors() {
     let (_tmp, dir) = build_literal_fixture();
     let mut engine = Engine::open(&dir).unwrap();
-    engine.execute("let p = \"Migrate phrase\"").unwrap();
-    let rows = literal_rows(&dir, "Migrate phrase");
+    engine.execute("let p = \"Blob phrase\"").unwrap();
+    let rows = literal_rows(&dir, "Blob phrase");
     assert_eq!(rows.len(), 1);
     let orig = rows[0].2.clone();
     drop(engine);
 
-    // Simulate a legacy TEXT cache plus a pre-existing embeddings row.
-    let custom_emb: Vec<f32> = vec![0.5, -0.25, 0.75, 0.125, -0.5, 0.25, -0.75, -0.125];
     let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
-    let vals: Vec<f64> = orig.iter().map(|v| *v as f64).collect();
-    conn.execute(
-        "UPDATE literal_embeddings SET vector=?1 WHERE text=?2",
-        rusqlite::params![serde_json::to_string(&vals).unwrap(), "Migrate phrase"],
-    )
-    .unwrap();
-    let emb_vals: Vec<f64> = custom_emb.iter().map(|v| *v as f64).collect();
-    conn.execute(
-        "INSERT OR REPLACE INTO embeddings(key, dim, vector) VALUES (?1, ?2, ?3)",
-        rusqlite::params![
-            "local-hash-8:legacy",
-            8i64,
-            serde_json::to_string(&emb_vals).unwrap()
-        ],
-    )
-    .unwrap();
-    drop(conn);
-
-    // Opening for a cached literal migrates both tables transactionally.
-    let mut engine2 = Engine::open(&dir).unwrap();
-    let c = eval_crystal(&mut engine2, "\"Migrate phrase\"");
-    assert_vec_close(&c.core.pos[0].vec, &orig, 1e-6);
-    let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
-    let (lit_type, lit_blob): (String, Vec<u8>) = conn
+    let (typ, blob): (String, Vec<u8>) = conn
         .query_row(
             "SELECT typeof(vector), vector FROM literal_embeddings WHERE text=?1",
-            ["Migrate phrase"],
+            ["Blob phrase"],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(lit_type, "blob");
-    let decoded: Vec<f32> = lit_blob
+    assert_eq!(typ, "blob");
+    let decoded: Vec<f32> = blob
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     assert_eq!(decoded.len(), orig.len());
     for (a, b) in decoded.iter().zip(orig.iter()) {
-        assert_eq!(a.to_bits(), b.to_bits(), "migration must preserve exact f32 bits");
+        assert_eq!(a.to_bits(), b.to_bits(), "f32 blob must preserve exact bits");
     }
-    let (emb_type, emb_blob): (String, Vec<u8>) = conn
-        .query_row(
-            "SELECT typeof(vector), vector FROM embeddings WHERE key=?1",
-            ["local-hash-8:legacy"],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(emb_type, "blob");
-    let decoded_emb: Vec<f32> = emb_blob
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    for (a, b) in decoded_emb.iter().zip(custom_emb.iter()) {
-        assert_eq!(a.to_bits(), b.to_bits());
-    }
-    // A subsequent open remains a pure cache hit with no credentials/API.
-    drop(engine2);
-    let mut engine3 = Engine::open(&dir).unwrap();
-    let c3 = eval_crystal(&mut engine3, "\"Migrate phrase\"");
-    assert_vec_close(&c3.core.pos[0].vec, &orig, 1e-6);
+    drop(conn);
 
-    // Roll back the whole migration if any legacy row is malformed.
+    // Existing blob entries remain pure offline cache hits across restarts.
+    let mut engine2 = Engine::open(&dir).unwrap();
+    let c = eval_crystal(&mut engine2, "\"Blob phrase\"");
+    assert_vec_close(&c.core.pos[0].vec, &orig, 1e-6);
+    drop(engine2);
+
+    // Old JSON TEXT vectors are no longer decoded or migrated.
     let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
+    let vals: Vec<f64> = orig.iter().map(|v| *v as f64).collect();
     conn.execute(
         "UPDATE literal_embeddings SET vector=?1 WHERE text=?2",
-        rusqlite::params![serde_json::to_string(&vals).unwrap(), "Migrate phrase"],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT OR REPLACE INTO embeddings(key, dim, vector) VALUES ('broken', 8, '[1.0, 2.0]')",
-        [],
+        rusqlite::params![serde_json::to_string(&vals).unwrap(), "Blob phrase"],
     )
     .unwrap();
     drop(conn);
-    let mut engine4 = Engine::open(&dir).unwrap();
-    let res = engine4.eval_ast(&parse_expr_str("\"Uncached phrase\"").unwrap());
-    assert!(res.is_err(), "malformed legacy cache row must fail validation");
+
+    let mut engine3 = Engine::open(&dir).unwrap();
+    let res = engine3.eval_ast(&parse_expr_str("\"Blob phrase\"").unwrap());
+    assert!(res.is_err(), "legacy TEXT cache vectors must be rejected");
     let conn = rusqlite::Connection::open(dir.join("embed_cache.sqlite")).unwrap();
-    let (still_type, broken_type): (String, String) = conn
+    let still_type: String = conn
         .query_row(
-            "SELECT (SELECT typeof(vector) FROM literal_embeddings WHERE text='Migrate phrase'),
-                    (SELECT typeof(vector) FROM embeddings WHERE key='broken')",
+            "SELECT typeof(vector) FROM literal_embeddings WHERE text='Blob phrase'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(still_type, "text", "rollback must leave legacy rows intact");
-    assert_eq!(broken_type, "text");
+    assert_eq!(still_type, "text", "rejected TEXT row must remain untouched");
 }
 
 fn raw_test_bead(
@@ -2251,7 +2173,7 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
     cart.set_pole("me", 1, -1, 0.75, 102).unwrap();
     cart.set_pole("me", 2, -1, 1.25, 103).unwrap();
     cart.set_pole("me", 3, 1, 3.0, 104).unwrap();
-    cart.upsert_symbol("legacy_fn", Some("fn:legacy_fn(x) = @\"Doc A\""), 200)
+    cart.upsert_symbol("saved_fn", Some("fn:x = @\"Doc A\""), 200)
         .unwrap();
     let snap_core = CrystalCore::default();
     let snap_src = format!("snap:{}", serde_json::to_string(&snap_core).unwrap());
@@ -2336,8 +2258,8 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
     assert!((lens.scores[note_id] - 0.91).abs() < 1e-6);
     assert!(lens.scores[edited_a_id].is_nan(), "old lens score must not bind edited A");
     assert_eq!(
-        engine.symbol("legacy_fn").unwrap().source.as_deref(),
-        Some("fn:legacy_fn(x) = @\"Doc A\"")
+        engine.symbol("saved_fn").unwrap().source.as_deref(),
+        Some("fn:x = @\"Doc A\"")
     );
     assert_eq!(
         engine.symbol("freeze").unwrap().source.as_deref(),
@@ -2647,7 +2569,7 @@ fn integrity_bounded_balanced_addition_source_balance_and_partie() {
     assert_eq!(card_signature(&ab), card_signature(&doubled));
     assert_eq!(card_signature(&ab), card_signature(&globally));
 
-    // Legacy-weight 10+10+4+1 style symbol remains bounded and sum-sensitive.
+    // Historical 10+10+4+1 weighted symbol remains bounded and sum-sensitive.
     engine.execute("let me").unwrap();
     engine.execute("me += @\"Alpha One\" * 2").unwrap();
     engine.execute("me += @\"Beta One\" * 2").unwrap();
@@ -2932,7 +2854,7 @@ fn patch01_empty_set_keyboard_and_existing_syntax() {
     .unwrap()
     {
         glas::ast::Stmt::Solve(glas::ast::SolveKind::Equation { .. }) => {}
-        other => panic!("legacy rotor solve should parse as equation: {:?}", other),
+        other => panic!("single-line rotor solve should parse as equation: {:?}", other),
     }
     assert!(glas::parser::parse_statement("solve { }").is_err());
     assert!(glas::parser::parse_statement("solve r { x != () }").is_err());
@@ -8549,4 +8471,57 @@ fn bracket_list_multi_seed_crawl_resolution_and_parse() {
     assert_eq!(parsed.target, "[^1, ^3]");
     assert_eq!(parsed.max_pages, Some(15));
     assert_eq!(parsed.by_expr.as_deref(), Some("me"));
+}
+
+#[test]
+fn solve_does_not_admit_notes_from_negative_constraints_or_negative_poles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("note_neg_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    let anchor_id = add_doc(
+        &mut items,
+        "anchor",
+        "Anchor",
+        Some(1900),
+        vec![unit(0)],
+    )[0];
+    let other_id = add_doc(
+        &mut items,
+        "other",
+        "Other",
+        Some(1901),
+        vec![unit(2)],
+    )[0];
+    let note_id = add_doc(
+        &mut items,
+        "note:needle",
+        "Needle Note",
+        Some(1902),
+        vec![unit(1)],
+    )[0];
+    let _ = (anchor_id, other_id);
+    Cartridge::create(&dir, &items, &[]).unwrap();
+
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    session.handle_line("let me", false).unwrap();
+    session.handle_line("me += @\"Anchor\"", false).unwrap();
+    session
+        .handle_line(&format!("me -= ${}", note_id), false)
+        .unwrap();
+
+    // `me` is referenced only in a negative constraint, and its note is a
+    // negative pole. Neither should make that note a solve candidate.
+    let res = session.engine.execute("solve x { x !in me }").unwrap();
+    match res {
+        RunResult::Solved(report) => {
+            let labels: Vec<&str> = report.solutions.iter().map(|s| s.label.as_str()).collect();
+            assert!(
+                labels.iter().all(|l| !l.starts_with("note:")),
+                "negative-pole note leaked into solve candidates: {:?}",
+                labels
+            );
+            assert!(labels.contains(&"other"), "expected non-excluded doc: {:?}", labels);
+        }
+        _ => panic!("expected Solved"),
+    }
 }

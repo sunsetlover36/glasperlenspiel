@@ -5930,14 +5930,14 @@ fn ask_explicit_witness_list_selects_exact_passages() {
 
     let fake = WhyFakeChat::new("- These two passages share a theme.");
     let out = session
-        .handle_ask_with_chat("[#3, #4] \"почему вышли эти два?\"", false, &fake)
+        .handle_ask_with_chat("[#3, #4] \"why did these two surface?\"", false, &fake)
         .unwrap()
         .join("\n");
     assert!(out.contains("ask · [#3, #4]"), "header: {}", out);
     assert!(!out.contains("passage(s)"), "ask header should not show passage count: {}", out);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     let user = fake.last_user.lock().unwrap().clone();
-    assert!(user.contains("Question: почему вышли эти два?"));
+    assert!(user.contains("Question: why did these two surface?"));
     assert!(user.contains("witnesses from previous move: @\"Alpha One\""), "previous move context missing: {}", user);
     assert!(user.contains("these witnesses come from the last move"), "context note missing: {}", user);
     assert!(user.contains(&format!("Title: {}", title3)), "witness #3 missing: {}", user);
@@ -6008,10 +6008,10 @@ fn help_tutor_uses_canonical_reference_and_leaves_state_alone() {
 
     let fake = WhyFakeChat::new("Use `A >> B`.");
     let out = session
-        .handle_help_with_chat("\"как посмотреть A через B?\"", false, &fake)
+        .handle_help_with_chat("\"how to view A through B?\"", false, &fake)
         .unwrap()
         .join("\n");
-    assert!(out.contains("help · как посмотреть A через B?"), "header: {}", out);
+    assert!(out.contains("help · how to view A through B?"), "header: {}", out);
     assert!(!out.contains("mock-why-model"), "help header should not show model: {}", out);
     assert!(out.contains("A >> B"));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
@@ -6026,7 +6026,7 @@ fn help_tutor_uses_canonical_reference_and_leaves_state_alone() {
     assert!(system.contains("Session: beads="));
     assert!(system.contains("symbols=[]"));
     let user = fake.last_user.lock().unwrap().clone();
-    assert!(user.contains("Question: как посмотреть A через B?"));
+    assert!(user.contains("Question: how to view A through B?"));
 
     let static_out = session.handle_line(":help", false).unwrap().join("\n");
     assert!(static_out.contains(":ask"));

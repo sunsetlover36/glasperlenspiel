@@ -102,7 +102,7 @@ impl OpenRouterChatClient {
     pub fn from_env_with(model: String, temperature: f32) -> Result<Self> {
         let api_key = crate::config::openrouter_api_key().ok_or_else(|| {
             GlasError::msg(
-                "OPENROUTER_API_KEY is required for OpenRouter chat completions (prepare/:why)",
+                "OPENROUTER_API_KEY is required for OpenRouter chat completions (prepare/:ask)",
             )
         })?;
         let client = Client::builder()

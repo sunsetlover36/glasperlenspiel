@@ -153,9 +153,10 @@ fn tokens_to_source(tokens: &[Token]) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ParsedWhyCommand {
+pub struct ParsedAskCommand {
     pub expr_source: String,
     pub question: Option<String>,
+    pub general: bool,
 }
 
 fn token_can_end_expr(token: &Token) -> bool {
@@ -178,16 +179,18 @@ fn token_can_end_expr(token: &Token) -> bool {
     )
 }
 
-/// Parse `:why [expr] ["question"]`.
+/// Parse `:ask [expr] ["question"]` and `:ask "question"`.
 ///
-/// A trailing quoted string is treated as the question only when an expression
-/// precedes it. Without an expression, `:why` explains the current `_`.
-pub fn parse_why_command(arg: &str) -> Result<ParsedWhyCommand> {
+/// A single quoted string is a general question to the model. Otherwise a
+/// trailing quoted string is the question only when an expression precedes it.
+/// With no argument, `:ask` explains the current `_`.
+pub fn parse_ask_command(arg: &str) -> Result<ParsedAskCommand> {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
-        return Ok(ParsedWhyCommand {
+        return Ok(ParsedAskCommand {
             expr_source: "_".to_string(),
             question: None,
+            general: false,
         });
     }
     let tokens = parser::lex(trimmed)?;
@@ -197,10 +200,23 @@ pub fn parse_why_command(arg: &str) -> Result<ParsedWhyCommand> {
         tokens.len()
     };
     if end == 0 {
-        return Ok(ParsedWhyCommand {
+        return Ok(ParsedAskCommand {
             expr_source: "_".to_string(),
             question: None,
+            general: false,
         });
+    }
+    if end == 1 {
+        if let Token::Str(q) = &tokens[0] {
+            if q.trim().is_empty() {
+                return Err(GlasError::msg(":ask question cannot be empty"));
+            }
+            return Ok(ParsedAskCommand {
+                expr_source: String::new(),
+                question: Some(q.clone()),
+                general: true,
+            });
+        }
     }
     let mut expr_end = end;
     let mut question = None;
@@ -208,7 +224,7 @@ pub fn parse_why_command(arg: &str) -> Result<ParsedWhyCommand> {
         if let Token::Str(q) = &tokens[end - 1] {
             if token_can_end_expr(&tokens[end - 2]) {
                 if q.trim().is_empty() {
-                    return Err(GlasError::msg(":why question cannot be empty"));
+                    return Err(GlasError::msg(":ask question cannot be empty"));
                 }
                 question = Some(q.clone());
                 expr_end = end - 1;
@@ -217,13 +233,16 @@ pub fn parse_why_command(arg: &str) -> Result<ParsedWhyCommand> {
     }
     let expr_source = tokens_to_source(&tokens[..expr_end]);
     if expr_source.trim().is_empty() {
-        return Err(GlasError::msg("usage: :why [<expr>] [\"question\"]"));
+        return Err(GlasError::msg(
+            "usage: :ask [<expr>] [\"question\"] | :ask \"question\"",
+        ));
     }
     parser::parse_expr_str(&expr_source)
-        .map_err(|e| GlasError::msg(format!("invalid :why expression: {}", e)))?;
-    Ok(ParsedWhyCommand {
+        .map_err(|e| GlasError::msg(format!("invalid :ask expression: {}", e)))?;
+    Ok(ParsedAskCommand {
         expr_source,
         question,
+        general: false,
     })
 }
 
@@ -861,7 +880,7 @@ const META_COMMANDS: &[&str] = &[
     ":save",
     ":load",
     ":lens",
-    ":why",
+    ":ask",
     ":map",
     ":links",
     ":crawl",
@@ -1066,7 +1085,7 @@ fn complete_command_prefix(line: &str, pos: usize) -> (usize, Vec<String>) {
 
 fn meta_args_allow_symbols(cmd: &str, args_before: &str) -> bool {
     match cmd {
-        ":delete" | ":del" | ":forget" | ":rm" | ":unfold" | ":map" | ":why"
+        ":delete" | ":del" | ":forget" | ":rm" | ":unfold" | ":map" | ":ask"
         | ":links" => true,
         ":lens" => meta_tokens(args_before)
             .iter()
@@ -2400,6 +2419,14 @@ struct PreparedWhy {
     passages: Vec<WhyPassage>,
 }
 
+#[derive(Debug, Clone)]
+enum PreparedAsk {
+    General { question: String },
+    Grounded(PreparedWhy),
+}
+
+const GENERAL_ASK_SYSTEM_PROMPT: &str = "You are a concise, helpful assistant. Answer the user's question directly and accurately in the language of the question. Never greet, never use conversational filler, hedging, or follow-up questions. State uncertainty plainly instead of inventing facts.";
+
 const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Write clear, natural prose like a sharp encyclopedia editor, not a telegraphic chain of keywords. Answer the user's actual question directly. If the user asks what something is, explain the subject or concept, focusing on the Primary result and using supporting witnesses only when they clarify it. Do not narrate `_`, `%N`, or syntax mechanics, do not list absent operations, and do not discuss algebra operations unless the question asks why things are connected, how they differ, or how the expression produced its result. Respect glas algebra semantics when relevant: `>>` means \"A viewed through B\" (non-commutative refraction), not multiplication; `-` means removing B's direction, not arithmetic cancellation, so expressions do not simplify algebraically to one operand (e.g. (A >> B) - B is not A); `+` means combining directional cones; `&` means shared intersection/harmonic resonance; `()`/`∅` is silence; `@ 1960..1980` slices time, while `@\"Title\"` is an explicit corpus document reference (not a time slice); `%N` and `%N#K` refer to previous move results and witnesses; `_` is the previous move's result shown in `Expanded:` and is not `∅` unless the passages are empty; `?` probes uncertainty. You may use basic established background knowledge about named operands (for example who Socrates or TempleOS is) strictly to explain why the retrieved passages surfaced; keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Do not complain that an operand name or `_` does not literally appear in a passage snippet unless the question specifically asks about literal presence. Treat [Primary result] as the returned object; [Supporting witness] passages are optional context and need not all be mentioned. If a passage is marked as the focus witness, prioritize it. When no question is supplied, output 3-4 concise bullet points explaining what the primary result is and how the supporting material relates, without narrating the formula unless essential. When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
 
 fn why_focus_passage_index(question: &str, passages: &[WhyPassage]) -> Option<usize> {
@@ -2848,7 +2875,7 @@ impl Session {
             ":add" => self.handle_add(":add", arg, color),
             ":crawl" => self.handle_add(":crawl", arg, color),
             ":links" => self.handle_links(arg, color),
-            ":why" => self.handle_why(arg, color),
+            ":ask" => self.handle_ask(arg, color),
             ":map" => self.handle_map(arg, color),
             ":law" => {
                 if arg.is_empty() {
@@ -3113,6 +3140,7 @@ impl Session {
                     "       A in B | A !in B first-class membership audit; lists [A, B, C] = any/none (also in solve/every)".into(),
                     "       solve/every horizons accept lists: solve x: [craft, indep] { ... } (union, not mixed)".into(),
                     "       :links [^1, ^3] by me and :crawl [^2, ^4] --max-pages 15 by ^1 take multi-seed lists".into(),
+                    "       :ask \"question\" general chat · :ask <expr> [\"question\"] grounded explanation".into(),
                     "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
                     "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :delete <name> · :tree".into(),
                     "     :goto <n> · :back · :save <file> · :load <file> · :solve full".into(),
@@ -3122,7 +3150,7 @@ impl Session {
                     "       :crawl accepts a URL or a glas expression (#1, _, ^1, %4#2, @\"Title\", symbol); hot-reloads after ingest".into(),
                     "       bridge(A, B) midpoint between two crystals; composable in any expression".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
-                    "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :why [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
+                    "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :ask [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
                     "     :solve crawl [--max-pages N] [--depth D] [--no-jev] [--rubric \"...\"] [--min-score F] [-y|--yes] [-n|--no-ingest] <solve-body>".into(),
                     "       offline solve first, then steered crawl from its seed URLs, re-solve with [web] candidates + ingest".into(),
                 ];
@@ -4209,20 +4237,19 @@ impl Session {
         (expanded_expr, context_notes)
     }
 
-    fn prepare_why(&mut self, arg: &str) -> Result<PreparedWhy> {
-        let parsed = parse_why_command(arg)?;
+    fn prepare_why_from_parsed(&mut self, parsed: &ParsedAskCommand) -> Result<PreparedWhy> {
         let expr = parser::parse_expr_str(&parsed.expr_source)
-            .map_err(|e| GlasError::msg(format!("invalid :why expression: {}", e)))?;
+            .map_err(|e| GlasError::msg(format!("invalid :ask expression: {}", e)))?;
         let (expanded_expr, context_notes) =
             self.why_expression_context(&parsed.expr_source, &expr);
         let value = self.engine.eval_ast(&expr)?;
         let witnesses = value.witnesses();
         if witnesses.is_empty() {
             return Ok(PreparedWhy {
-                expr_source: parsed.expr_source,
+                expr_source: parsed.expr_source.clone(),
                 expanded_expr,
                 context_notes,
-                question: parsed.question,
+                question: parsed.question.clone(),
                 passages: Vec::new(),
             });
         }
@@ -4240,12 +4267,23 @@ impl Session {
             });
         }
         Ok(PreparedWhy {
-            expr_source: parsed.expr_source,
+            expr_source: parsed.expr_source.clone(),
             expanded_expr,
             context_notes,
-            question: parsed.question,
+            question: parsed.question.clone(),
             passages,
         })
+    }
+
+    fn prepare_ask(&mut self, arg: &str) -> Result<PreparedAsk> {
+        let parsed = parse_ask_command(arg)?;
+        if parsed.general {
+            return Ok(PreparedAsk::General {
+                question: parsed.question.unwrap_or_default(),
+            });
+        }
+        self.prepare_why_from_parsed(&parsed)
+            .map(PreparedAsk::Grounded)
     }
 
     fn explain_why_with_chat(
@@ -4318,7 +4356,7 @@ impl Session {
         let p = Paint { color };
         let mut out = vec![format!(
             "{} {}",
-            p.cyan("why"),
+            p.cyan("ask"),
             p.bold(&format!(
                 "· {}  [{} passage(s) · {}]",
                 prepared.expr_source,
@@ -4335,29 +4373,87 @@ impl Session {
         Ok(out)
     }
 
-    fn handle_why(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
-        let prepared = self.prepare_why(arg)?;
-        if prepared.passages.is_empty() {
-            return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
+    fn explain_general_with_chat(
+        &self,
+        question: &str,
+        color: bool,
+        chat: &dyn ChatCompleter,
+    ) -> Result<Vec<String>> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err(GlasError::msg(":ask question cannot be empty"));
         }
-        let client = prepare::OpenRouterChatClient::from_env_with(
-            prepare::why_model_from_env(),
-            0.2,
-        )?;
-        self.explain_why_with_chat(&prepared, color, &client)
+        let user = format!("Question: {}\n", question);
+        let show_progress = io::stderr().is_terminal();
+        if show_progress {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2Kthinking...");
+            let _ = err.flush();
+        }
+        let result = chat.complete(GENERAL_ASK_SYSTEM_PROMPT, &user);
+        if show_progress {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+        let answer = result?;
+        let p = Paint { color };
+        let one_line = question.replace('\n', " ");
+        let mut out = vec![format!(
+            "{} {}",
+            p.cyan("ask"),
+            p.bold(&format!("· {}  [{}]", one_line, chat.model()))
+        )];
+        for line in answer.lines() {
+            let t = line.trim_end();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        Ok(out)
     }
 
-    pub fn handle_why_with_chat(
+    fn handle_ask(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
+        let prepared = self.prepare_ask(arg)?;
+        match prepared {
+            PreparedAsk::Grounded(prepared) => {
+                if prepared.passages.is_empty() {
+                    return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
+                }
+                let client = prepare::OpenRouterChatClient::from_env_with(
+                    prepare::why_model_from_env(),
+                    0.2,
+                )?;
+                self.explain_why_with_chat(&prepared, color, &client)
+            }
+            PreparedAsk::General { question } => {
+                let client = prepare::OpenRouterChatClient::from_env_with(
+                    prepare::why_model_from_env(),
+                    0.2,
+                )?;
+                self.explain_general_with_chat(&question, color, &client)
+            }
+        }
+    }
+
+    pub fn handle_ask_with_chat(
         &mut self,
         arg: &str,
         color: bool,
         chat: &dyn ChatCompleter,
     ) -> Result<Vec<String>> {
-        let prepared = self.prepare_why(arg)?;
-        if prepared.passages.is_empty() {
-            return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
+        let prepared = self.prepare_ask(arg)?;
+        match prepared {
+            PreparedAsk::Grounded(prepared) => {
+                if prepared.passages.is_empty() {
+                    return Ok(vec!["nothing to explain (empty / silence)".to_string()]);
+                }
+                self.explain_why_with_chat(&prepared, color, chat)
+            }
+            PreparedAsk::General { question } => {
+                self.explain_general_with_chat(&question, color, chat)
+            }
         }
-        self.explain_why_with_chat(&prepared, color, chat)
     }
 
     fn handle_links(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {

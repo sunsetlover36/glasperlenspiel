@@ -5756,7 +5756,7 @@ fn contextual_meta_completion_and_command_names() {
         ":rm plan9",
         ":unfold plan9",
         ":map plan9",
-        ":why plan9",
+        ":ask plan9",
         ":links plan9",
         ":crawl plan9",
         ":lens indep @ plan9",
@@ -5860,7 +5860,7 @@ fn repl_clear_command_emits_terminal_clear_sequence() {
 }
 
 // ----------------------------------------------------------------------
-// Move history refs (%N, %N#K) and dry :why explainer
+// Move history refs (%N, %N#K) and :ask explainer
 // ----------------------------------------------------------------------
 
 struct WhyFakeChat {
@@ -5961,35 +5961,39 @@ fn move_refs_rejected_inside_function_bodies() {
 
 #[test]
 fn why_parser_splits_quoted_question_without_breaking_probe_syntax() {
-    use glas::repl::parse_why_command;
+    use glas::repl::parse_ask_command;
 
-    let bare = parse_why_command("").unwrap();
+    let bare = parse_ask_command("").unwrap();
     assert_eq!(bare.expr_source, "_");
     assert_eq!(bare.question, None);
 
-    let q = parse_why_command("_ \"why these passages?\"").unwrap();
+    let q = parse_ask_command("_ \"why these passages?\"").unwrap();
     assert_eq!(q.expr_source, "_");
     assert_eq!(q.question.as_deref(), Some("why these passages?"));
 
-    let complex = parse_why_command("#1 + #2 \"what links them?\"").unwrap();
+    let complex = parse_ask_command("#1 + #2 \"what links them?\"").unwrap();
     assert_eq!(complex.expr_source, "#1 + #2");
     assert_eq!(complex.question.as_deref(), Some("what links them?"));
 
-    let text_expr = parse_why_command("\"Voluntary isolation\" \"why templeos?\"").unwrap();
+    let text_expr = parse_ask_command("\"Voluntary isolation\" \"why templeos?\"").unwrap();
     assert_eq!(text_expr.expr_source, "\"Voluntary isolation\"");
     assert_eq!(text_expr.question.as_deref(), Some("why templeos?"));
 
-    let probe = parse_why_command("?A").unwrap();
+    let probe = parse_ask_command("?A").unwrap();
     assert_eq!(probe.expr_source, "?A");
     assert_eq!(probe.question, None);
 
-    let distant = parse_why_command("A >> ?").unwrap();
+    let distant = parse_ask_command("A >> ?").unwrap();
     assert_eq!(distant.expr_source, "A >> ?");
     assert_eq!(distant.question, None);
 
-    let move_w = parse_why_command("%2#3 \"why this witness?\"").unwrap();
+    let move_w = parse_ask_command("%2#3 \"why this witness?\"").unwrap();
     assert_eq!(move_w.expr_source, "%2#3");
     assert_eq!(move_w.question.as_deref(), Some("why this witness?"));
+
+    let general = parse_ask_command("\"what is Plato?\"").unwrap();
+    assert!(general.general);
+    assert_eq!(general.question.as_deref(), Some("what is Plato?"));
 }
 
 #[test]
@@ -6016,10 +6020,10 @@ fn why_collects_witness_full_text_and_is_read_only() {
 
     let fake = WhyFakeChat::new("- First dry bullet.\\n- Second dry bullet.");
     let out = session
-        .handle_why_with_chat("_ \"why this passage?\"", false, &fake)
+        .handle_ask_with_chat("_ \"why this passage?\"", false, &fake)
         .unwrap()
         .join("\n");
-    assert!(out.contains("why · _"), "header missing: {}", out);
+    assert!(out.contains("ask · _"), "header missing: {}", out);
     assert!(out.contains("4 passage(s)"), "passage count missing: {}", out);
     assert!(out.contains("mock-why-model"), "model missing: {}", out);
     assert!(out.contains("- First dry bullet."));
@@ -6062,11 +6066,35 @@ fn why_collects_witness_full_text_and_is_read_only() {
     // Empty result does not call the LLM.
     let fake2 = WhyFakeChat::new("- should not appear");
     let empty = session
-        .handle_why_with_chat("()", false, &fake2)
+        .handle_ask_with_chat("()", false, &fake2)
         .unwrap()
         .join("\n");
     assert!(empty.contains("nothing to explain"));
     assert_eq!(fake2.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn ask_general_question_uses_plain_chat_without_passages() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let nodes_before = session.nodes.len();
+    let moves_before = session.engine.move_count;
+
+    let fake = WhyFakeChat::new("Plato was an Athenian philosopher.");
+    let out = session
+        .handle_ask_with_chat("\"what is Plato?\"", false, &fake)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("ask · what is Plato?"), "header missing: {}", out);
+    assert!(out.contains("mock-why-model"), "model missing: {}", out);
+    assert!(out.contains("Athenian philosopher"));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(user.contains("Question: what is Plato?"));
+    assert!(!user.contains("Passages:"), "general ask must not attach witnesses: {}", user);
+    assert_eq!(session.nodes.len(), nodes_before);
+    assert_eq!(session.engine.move_count, moves_before);
 }
 
 #[test]
@@ -6121,7 +6149,7 @@ fn why_expands_move_refs_and_symbol_context() {
     session.handle_line("@\"Alpha One\"", false).unwrap();
     let fake = WhyFakeChat::new("- concise bullet.");
     let out = session
-        .handle_why_with_chat("%1#2", false, &fake)
+        .handle_ask_with_chat("%1#2", false, &fake)
         .unwrap()
         .join("\n");
     assert!(!out.is_empty());
@@ -6143,7 +6171,7 @@ fn why_expands_move_refs_and_symbol_context() {
     session.handle_line("me", false).unwrap();
     let fake2 = WhyFakeChat::new("- concise bullet.");
     session
-        .handle_why_with_chat("me", false, &fake2)
+        .handle_ask_with_chat("me", false, &fake2)
         .unwrap();
     let user2 = fake2.last_user.lock().unwrap().clone();
     assert!(
@@ -6161,10 +6189,10 @@ fn why_resolves_repeated_underscore_and_prioritizes_named_witness() {
     session.handle_line("_", false).unwrap();
     let fake = WhyFakeChat::new("- explanation");
     let out = session
-        .handle_why_with_chat("_ \"what is Alpha Two?\"", false, &fake)
+        .handle_ask_with_chat("_ \"what is Alpha Two?\"", false, &fake)
         .unwrap()
         .join("\n");
-    assert!(out.contains("why · _"), "header missing: {}", out);
+    assert!(out.contains("ask · _"), "header missing: {}", out);
     let user = fake.last_user.lock().unwrap().clone();
     assert!(
         user.contains("Expanded: _  [= @\"Alpha One\"]"),
@@ -6192,7 +6220,7 @@ fn why_resolves_repeated_underscore_and_prioritizes_named_witness() {
 
     let fake2 = WhyFakeChat::new("- summary");
     session
-        .handle_why_with_chat("_", false, &fake2)
+        .handle_ask_with_chat("_", false, &fake2)
         .unwrap();
     let user2 = fake2.last_user.lock().unwrap().clone();
     assert!(
@@ -6217,7 +6245,7 @@ fn why_symbol_summary_lists_all_sources_beyond_first_four() {
         .unwrap();
     session.handle_line("me", false).unwrap();
     let fake = WhyFakeChat::new("- concise bullet.");
-    session.handle_why_with_chat("me", false, &fake).unwrap();
+    session.handle_ask_with_chat("me", false, &fake).unwrap();
     let user = fake.last_user.lock().unwrap().clone();
     assert!(
         user.contains("Context: symbol `me` (snapshot)"),
@@ -6255,7 +6283,7 @@ fn why_underscore_expands_previous_move_symbol_context() {
         .unwrap();
     session.handle_line("me", false).unwrap();
     let fake = WhyFakeChat::new("- concise bullet.");
-    session.handle_why_with_chat("_", false, &fake).unwrap();
+    session.handle_ask_with_chat("_", false, &fake).unwrap();
     let user = fake.last_user.lock().unwrap().clone();
     assert!(
         user.contains("Expanded: _  [= me]"),
@@ -6266,7 +6294,7 @@ fn why_underscore_expands_previous_move_symbol_context() {
         user.contains("Context: symbol `me` (snapshot)")
             && user.contains("Alpha One")
             && user.contains("Beta One"),
-        "symbol referenced by the previous move must be summarized for :why _: {}",
+        "symbol referenced by the previous move must be summarized for :ask _: {}",
         user
     );
 }
@@ -6950,11 +6978,11 @@ fn why_expands_cluster_refs_with_source_summaries() {
     session.handle_line(":map wing", false).unwrap();
     let fake = WhyFakeChat::new("- concise bullet.");
     let _ = session
-        .handle_why_with_chat("^1 >> ^2", false, &fake)
+        .handle_ask_with_chat("^1 >> ^2", false, &fake)
         .unwrap();
     assert!(
         fake.calls.load(Ordering::SeqCst) >= 1,
-        "^1 >> ^2 should produce witnesses for :why"
+        "^1 >> ^2 should produce witnesses for :ask"
     );
     let user = fake.last_user.lock().unwrap().clone();
     assert!(
@@ -7563,12 +7591,12 @@ fn colored_outputs_preserve_plain_text_and_apply_ansi() {
     }
     let fake_p = WhyFakeChat::new("- dry line.");
     let p_why = plain
-        .handle_why_with_chat("me", false, &fake_p)
+        .handle_ask_with_chat("me", false, &fake_p)
         .unwrap()
         .join("\n");
     let fake_c = WhyFakeChat::new("- dry line.");
     let c_why = colored
-        .handle_why_with_chat("me", true, &fake_c)
+        .handle_ask_with_chat("me", true, &fake_c)
         .unwrap()
         .join("\n");
     assert!(c_why.contains("\x1b["), "why should be colored: {}", c_why);

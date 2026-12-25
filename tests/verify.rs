@@ -6032,6 +6032,10 @@ fn why_collects_witness_full_text_and_is_read_only() {
     let system = fake.last_system.lock().unwrap().clone();
     assert!(system.contains("Never greet"));
     assert!(system.contains("friendly, plain-spoken"));
+    assert!(system.contains("no Markdown formatting"));
+    assert!(system.contains("Never open with 'X is not mentioned'"));
+    assert!(system.contains("Write no meta-commentary"));
+    assert!(system.contains("do not tell the user what the console can or cannot see"));
     assert!(system.contains("3-4"));
     assert!(system.contains("look into B's world"));
     assert!(system.contains("not arithmetic cancellation"));
@@ -6143,6 +6147,8 @@ fn ask_general_question_uses_plain_chat_without_passages() {
     assert!(out.contains("Athenian philosopher"));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
+    let system = fake.last_system.lock().unwrap().clone();
+    assert!(system.contains("no Markdown formatting"));
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Question: what is Plato?"));
     assert!(!user.contains("Passages:"), "general ask must not attach witnesses: {}", user);
@@ -6178,6 +6184,8 @@ fn help_tutor_uses_canonical_reference_and_leaves_state_alone() {
     assert!(system.contains("GLAS SYNTAX REFERENCE"));
     assert!(system.contains("A >> B: look into B's neighborhood for what resembles A"));
     assert!(system.contains("friendly, plain-spoken glas tutor"));
+    assert!(system.contains("no Markdown formatting"));
+    assert!(!system.contains("```glas"));
     assert!(system.contains("avoid technical jargon"));
     assert!(system.contains("Session: law=glas"));
     assert!(system.contains("symbols=[]"));

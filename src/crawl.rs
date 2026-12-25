@@ -1856,37 +1856,6 @@ fn normalize_ref(s: &str) -> String {
     out.trim().to_string()
 }
 
-pub fn steer_trace_label(cand: &AnchorCandidate) -> String {
-    let anchor = normalize_inline_ws(&cand.anchor_text);
-    let parsed = Url::parse(&cand.target_url).ok();
-    let host = parsed
-        .as_ref()
-        .and_then(|u| u.host_str())
-        .unwrap_or("")
-        .trim_start_matches("www.")
-        .to_string();
-    let path = parsed
-        .as_ref()
-        .map(|u| u.path().trim_end_matches('/').to_string())
-        .unwrap_or_default();
-    if anchor.split_whitespace().count() >= 3 {
-        return format!("{} [{}]", anchor, host);
-    }
-    if !path.is_empty() {
-        let short_path = truncate_chars(&path, 40);
-        return format!("{} [{}{}]", anchor, host, short_path);
-    }
-    let ctx = normalize_inline_ws(&cand.surrounding_context);
-    if ctx.split_whitespace().count() >= 3 {
-        return format!("{} [{}]", anchor, truncate_chars(&ctx, 48));
-    }
-    if anchor.is_empty() {
-        format!("[{}]", host)
-    } else {
-        format!("{} [{}]", anchor, host)
-    }
-}
-
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let collapsed = normalize_inline_ws(s);
     if collapsed.chars().count() <= max_chars {

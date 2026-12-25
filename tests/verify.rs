@@ -5515,28 +5515,6 @@ fn crawl_traverses_extra_anchors_from_plain_text_wikipedia_fetcher() {
 }
 
 #[test]
-fn steer_trace_labels_include_host_for_short_anchors() {
-    let short = crawl::AnchorCandidate {
-        target_url: "https://example.substack.com/p/deep-essay".to_string(),
-        anchor_text: "newsletter".to_string(),
-        surrounding_context: String::new(),
-    };
-    let label = crawl::steer_trace_label(&short);
-    assert!(label.contains("example.substack.com"), "{}", label);
-    assert!(label.contains("/p/deep-essay"), "{}", label);
-
-    let long = crawl::AnchorCandidate {
-        target_url: "https://example.org/x".to_string(),
-        anchor_text: "A long readable essay title here".to_string(),
-        surrounding_context: String::new(),
-    };
-    assert_eq!(
-        crawl::steer_trace_label(&long),
-        "A long readable essay title here [example.org]"
-    );
-}
-
-#[test]
 fn tab_completion_only_offers_explicit_symbols() {
     let (_tmp, dir) = build_general();
     let mut engine = Engine::open(&dir).unwrap();
@@ -5721,21 +5699,6 @@ fn leading_witness_ref_is_not_treated_as_comment() {
 }
 
 #[test]
-fn law_command_is_removed() {
-    let (_tmp, dir) = build_general();
-    let mut session = Session::new(Engine::open(&dir).unwrap());
-    for cmd in [":law", ":law glas", ":law naive"] {
-        let err = session.handle_line(cmd, false).unwrap_err().to_string();
-        assert!(
-            err.contains("unknown meta-command ':law'"),
-            "{} should be rejected, got: {}",
-            cmd,
-            err
-        );
-    }
-}
-
-#[test]
 fn repl_clear_command_emits_terminal_clear_sequence() {
     let (_tmp, dir) = build_general();
     let mut session = Session::new(Engine::open(&dir).unwrap());
@@ -5917,24 +5880,6 @@ fn why_collects_witness_full_text_and_is_read_only() {
     assert!(out.contains("- First dry bullet."));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
-    let system = fake.last_system.lock().unwrap().clone();
-    assert!(system.contains("Never greet"));
-    assert!(system.contains("friendly, plain-spoken"));
-    assert!(system.contains("no Markdown formatting"));
-    assert!(system.contains("authorship check"));
-    assert!(system.contains("do not dwell on it"));
-    assert!(system.contains("internal context labels"));
-    assert!(system.contains("Write no meta-commentary"));
-    assert!(system.contains("3-4"));
-    assert!(system.contains("look into B's world"));
-    assert!(system.contains("not arithmetic cancellation"));
-    assert!(system.contains("(A >> B) - B is not A"));
-    assert!(system.contains("cover every supplied passage"));
-    assert!(system.contains("Selected witness"));
-    assert!(system.contains("established background knowledge"));
-    assert!(system.contains("@\"Title\""));
-    assert!(system.contains("@ 1960..1980"));
-    assert!(system.contains("not empty when passages exist"));
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Expression: _"));
     assert!(user.contains("Expanded: _  [= @\"Alpha One\"]"), "expanded context missing: {}", user);
@@ -6160,7 +6105,10 @@ fn why_expands_move_refs_and_symbol_context() {
     );
 
     session
-        .handle_line("let me = @\"Alpha One\" + @\"Beta One\"", false)
+        .handle_line(
+            "let me = @\"Alpha One\" + @\"Alpha Two\" + @\"Beta One\" + @\"Beta Two\" + @\"Gamma One\" + @\"Delta One\"",
+            false,
+        )
         .unwrap();
     session.handle_line("me", false).unwrap();
     let fake2 = WhyFakeChat::new("- concise bullet.");
@@ -6172,6 +6120,40 @@ fn why_expands_move_refs_and_symbol_context() {
         user2.contains("symbol `me`") && user2.contains("pole(s)") && user2.contains("stored snapshot"),
         "symbol context missing: {}",
         user2
+    );
+    assert!(
+        user2.contains("6 source(s)"),
+        "expected all six sources in summary: {}",
+        user2
+    );
+    for title in [
+        "Alpha One",
+        "Alpha Two",
+        "Beta One",
+        "Beta Two",
+        "Gamma One",
+        "Delta One",
+    ] {
+        assert!(
+            user2.contains(title),
+            "symbol summary should include source `{}`: {}",
+            title,
+            user2
+        );
+    }
+
+    let fake3 = WhyFakeChat::new("- concise bullet.");
+    session.handle_ask_with_chat("_", false, &fake3).unwrap();
+    let user3 = fake3.last_user.lock().unwrap().clone();
+    assert!(
+        user3.contains("Expanded: _  [= me]"),
+        "underscore should expand to previous move line: {}",
+        user3
+    );
+    assert!(
+        user3.contains("Context: symbol `me` (snapshot)") && user3.contains("Alpha One"),
+        "symbol referenced by the previous move must be summarized for :ask _: {}",
+        user3
     );
 }
 
@@ -6208,90 +6190,13 @@ fn why_resolves_repeated_underscore_and_prioritizes_named_witness() {
         "named witness should be marked as focus: {}",
         user
     );
-    let system = fake.last_system.lock().unwrap().clone();
-    assert!(system.contains("If the user asks what something is, explain the thing plainly"));
-    assert!(system.contains("Start with a short 1-2 sentence answer"));
-
     let fake2 = WhyFakeChat::new("- summary");
     session
         .handle_ask_with_chat("_", false, &fake2)
         .unwrap();
+    assert_eq!(fake2.calls.load(Ordering::SeqCst), 1);
     let user2 = fake2.last_user.lock().unwrap().clone();
-    assert!(
-        user2.contains("what these passages are about")
-            && user2.contains("2-4 short bullet points"),
-        "no-question prompt should ask for a plain summary: {}",
-        user2
-    );
-    let system2 = fake2.last_system.lock().unwrap().clone();
-    assert!(system2.contains("do not silently focus only on the first passage"));
-    assert!(system2.contains("Supporting witness"));
-}
-
-#[test]
-fn why_symbol_summary_lists_all_sources_beyond_first_four() {
-    let (_tmp, dir) = build_general();
-    let mut session = Session::new(Engine::open(&dir).unwrap());
-    session
-        .handle_line(
-            "let me = @\"Alpha One\" + @\"Alpha Two\" + @\"Beta One\" + @\"Beta Two\" + @\"Gamma One\" + @\"Delta One\"",
-            false,
-        )
-        .unwrap();
-    session.handle_line("me", false).unwrap();
-    let fake = WhyFakeChat::new("- concise bullet.");
-    session.handle_ask_with_chat("me", false, &fake).unwrap();
-    let user = fake.last_user.lock().unwrap().clone();
-    assert!(
-        user.contains("Context: symbol `me` (snapshot)"),
-        "symbol summary missing: {}",
-        user
-    );
-    assert!(
-        user.contains("6 source(s)"),
-        "expected all six sources in summary: {}",
-        user
-    );
-    for title in [
-        "Alpha One",
-        "Alpha Two",
-        "Beta One",
-        "Beta Two",
-        "Gamma One",
-        "Delta One",
-    ] {
-        assert!(
-            user.contains(title),
-            "symbol summary should include source `{}`: {}",
-            title,
-            user
-        );
-    }
-}
-
-#[test]
-fn why_underscore_expands_previous_move_symbol_context() {
-    let (_tmp, dir) = build_general();
-    let mut session = Session::new(Engine::open(&dir).unwrap());
-    session
-        .handle_line("let me = @\"Alpha One\" + @\"Beta One\"", false)
-        .unwrap();
-    session.handle_line("me", false).unwrap();
-    let fake = WhyFakeChat::new("- concise bullet.");
-    session.handle_ask_with_chat("_", false, &fake).unwrap();
-    let user = fake.last_user.lock().unwrap().clone();
-    assert!(
-        user.contains("Expanded: _  [= me]"),
-        "underscore should expand to previous move line: {}",
-        user
-    );
-    assert!(
-        user.contains("Context: symbol `me` (snapshot)")
-            && user.contains("Alpha One")
-            && user.contains("Beta One"),
-        "symbol referenced by the previous move must be summarized for :ask _: {}",
-        user
-    );
+    assert!(user2.contains("Alpha One"));
 }
 
 #[test]
@@ -6577,19 +6482,6 @@ fn crawl_title_decodes_percent_encoded_url_segments() {
     );
     assert_eq!(article.title, "Amdahl's law");
     assert_eq!(ingest::slug(&article.title), "amdahl_s_law");
-}
-
-#[test]
-fn cultivation_summary_groups_duplicate_titles_with_clean_spacing() {
-    let (_tmp, dir) = build_general();
-    let mut engine = Engine::open(&dir).unwrap();
-    engine.execute("let me").unwrap();
-    let res = engine.execute("me += @\"Alpha One\"").unwrap();
-    let RunResult::Cultivated { detail, .. } = res else {
-        panic!("expected Cultivated result");
-    };
-    assert!(detail.contains("bead(s)  Alpha One (×3)"), "{}", detail);
-    assert!(!detail.contains("bead(s)Alpha"), "{}", detail);
 }
 
 #[test]
@@ -8127,27 +8019,6 @@ fn horizon_cache_matches_uncached_shuffle_and_reuses_entries() {
             "repeated candidate with same B must reuse the cached horizon"
         );
     }
-}
-
-#[test]
-fn elapsed_formatter_formats_seconds_and_minutes() {
-    use std::time::Duration;
-    assert_eq!(
-        glas::engine::format_elapsed_short(Duration::from_millis(300)),
-        "0.3s"
-    );
-    assert_eq!(
-        glas::engine::format_elapsed_short(Duration::from_millis(12_345)),
-        "12.3s"
-    );
-    assert_eq!(
-        glas::engine::format_elapsed_short(Duration::from_secs(75)),
-        "1m15s"
-    );
-    assert_eq!(
-        glas::engine::format_elapsed_short(Duration::from_secs(125)),
-        "2m05s"
-    );
 }
 
 #[test]

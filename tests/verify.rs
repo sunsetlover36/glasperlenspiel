@@ -6123,7 +6123,9 @@ fn help_tutor_uses_canonical_reference_and_leaves_state_alone() {
 
     let system = fake.last_system.lock().unwrap().clone();
     assert!(system.contains("GLAS SYNTAX REFERENCE"));
-    assert!(system.contains("A >> B: inspect B's horizon"));
+    assert!(system.contains("A >> B: look into B's neighborhood for what resembles A"));
+    assert!(system.contains("friendly, plain-spoken glas tutor"));
+    assert!(system.contains("avoid technical jargon"));
     assert!(system.contains("Session: law=glas"));
     assert!(system.contains("symbols=[]"));
     let user = fake.last_user.lock().unwrap().clone();

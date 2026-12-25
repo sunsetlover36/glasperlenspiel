@@ -4,24 +4,22 @@
 
 # Live cartridges, caches, and local databases
 /cartridges/
-/prepared/
 *.sqlite
 *.sqlite-*
 *.f16
 *.db
 
-# Local scratch, logs, backups
-.DS_Store
+# Local data and scratch (only README.md and examples/*.glas are tracked)
 *.log
-*.bak
-*.orig
-
-# Personal prompt and dialogue files (not source)
 *.txt
 *.md
 !README.md
-SPEC.md
-prompts/
-glas-integrity-patch.md
 *.glas
 !examples/*.glas
+*.bak
+*.orig
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~

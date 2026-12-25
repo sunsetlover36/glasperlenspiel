@@ -204,6 +204,7 @@ Meta-commands do not increment the move counter.
 | `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`show`, hot-reload |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
 | `:ask "question"` / `:ask [<expr>] ["question"]` | Optional OpenRouter query: `:ask "question"` is general chat; `:ask <expr>` explains its witnesses; `:ask <expr> "question"` answers strictly from those passages |
+| `:help` / `:help "question"` | Static syntax reference, or ask the glas syntax tutor (LLM) how to express something |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |
 | `:solve full` / `:solve default` | Scan all candidates instead of the coarse top-400 |

@@ -246,6 +246,30 @@ pub fn parse_ask_command(arg: &str) -> Result<ParsedAskCommand> {
     })
 }
 
+/// Parse `:help ["question"]`. Returns `None` for static help and `Some(question)`
+/// for the LLM syntax-tutor mode.
+pub fn parse_help_question(arg: &str) -> Result<Option<String>> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let tokens = parser::lex(trimmed)?;
+    let end = if matches!(tokens.last(), Some(Token::Eof)) {
+        tokens.len().saturating_sub(1)
+    } else {
+        tokens.len()
+    };
+    if end == 1 {
+        if let Token::Str(question) = &tokens[0] {
+            if question.trim().is_empty() {
+                return Err(GlasError::msg(":help question cannot be empty"));
+            }
+            return Ok(Some(question.clone()));
+        }
+    }
+    Err(GlasError::msg("usage: :help | :help \"question\""))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedMapCommand {
     pub expr_source: String,
@@ -2427,6 +2451,63 @@ enum PreparedAsk {
 
 const GENERAL_ASK_SYSTEM_PROMPT: &str = "You are a concise, helpful assistant. Answer the user's question directly and accurately in the language of the question. Never greet, never use conversational filler, hedging, or follow-up questions. State uncertainty plainly instead of inventing facts.";
 
+const HELP_TUTOR_REFERENCE: &str = r#"
+GLAS SYNTAX REFERENCE (canonical, do not invent other operators/commands)
+
+Operands:
+- @"Title"  explicit corpus document reference
+- "text"    arbitrary natural-language text (never a corpus title)
+- ident     user symbol, function, Jev lens, or existing corpus title
+- _         last result; #1..#4 witnesses of last result; $42 exact bead id
+- %N        result of move N on active branch; %N#K witness K of move N
+- ^1..^K    ephemeral map clusters from last :map
+- [A, B, C] list only for in/!in, solve/every horizon, :links/:crawl seeds, or member lists; not a crystal
+- () or ∅   empty crystal / silence
+
+Core algebra (precedence strong to weak: f(x) > * > @ > : > +,- > & > >> > ::):
+- A + B: combine/sum; source-deduplicated and balanced
+- A - B: remove B's direction from A; B's own documents excluded
+- A & B: shared intersection/resonance; empty if none
+- A >> B: inspect B's horizon for what resonates with A (non-commutative; not arithmetic)
+- A >> links: outgoing links from A's documents; A >> ~links: incoming links
+- A >> ?: distant unexpected search; ?A: boundary/uncertain witness
+- A : B: rotor direction A→B; A : B :: C : ?: analogy (same as C >> (A : B))
+- A @ 1960 or A @ 1960..1980: time slice
+- A in B / A !in B: membership audit; A in [B,C] = any; A !in [B,C] = none
+- A * 2.5 or 0.5 * A: explicit weight/scale
+- bridge(A, B): midpoint crystal between A and B
+- A ?op B = C: only inside solve; ?op searches + - & >> :
+
+Declarations/cultivation:
+- let a (create empty symbol if absent; never wipes existing)
+- let b = expr (frozen snapshot); let live() = expr (dynamic 0-arg); let f(x) = expr (function)
+- a += #1 / -= #3 / += $42 / += @"Doc" / += "personal note" / += (expr)
+- a += @"Doc" * 2.5 / -= @"Doc" * 1.5; * 1 resets weight; repeated unweighted add is idempotent
+- %N and ^N are not allowed inside function bodies; top-level let saved = ^1 works
+
+Solve:
+- solve <lhs> = <rhs>; solve <expr> != ∅; solve A ?op B = C; solve f(x) = x
+- solve { constraints } ; solve r { ... }; solve x: H { ... }; solve x: [H1, H2] { ... }
+- constraints: lhs = rhs, lhs != rhs, expr = (), expr != (), lhs in rhs, lhs !in rhs
+- :solve full scans beyond coarse top-400; _ becomes winning x
+
+Every:
+- every x: H { constraints } universal claim over horizon H; reports holds or refuted counterexamples
+- every x: = () means silent; expr != () means non-empty
+
+Meta commands:
+- :open <1..4>; :peek; :unfold <name>; :ask "question" (general chat); :ask [<expr>] ["question"] (grounded explanation)
+- :law [glas|naive]; :tree; :goto <n>; :back; :symbols; :delete <name>; :save <file>; :load <file>
+- :map [<expr>] [thr]; :links <expr> [by <steer>]; :crawl <url-or-expr|[...]> [flags] [by <expr>]
+- :add <local path> [flags] (local files only); :solve crawl [flags] <solve-body>; :lens <name> [@ <seed>] = "rubric"
+- :setup [show]; :color [auto|on|off]; :clear/:cls; :help [ "question" ]; :quit
+- :crawl flags: --depth N --max-pages N --focus "..." --rubric "..." --min-score F --no-jev -y -q -v
+- :solve crawl flags: --max-pages N --depth D --no-jev --rubric "..." --min-score F -y -n
+- :load and glas play run in a session-only overlay; plain "..." is always arbitrary text
+"#;
+
+const HELP_TUTOR_INSTRUCTIONS: &str = "You are a precise glas syntax tutor for the Glasperlenspiel console. Answer only questions about glas syntax, semantics, commands, and how to compose expressions. Use only the canonical reference supplied below; never invent operators, flags, or commands. When the user asks how to express something, give a ready-to-paste formula in a ```glas block plus a short plain-language explanation. If the user asks what an expression means or will do, explain its semantics in plain words; do not claim exact numeric scores or fabricated outputs. If ambiguous, state your assumption and show one alternative. Never greet, never add filler, never ask follow-up questions. Respond in the language of the user's question.";
+
 const WHY_SYSTEM_PROMPT: &str = "You are a dry, non-conversational analytical explainer for a knowledge-game console. Never greet, never use conversational filler or hedging, never ask follow-up questions. Write clear, natural prose like a sharp encyclopedia editor, not a telegraphic chain of keywords. Answer the user's actual question directly. If the user asks what something is, explain the subject or concept, focusing on the Primary result and using supporting witnesses only when they clarify it. Do not narrate `_`, `%N`, or syntax mechanics, do not list absent operations, and do not discuss algebra operations unless the question asks why things are connected, how they differ, or how the expression produced its result. Respect glas algebra semantics when relevant: `>>` means \"A viewed through B\" (non-commutative refraction), not multiplication; `-` means removing B's direction, not arithmetic cancellation, so expressions do not simplify algebraically to one operand (e.g. (A >> B) - B is not A); `+` means combining directional cones; `&` means shared intersection/harmonic resonance; `()`/`∅` is silence; `@ 1960..1980` slices time, while `@\"Title\"` is an explicit corpus document reference (not a time slice); `%N` and `%N#K` refer to previous move results and witnesses; `_` is the previous move's result shown in `Expanded:` and is not `∅` unless the passages are empty; `?` probes uncertainty. You may use basic established background knowledge about named operands (for example who Socrates or TempleOS is) strictly to explain why the retrieved passages surfaced; keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Do not complain that an operand name or `_` does not literally appear in a passage snippet unless the question specifically asks about literal presence. Treat [Primary result] as the returned object; [Supporting witness] passages are optional context and need not all be mentioned. If a passage is marked as the focus witness, prioritize it. When no question is supplied, output 3-4 concise bullet points explaining what the primary result is and how the supporting material relates, without narrating the formula unless essential. When a question is supplied, answer it directly and concisely in 1-4 short lines or bullets. Respond in the language of the supplied question; otherwise use clear English.";
 
 fn why_focus_passage_index(question: &str, passages: &[WhyPassage]) -> Option<usize> {
@@ -3129,6 +3210,9 @@ impl Session {
                 }
             }
             ":help" | ":?" => {
+                if !arg.trim().is_empty() {
+                    return self.handle_help_query(arg, color);
+                }
                 let raw = vec![
                     "moves: A + B | A - B | A & B | A >> B | A : B | A >> links | A >> ~links".to_string(),
                     "       A @ 1960..1980 | @\"Title\" | \"arbitrary text\" | ?A | A >> ?".into(),
@@ -3151,6 +3235,7 @@ impl Session {
                     "       bridge(A, B) midpoint between two crystals; composable in any expression".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
                     "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :ask [<expr>] [\"question\"] · :map [<expr>] [thr]".into(),
+                    "     :help              static reference · :help \"question\" ask the glas syntax tutor (LLM)".into(),
                     "     :solve crawl [--max-pages N] [--depth D] [--no-jev] [--rubric \"...\"] [--min-score F] [-y|--yes] [-n|--no-ingest] <solve-body>".into(),
                     "       offline solve first, then steered crawl from its seed URLs, re-solve with [web] candidates + ingest".into(),
                 ];
@@ -4454,6 +4539,91 @@ impl Session {
                 self.explain_general_with_chat(&question, color, chat)
             }
         }
+    }
+
+    fn help_session_context(&self) -> String {
+        let symbols = self.engine.symbol_names().join(", ");
+        let lenses = self.engine.lens_names().join(", ");
+        let mut out = format!(
+            "Session: law={}, beads={}, symbols=[{}], lenses=[{}]",
+            self.engine.law.name(),
+            self.engine.data().len(),
+            symbols,
+            lenses
+        );
+        if let Some(line) = self.why_latest_concrete_move_line() {
+            out.push_str(&format!("\nCurrent last result (_) came from: {}", line));
+        }
+        out
+    }
+
+    fn explain_help_with_chat(
+        &self,
+        question: &str,
+        color: bool,
+        chat: &dyn ChatCompleter,
+    ) -> Result<Vec<String>> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err(GlasError::msg(":help question cannot be empty"));
+        }
+        let system = format!(
+            "{}\n\n{}\n\n{}\n",
+            HELP_TUTOR_INSTRUCTIONS,
+            HELP_TUTOR_REFERENCE,
+            self.help_session_context()
+        );
+        let user = format!("Question: {}\n", question);
+        let show_progress = io::stderr().is_terminal();
+        if show_progress {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2Kthinking...");
+            let _ = err.flush();
+        }
+        let result = chat.complete(&system, &user);
+        if show_progress {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+        let answer = result?;
+        let p = Paint { color };
+        let one_line = question.replace('\n', " ");
+        let mut out = vec![format!(
+            "{} {}",
+            p.cyan("help"),
+            p.bold(&format!("· {}  [{}]", one_line, chat.model()))
+        )];
+        for line in answer.lines() {
+            let t = line.trim_end();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    fn handle_help_query(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {
+        let question = parse_help_question(arg)?.ok_or_else(|| {
+            GlasError::msg("usage: :help | :help \"question\"")
+        })?;
+        let client = prepare::OpenRouterChatClient::from_env_with(
+            prepare::why_model_from_env(),
+            0.2,
+        )?;
+        self.explain_help_with_chat(&question, color, &client)
+    }
+
+    pub fn handle_help_with_chat(
+        &mut self,
+        arg: &str,
+        color: bool,
+        chat: &dyn ChatCompleter,
+    ) -> Result<Vec<String>> {
+        let question = parse_help_question(arg)?.ok_or_else(|| {
+            GlasError::msg("usage: :help | :help \"question\"")
+        })?;
+        self.explain_help_with_chat(&question, color, chat)
     }
 
     fn handle_links(&mut self, arg: &str, color: bool) -> Result<Vec<String>> {

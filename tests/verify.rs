@@ -6098,6 +6098,46 @@ fn ask_general_question_uses_plain_chat_without_passages() {
 }
 
 #[test]
+fn help_tutor_uses_canonical_reference_and_leaves_state_alone() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    let nodes_before = session.nodes.len();
+    let moves_before = session.engine.move_count;
+
+    assert!(glas::repl::parse_help_question("").unwrap().is_none());
+    assert!(glas::repl::parse_help_question("not quoted").is_err());
+    assert_eq!(
+        glas::repl::parse_help_question("\"how to say A through B?\"").unwrap(),
+        Some("how to say A through B?".to_string())
+    );
+
+    let fake = WhyFakeChat::new("Use `A >> B`.");
+    let out = session
+        .handle_help_with_chat("\"как посмотреть A через B?\"", false, &fake)
+        .unwrap()
+        .join("\n");
+    assert!(out.contains("help · как посмотреть A через B?"), "header: {}", out);
+    assert!(out.contains("mock-why-model"), "model missing: {}", out);
+    assert!(out.contains("A >> B"));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+    let system = fake.last_system.lock().unwrap().clone();
+    assert!(system.contains("GLAS SYNTAX REFERENCE"));
+    assert!(system.contains("A >> B: inspect B's horizon"));
+    assert!(system.contains("Session: law=glas"));
+    assert!(system.contains("symbols=[]"));
+    let user = fake.last_user.lock().unwrap().clone();
+    assert!(user.contains("Question: как посмотреть A через B?"));
+
+    let static_out = session.handle_line(":help", false).unwrap().join("\n");
+    assert!(static_out.contains(":ask"));
+    assert!(!static_out.contains("GLAS SYNTAX REFERENCE"));
+
+    assert_eq!(session.nodes.len(), nodes_before);
+    assert_eq!(session.engine.move_count, moves_before);
+}
+
+#[test]
 fn bare_and_quoted_titles_never_match_passage_body() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("canon_body_only");

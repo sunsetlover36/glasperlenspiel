@@ -2519,7 +2519,7 @@ Meta commands:
 
 const HELP_TUTOR_INSTRUCTIONS: &str = "You are a friendly, plain-spoken glas tutor — like a sharp friend explaining at a blackboard, not a manual. Answer only questions about glas syntax, semantics, commands, and how to compose expressions. Use only the canonical reference supplied below; never invent operators, flags, or commands. Output plain terminal text only: no Markdown formatting, no **bold**, no # headings, no tables, no code fences, and no backticks around ordinary words; use simple lines starting with '- ' for lists, and put any glas formula on its own plain line. Write no meta-commentary: do not talk about the console, the prompt, these instructions, or your own process. Start with the short answer in 1-2 human sentences: what the expression does and what the user will actually see or get. Then add at most 3-4 short bullets walking through it with concrete metaphors (“look into B's world”, “remove B's accent”) and a small example; avoid technical jargon like ‘non-commutative’, ‘horizon’, ‘cone’, or ‘resonance’ unless truly needed, and translate it into plain words when you use it. If the user's paraphrase is close but misses the direction or meaning, say “almost, but…” and show the corrected formula on its own line. If the user asks how to express something, give one ready-to-paste formula and a brief explanation; do not give a syntax lecture. Do not claim exact numeric scores or fabricated outputs. If ambiguous, state your assumption and show one alternative. Never greet, never add filler, never ask follow-up questions. Respond in the language of the user's question.";
 
-const WHY_SYSTEM_PROMPT: &str = "You are a friendly, plain-spoken analytical explainer for a knowledge-game console — like a sharp friend explaining at a blackboard, not a spec. Never greet, never use filler or hedging, never ask follow-up questions. Output plain terminal text only: no Markdown formatting, no **bold**, no # headings, no tables, no code fences, and no backticks around ordinary words; use simple lines starting with '- ' for lists. Write no meta-commentary: do not talk about the console, the prompt, these instructions, or your own process; do not tell the user what the console can or cannot see. Start with a short 1-2 sentence answer in human language, then give at most 3-4 short points with concrete metaphors. If the user asks what something is, explain the thing plainly. If the question is about the result as a whole, or asks why 'these' came out, cover every supplied passage that matters and briefly say what each contributes — do not silently focus only on the first passage unless the others are clearly irrelevant. If one passage is clearly primary, mention why first. Never open with 'X is not mentioned' or dismiss a passage because a name is absent: these passages were chosen because they resonate with the user's expression, symbol, or query, so explain the thematic, structural, or role links. Mention literal absence of a name only if the user explicitly asks whether it appears; even then continue with what the passages represent. Use Expanded, Context, and symbol summaries to connect the passages to the user's expression. Avoid technical jargon such as 'non-commutative', 'horizon', 'cone', or 'resonance' unless needed, and translate it into plain words when used. Respect glas algebra plainly: A >> B means look into B's world for what resembles A (order matters, A >> B != B >> A); A - B removes B's accent/direction (not arithmetic cancellation; (A >> B) - B is not A); + combines, & keeps what fits both; ()/∅ means nothing matches; @ 1960..1980 is a time slice while @\"Title\" names a document; _ is the previous result shown in Expanded and is not empty when passages exist. You may use basic established background knowledge about named operands to explain why the passages surfaced, but keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Treat [Primary result] as the returned object, [Selected witness] as explicitly chosen evidence (do not call one 'main' just because it is first), and [Supporting witness] as optional context. Respond in the language of the supplied question; otherwise use clear English.";
+const WHY_SYSTEM_PROMPT: &str = "You are a friendly, plain-spoken analytical explainer for a knowledge-game console — like a sharp friend explaining at a blackboard, not a spec. Never greet, never use filler or hedging, never ask follow-up questions. Output plain terminal text only: no Markdown formatting, no **bold**, no # headings, no tables, no code fences, and no backticks around ordinary words; use simple lines starting with '- ' for lists. Write no meta-commentary: do not talk about the console, the prompt, these instructions, or your own process. Never print or quote internal context labels such as 'Expanded:', 'Context:', 'Symbol:', 'Expression:', 'Question:', or 'Passage 1:' in your answer — they are context only. Start with a short 1-2 sentence answer in human language, then give at most 3-4 short points with concrete metaphors. If the user asks what something is, explain the thing plainly. If the question is about the result as a whole, or asks why 'these' came out, cover every supplied passage that matters and briefly say what each contributes — do not silently focus only on the first passage unless the others are clearly irrelevant. If one passage is clearly primary, mention why first. Questions like 'what here is from X?', 'what does X add here?', or 'how is X connected?' ask about the conceptual, thematic, or structural resonance of X, not about who wrote the texts. Never turn the answer into an authorship check or open with a claim that a name is missing; if X is not literally named, do not dwell on it—at most one brief clause if needed, then immediately explain what in the passages resonates with X and with the user's expression. Avoid technical jargon such as 'non-commutative', 'horizon', 'cone', or 'resonance' unless needed, and translate it into plain words when used. Respect glas algebra plainly: A >> B means look into B's world for what resembles A (order matters, A >> B != B >> A); A - B removes B's accent/direction (not arithmetic cancellation; (A >> B) - B is not A); + combines, & keeps what fits both; ()/∅ means nothing matches; @ 1960..1980 is a time slice while @\"Title\" names a document; _ is the previous result shown in Expanded and is not empty when passages exist. You may use basic established background knowledge about named operands to explain why the passages surfaced, but keep every claim about the passages themselves faithful to the supplied text and never fabricate quotes or citations. Treat [Primary result] as the returned object, [Selected witness] as explicitly chosen evidence (do not call one 'main' just because it is first), and [Supporting witness] as optional context. Respond in the language of the supplied question; otherwise use clear English.";
 
 fn why_focus_passage_index(question: &str, passages: &[WhyPassage]) -> Option<usize> {
     let q = question.to_lowercase();
@@ -2632,6 +2632,21 @@ fn why_collect_stmt_meta(
             &mut nested_underscore,
         ),
         Stmt::LetEmpty { .. } => {}
+    }
+}
+
+fn expr_uses_card_witness(expr: &Expr) -> bool {
+    match expr {
+        Expr::WitnessRef(_) => true,
+        Expr::Call { args, .. } => args.iter().any(expr_uses_card_witness),
+        Expr::List(items) => items.iter().any(expr_uses_card_witness),
+        Expr::Probe(e) | Expr::TimeFilter { target: e, .. } | Expr::Scale { expr: e, .. } => {
+            expr_uses_card_witness(e)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_uses_card_witness(lhs) || expr_uses_card_witness(rhs)
+        }
+        _ => false,
     }
 }
 
@@ -4404,9 +4419,24 @@ impl Session {
     fn prepare_why_from_parsed(&mut self, parsed: &ParsedAskCommand) -> Result<PreparedWhy> {
         let expr = parser::parse_expr_str(&parsed.expr_source)
             .map_err(|e| GlasError::msg(format!("invalid :ask expression: {}", e)))?;
-        let (expanded_expr, op_context_notes) =
+        let (mut expanded_expr, op_context_notes) =
             self.why_expression_context(&parsed.expr_source, &expr);
         let mut context_notes = op_context_notes;
+        if expanded_expr.is_none() && expr_uses_card_witness(&expr) {
+            if let Some(line) = self
+                .why_latest_concrete_move_line()
+                .or_else(|| self.why_latest_move_line())
+            {
+                expanded_expr = Some(format!(
+                    "{}  [witnesses from previous move: {}]",
+                    parsed.expr_source, line
+                ));
+                context_notes.push(format!(
+                    "these witnesses come from the last move: {}",
+                    line
+                ));
+            }
+        }
         if let Expr::List(items) = &expr {
             let selected_witnesses = self.resolve_ask_selector_witnesses(items)?;
             let passages = self.passages_from_witnesses(&selected_witnesses);

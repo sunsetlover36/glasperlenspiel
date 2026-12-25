@@ -6033,9 +6033,10 @@ fn why_collects_witness_full_text_and_is_read_only() {
     assert!(system.contains("Never greet"));
     assert!(system.contains("friendly, plain-spoken"));
     assert!(system.contains("no Markdown formatting"));
-    assert!(system.contains("Never open with 'X is not mentioned'"));
+    assert!(system.contains("authorship check"));
+    assert!(system.contains("do not dwell on it"));
+    assert!(system.contains("internal context labels"));
     assert!(system.contains("Write no meta-commentary"));
-    assert!(system.contains("do not tell the user what the console can or cannot see"));
     assert!(system.contains("3-4"));
     assert!(system.contains("look into B's world"));
     assert!(system.contains("not arithmetic cancellation"));
@@ -6104,6 +6105,8 @@ fn ask_explicit_witness_list_selects_exact_passages() {
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Question: почему вышли эти два?"));
+    assert!(user.contains("witnesses from previous move: @\"Alpha One\""), "previous move context missing: {}", user);
+    assert!(user.contains("these witnesses come from the last move"), "context note missing: {}", user);
     assert!(user.contains(&format!("Title: {}", title3)), "witness #3 missing: {}", user);
     assert!(user.contains(&format!("Title: {}", title4)), "witness #4 missing: {}", user);
     assert!(!user.contains(&format!("Title: {}\n", title1)), "witness #1 must not be selected: {}", user);

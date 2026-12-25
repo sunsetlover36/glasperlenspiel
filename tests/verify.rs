@@ -564,7 +564,7 @@ fn doc_key_dedup_and_distinct_source_coherence() {
 }
 
 #[test]
-fn orthogonal_rejection_glas_vs_naive() {
+fn orthogonal_rejection_glas() {
     let (_tmp, dir) = build_general();
     let mut engine = Engine::open(&dir).unwrap();
     let data = engine.data().clone();
@@ -593,19 +593,7 @@ fn orthogonal_rejection_glas_vs_naive() {
         }
     }
 
-    let naive = algebra::subtract(&data, &a, &b, LawMode::Naive);
-    assert!(!naive.core.pos.is_empty());
-    let b_cent = b.centroid().unwrap();
-    let b_hat = normalize(&b_cent);
-    let naive_proj = dot(&naive.core.pos[0].vec, &b_hat).abs();
-    assert!(
-        naive_proj > 0.05,
-        "naive baseline subtraction should not be orthogonal to B (got {})",
-        naive_proj
-    );
-
-    // The same difference via the live engine under both law modes.
-    engine.set_law(LawMode::Glas);
+    // The same difference via the live engine.
     let g = eval_crystal(&mut engine, "bridge_ab - beta_2");
     assert!(g.core.pos.iter().all(|p| {
         let pc = algebra::center_and_normalize(&p.vec, &data.corpus_mean);
@@ -614,9 +602,6 @@ fn orthogonal_rejection_glas_vs_naive() {
             dot(&pc, &qc).abs() < 1e-5
         })
     }));
-    engine.set_law(LawMode::Naive);
-    let n = eval_crystal(&mut engine, "bridge_ab - beta_2");
-    assert!(dot(&n.core.pos[0].vec, &b_hat).abs() > 0.05);
 }
 
 #[test]
@@ -2861,116 +2846,6 @@ fn patch01_empty_set_keyboard_and_existing_syntax() {
 }
 
 #[test]
-fn patch01_trivial_root_elimination_and_period2_cycle() {
-    // --- Trivial root elimination (Naive fixture gives a clean structural bridge)
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("trivial");
-    let mut items = Vec::new();
-    let unit = |i: usize| {
-        let mut v = vec![0.0f32; 8];
-        v[i] = 1.0;
-        v
-    };
-    let mix = |parts: &[(usize, f32)]| {
-        let mut v = vec![0.0f32; 8];
-        for (i, w) in parts {
-            v[*i] += *w;
-        }
-        normalize(&v)
-    };
-    add_doc(&mut items, "doc_a", "Doc A", Some(2000), vec![unit(0)]);
-    add_doc(&mut items, "doc_b", "Doc B", Some(2001), vec![unit(1)]);
-    add_doc(
-        &mut items,
-        "doc_c1",
-        "Doc C1",
-        Some(2002),
-        vec![mix(&[(0, 0.6), (1, 0.8)])],
-    );
-    add_doc(
-        &mut items,
-        "doc_c2",
-        "Doc C2",
-        Some(2003),
-        vec![mix(&[(0, 0.62), (1, 0.78)])],
-    );
-    add_doc(&mut items, "bridge_x", "Bridge X", Some(2004), vec![unit(2)]);
-    Cartridge::create(&dir, &items, &[]).unwrap();
-    let mut engine = Engine::open(&dir).unwrap();
-    engine.set_law(LawMode::Naive);
-
-    let equation_only = match engine
-        .execute("solve { (@\"Doc A\" >> x) = (@\"Doc B\" >> x) }")
-        .unwrap()
-    {
-        RunResult::Solved(r) => r,
-        other => panic!("expected solve, got {:?}", other),
-    };
-    assert!(equation_only.solutions.iter().any(|s| s.label == "doc_a"));
-    assert!(equation_only.solutions.iter().any(|s| s.label == "doc_c1"));
-    assert!(equation_only.solutions.iter().any(|s| s.label == "bridge_x"));
-
-    let constrained = match engine
-        .execute(
-            "solve { (@\"Doc A\" >> x) = (@\"Doc B\" >> x); x != @\"Doc A\"; x & @\"Doc B\" = () }",
-        )
-        .unwrap()
-    {
-        RunResult::Solved(r) => r,
-        other => panic!("expected solve, got {:?}", other),
-    };
-    assert_eq!(constrained.kind, "system");
-    assert_eq!(constrained.solutions[0].label, "bridge_x");
-    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_a"));
-    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_b"));
-    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_c1"));
-    assert!(!constrained.solutions.iter().any(|s| s.label == "doc_c2"));
-
-    // --- Period-2 cycle vs fixed point with exact f16-friendly vectors.
-    let tmp2 = tempfile::tempdir().unwrap();
-    let dir2 = tmp2.path().join("cycle");
-    let mut items2 = Vec::new();
-    let a = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let b = vec![0.5f32, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
-    let th = 1.0f32.to_radians();
-    let s = th.sin() / 3.0f32.sqrt();
-    let fixed = vec![th.cos(), s, s, s, 0.0, 0.0, 0.0, 0.0];
-    add_doc(&mut items2, "cyc_a", "Cycle A", Some(2000), vec![a]);
-    add_doc(&mut items2, "cyc_b", "Cycle B", Some(2001), vec![b]);
-    add_doc(&mut items2, "fix_f", "Fix F", Some(2002), vec![fixed]);
-    Cartridge::create(&dir2, &items2, &[]).unwrap();
-    let mut e2 = Engine::open(&dir2).unwrap();
-    e2.set_law(LawMode::Naive);
-    e2.execute("let f(x) = @\"Cycle B\" - (x - @\"Cycle A\")")
-        .unwrap();
-
-    // Fixed candidate maps to a crystal that is similar enough to itself that
-    // the `f(x) != x` gate must reject it.
-    let f_fix = eval_crystal(&mut e2, "f(@\"Fix F\")");
-    let fix_doc = eval_crystal(&mut e2, "@\"Fix F\"");
-    assert!(
-        algebra::crystal_similarity(e2.data(), &f_fix, &fix_doc) >= 0.78,
-        "fixture fixed candidate should trigger non-identity gate"
-    );
-
-    let cycle = match e2
-        .execute("solve x { f(f(x)) = x; f(x) != x }")
-        .unwrap()
-    {
-        RunResult::Solved(r) => r,
-        other => panic!("expected solve, got {:?}", other),
-    };
-    let labels: Vec<&str> = cycle
-        .solutions
-        .iter()
-        .take(2)
-        .map(|s| s.label.as_str())
-        .collect();
-    assert!(labels.contains(&"cyc_a") && labels.contains(&"cyc_b"));
-    assert!(!cycle.solutions.iter().any(|s| s.label == "fix_f"));
-}
-
-#[test]
 fn patch01_horizon_domains_filtering_and_constituents() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("horizon");
@@ -3140,7 +3015,7 @@ fn patch01_multiline_system_save_load_play_and_accumulation() {
         .iter()
         .find(|(_, s)| s.trim_start().starts_with("solve"))
         .expect("saved file should contain the solve block");
-    assert_eq!(solve_stmt.0, 2);
+    assert_eq!(solve_stmt.0, 1);
     assert!(solve_stmt.1.contains("\n"));
 
     let mut loaded = Session::new(Engine::open(&dir).unwrap());
@@ -3148,7 +3023,7 @@ fn patch01_multiline_system_save_load_play_and_accumulation() {
         .handle_line(&format!(":load {}", saved.path().display()), false)
         .unwrap();
     let load_text = load_out.join("\n");
-    assert!(load_text.contains("02> solve x: @\"Alpha One\" {"));
+    assert!(load_text.contains("01> solve x: @\"Alpha One\" {"));
     assert!(load_text.contains("solve · system"));
     assert!(
         loaded.nodes.iter().any(|n| n.is_move && n.line.contains('\n')),
@@ -3689,7 +3564,8 @@ fn patch04_explicit_zero_vs_unscored_and_overlay_coverage() {
     assert!(lens.scores[id_c].is_nan());
 
     let unfold = session.handle_line(":unfold lens", false).unwrap().join("\n");
-    assert!(unfold.contains("coverage 2/"), "{}", unfold);
+    assert!(unfold.contains("lens"), "{}", unfold);
+    assert!(!unfold.contains("coverage"), "{}", unfold);
 
     let res_c = session.engine.execute("@\"Doc C\" in lens").unwrap();
     match res_c {
@@ -4408,8 +4284,6 @@ fn crawl_opts(out: PathBuf) -> crawl::CrawlOptions {
         focus: None,
         steer: None,
         cache_dir: None,
-        quiet: true,
-        verbose: false,
     }
 }
 
@@ -5793,7 +5667,6 @@ fn contextual_meta_completion_and_command_names() {
         ":solve crawl --max",
         ":goto 2",
         ":open 1",
-        ":law glas",
         ":color off",
         ":save plan9.glas",
     ] {
@@ -5845,6 +5718,21 @@ fn leading_witness_ref_is_not_treated_as_comment() {
     let script = glas::repl::collect_script_statements("#2\n# comment\n#3\n# note\n#4");
     let statements: Vec<&str> = script.iter().map(|(_, s)| s.as_str()).collect();
     assert_eq!(statements, vec!["#2", "#3", "#4"]);
+}
+
+#[test]
+fn law_command_is_removed() {
+    let (_tmp, dir) = build_general();
+    let mut session = Session::new(Engine::open(&dir).unwrap());
+    for cmd in [":law", ":law glas", ":law naive"] {
+        let err = session.handle_line(cmd, false).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown meta-command ':law'"),
+            "{} should be rejected, got: {}",
+            cmd,
+            err
+        );
+    }
 }
 
 #[test]
@@ -6024,8 +5912,8 @@ fn why_collects_witness_full_text_and_is_read_only() {
         .unwrap()
         .join("\n");
     assert!(out.contains("ask · _"), "header missing: {}", out);
-    assert!(out.contains("4 passage(s)"), "passage count missing: {}", out);
-    assert!(out.contains("mock-why-model"), "model missing: {}", out);
+    assert!(!out.contains("passage(s)"), "ask header should not show passage count: {}", out);
+    assert!(!out.contains("mock-why-model"), "ask header should not show model: {}", out);
     assert!(out.contains("- First dry bullet."));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
@@ -6101,7 +5989,7 @@ fn ask_explicit_witness_list_selects_exact_passages() {
         .unwrap()
         .join("\n");
     assert!(out.contains("ask · [#3, #4]"), "header: {}", out);
-    assert!(out.contains("2 passage(s)"), "should send exactly two passages: {}", out);
+    assert!(!out.contains("passage(s)"), "ask header should not show passage count: {}", out);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Question: почему вышли эти два?"));
@@ -6118,7 +6006,7 @@ fn ask_explicit_witness_list_selects_exact_passages() {
         .handle_ask_with_chat("[#3, #4]", false, &fake_no_q)
         .unwrap()
         .join("\n");
-    assert!(out2.contains("2 passage(s)"));
+    assert!(out2.contains("ask · [#3, #4]"));
 
     let err = session
         .handle_ask_with_chat("[#9]", false, &fake)
@@ -6146,7 +6034,7 @@ fn ask_general_question_uses_plain_chat_without_passages() {
         .unwrap()
         .join("\n");
     assert!(out.contains("ask · what is Plato?"), "header missing: {}", out);
-    assert!(out.contains("mock-why-model"), "model missing: {}", out);
+    assert!(!out.contains("mock-why-model"), "ask header should not show model: {}", out);
     assert!(out.contains("Athenian philosopher"));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
@@ -6179,7 +6067,7 @@ fn help_tutor_uses_canonical_reference_and_leaves_state_alone() {
         .unwrap()
         .join("\n");
     assert!(out.contains("help · как посмотреть A через B?"), "header: {}", out);
-    assert!(out.contains("mock-why-model"), "model missing: {}", out);
+    assert!(!out.contains("mock-why-model"), "help header should not show model: {}", out);
     assert!(out.contains("A >> B"));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
@@ -6190,7 +6078,7 @@ fn help_tutor_uses_canonical_reference_and_leaves_state_alone() {
     assert!(system.contains("no Markdown formatting"));
     assert!(!system.contains("```glas"));
     assert!(system.contains("avoid technical jargon"));
-    assert!(system.contains("Session: law=glas"));
+    assert!(system.contains("Session: beads="));
     assert!(system.contains("symbols=[]"));
     let user = fake.last_user.lock().unwrap().clone();
     assert!(user.contains("Question: как посмотреть A через B?"));
@@ -6524,8 +6412,8 @@ fn repl_add_accepts_rubric_and_min_score() {
     assert_eq!(local.min_score, Some(0.2));
     assert!(local.yes);
 
-    let quiet = glas::repl::parse_add_command("https://example.com -q -v").unwrap();
-    assert!(quiet.quiet && quiet.verbose);
+    assert!(glas::repl::parse_add_command("https://example.com -q").is_err());
+    assert!(glas::repl::parse_add_command("https://example.com -v").is_err());
 
     assert!(glas::repl::parse_add_command("https://example.com --min-score 1.5").is_err());
     assert!(glas::repl::parse_add_command("https://example.com --min-score nope").is_err());
@@ -6743,7 +6631,7 @@ fn prepared_crystal_scorer_matches_score_crystal_mode() {
         is_probe: false,
         from_lens: false,
     };
-    for mode in [LawMode::Glas, LawMode::Naive] {
+    for mode in [LawMode::Glas] {
         let scorer = algebra::PreparedCrystalScorer::new(&crystal, data, mode);
         for i in 0..data.len() {
             let expected = algebra::score_crystal_mode(&crystal, data, i, mode);
@@ -6767,7 +6655,7 @@ fn prepared_crystal_scorer_matches_score_crystal_mode() {
     scores[1] = 0.9;
     scores[2] = 0.25;
     lens.override_scores = Some(scores);
-    for mode in [LawMode::Glas, LawMode::Naive] {
+    for mode in [LawMode::Glas] {
         let scorer = algebra::PreparedCrystalScorer::new(&lens, data, mode);
         for i in 0..data.len() {
             let expected = algebra::score_crystal_mode(&lens, data, i, mode);
@@ -7434,7 +7322,7 @@ fn repl_links_preview_and_crawl_from_witness_expression() {
             .handle_line(":crawl #1 --max-pages 2 -y by me", false)
             .unwrap()
             .join("\n");
-        assert!(crawl_lines.contains(&seed_url), "got: {}", crawl_lines);
+        assert!(crawl_lines.contains("Alpha Child"), "got: {}", crawl_lines);
         assert!(crawl_lines.contains("hot-reloaded"), "got: {}", crawl_lines);
         assert!(
             session.engine.data().centroids.contains_key("alpha_child")
@@ -7668,9 +7556,6 @@ fn colored_outputs_preserve_plain_text_and_apply_ansi() {
         "solve x { x = @\"Alpha One\" }",
         "every x: me { x != () }",
         "me in @\"Beta Two\"",
-        ":law",
-        ":law naive",
-        ":law glas",
         ":symbols",
         ":unfold me",
         ":tree",
@@ -8177,7 +8062,7 @@ fn horizon_cache_matches_uncached_shuffle_and_reuses_entries() {
     let (_tmp, dir) = build_general();
     let engine = Engine::open(&dir).unwrap();
     let data = engine.data();
-    for mode in [LawMode::Glas, LawMode::Naive] {
+    for mode in [LawMode::Glas] {
         let cache = algebra::HorizonCache::new();
         assert!(cache.is_empty());
         let b = algebra::doc_crystal(data, "bridge_abcd_1", mode);

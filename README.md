@@ -195,7 +195,6 @@ Meta-commands do not increment the move counter.
 | `:peek` | Top 3 scored candidates (including sub-threshold ones) for the last crystal move |
 | `:unfold <name>` | Symbol / lens / document / witness detail |
 | `:map [<expr>] [thr]` | Deterministically cluster positive sources into ephemeral `^1..^K` operands + outward `→ pulls` |
-| `:law [glas\|naive]` | Inspect or hot-swap the algebra physics (`glas` subspace vs `naive` centroid baseline) |
 | `:tree`, `:goto <n>`, `:back` | Inspect and branch the move tree chess-style |
 | `:symbols` | List cultivated personal symbols and Jev lenses |
 | `:delete <name> [name...]` | Remove personal symbol(s) and/or Jev lens(es) from `meta.sqlite` (aliases: `:del`, `:forget`, `:rm`; disabled inside `:load` overlay) |
@@ -288,7 +287,7 @@ TempleOS >> "Socrates"
 
 `:links` does not write to the cartridge, staging output, or move counter. Existing seed pages are traversed (not re-ingested) when `--depth > 0`, so hubs already in your cartridge remain launch points for new material.
 
-When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Interactive terminals show a single live spinner status line; `-q/--quiet` keeps only the final summary, while `-v/--verbose` prints per-page and link-steering traces. On completion, preview `[Y/n/inspect/pick/show/open]` lets you inspect `K1..` (kept by default; `inspect rejected` / `inspect all` show rejected lists), view details with `show K1` / `show K1-K3` or `open K1`, select a subset with `pick K1 K3` or `pick K1-K3` (rejected `R*` are never ingestible), then `y` to ingest the selection and hot-reload the live cartridge in place without losing your move tree, `_`, symbols, or law mode.
+When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Crawl output stays quiet (no spinner or per-page traces). On completion, preview `[Y/n/inspect/pick/show/open]` lets you inspect `K1..` (kept by default; `inspect rejected` / `inspect all` show rejected lists), view details with `show K1` / `show K1-K3` or `open K1`, select a subset with `pick K1 K3` or `pick K1-K3` (rejected `R*` are never ingestible), then `y` to ingest the selection and hot-reload the live cartridge in place without losing your move tree, `_`, or symbols.
 
 ### 5. Calibrated Jev Lenses (`glas lens` & `:lens`)
 
@@ -319,11 +318,6 @@ Scores are cached in `meta.sqlite` (`jev_scores`) and work offline thereafter. U
 
 On startup vectors expand once into a contiguous `f32` matrix in RAM with per-`doc_key` centroids and the global corpus mean precomputed. Witnesses are deduplicated by `doc_key` and diversified with MMR ($\lambda = 0.78$); coherence is computed only across distinct-source witnesses.
 
-### Law Modes (`:law glas` vs `:law naive`)
-
-- **`glas` (default):** Corpus-mean-centered subspace physics — source-balanced top-2 positive witness score with negative antipode guard-rails, harmonic resonance, Gram–Schmidt orthogonal rejection, `3CosMul` rotor transport, and 1-hop horizon expansion on `>>`.
-- **`naive`:** Baseline centroid arithmetic (`norm(a+b)`, `norm(a-b)`, classic `b - a + c` rotor transport) for side-by-side comparison.
-
 ### Cultivation Weights & Idempotence
 
 Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0` and is idempotent under repeated same-polarity additions. Explicit `sym += X * 2.5` assigns `2.5` (`* 1` resets). Within each operand, sources are balanced by `doc_key` (anonymous notes by vector identity) so extra chunks of one article do not multiply its influence. `A + B` combines source-balanced support as `(max + 0.25 * min) / 1.25`.
@@ -342,6 +336,6 @@ Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0` and is 
 cargo test
 ```
 
-Runs deterministic offline tests over synthetic fixtures (no network or API keys required), covering bit-identical determinism, `doc_key` deduplication, Glas vs Naive orthogonal rejection, honest `∅`, non-commutativity and non-starvation of `>>`, live vs frozen bindings, execution-based `solve` / `every`, `3CosMul` rotor analogies, time-slice re-anchoring, `:map`/`^N`, `:ask`, `crawl`, and `prepare`.
+Runs deterministic offline tests over synthetic fixtures (no network or API keys required), covering bit-identical determinism, `doc_key` deduplication, orthogonal rejection, honest `∅`, non-commutativity and non-starvation of `>>`, live vs frozen bindings, execution-based `solve` / `every`, `3CosMul` rotor analogies, time-slice re-anchoring, `:map`/`^N`, `:ask`, `crawl`, and `prepare`.
 
 </details>

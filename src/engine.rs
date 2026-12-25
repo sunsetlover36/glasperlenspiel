@@ -508,11 +508,8 @@ enum ConstraintScore {
     Margin(f32),
 }
 
-fn horizon_tau(mode: LawMode) -> f32 {
-    match mode {
-        LawMode::Glas => algebra::TAU_FLOOR,
-        LawMode::Naive => 0.28,
-    }
+fn horizon_tau(_mode: LawMode) -> f32 {
+    algebra::TAU_FLOOR
 }
 
 fn lens_override_coverage(c: &Crystal) -> Option<(usize, usize)> {
@@ -529,8 +526,6 @@ fn doc_horizon_score(
     data: &CartridgeData,
     dk: &str,
     prep: Option<&algebra::PreparedCenteredCore>,
-    h_naive: Option<&[f32]>,
-    mode: LawMode,
 ) -> f32 {
     if h.from_lens {
         let Some(scores) = &h.override_scores else {
@@ -557,18 +552,12 @@ fn doc_horizon_score(
     let Some(doc) = data.centroids.get(dk) else {
         return 0.0;
     };
-    match mode {
-        LawMode::Glas => match prep {
-            Some(p) => {
-                let centered = algebra::center_and_normalize(&doc.vector, &data.corpus_mean);
-                p.score(&centered).clamp(0.0, 1.0)
-            }
-            None => 0.0,
-        },
-        LawMode::Naive => match h_naive {
-            Some(c) => algebra::dot(&doc.vector, c).max(0.0).clamp(0.0, 1.0),
-            None => 0.0,
-        },
+    match prep {
+        Some(p) => {
+            let centered = algebra::center_and_normalize(&doc.vector, &data.corpus_mean);
+            p.score(&centered).clamp(0.0, 1.0)
+        }
+        None => 0.0,
     }
 }
 
@@ -580,11 +569,9 @@ fn every_doc_horizon_score(
     data: &CartridgeData,
     dk: &str,
     prep: Option<&algebra::PreparedCenteredCore>,
-    h_naive: Option<&[f32]>,
-    mode: LawMode,
 ) -> f32 {
-    if h.from_lens || mode != LawMode::Glas {
-        return doc_horizon_score(h, data, dk, prep, h_naive, mode);
+    if h.from_lens {
+        return doc_horizon_score(h, data, dk, prep);
     }
     let Some(doc) = data.centroids.get(dk) else {
         return 0.0;
@@ -624,8 +611,6 @@ fn web_horizon_score(
     cand: &WebCandidate,
     data: &CartridgeData,
     prep: Option<&algebra::PreparedCenteredCore>,
-    h_naive: Option<&[f32]>,
-    mode: LawMode,
 ) -> f32 {
     if h.from_lens {
         return 0.0;
@@ -639,32 +624,19 @@ fn web_horizon_score(
     if cand.chunks.is_empty() {
         return 0.0;
     }
-    match mode {
-        LawMode::Glas => match prep {
-            Some(p) => {
-                let scores: Vec<f32> = cand
-                    .chunks
-                    .iter()
-                    .map(|v| {
-                        p.score(&algebra::center_and_normalize(v, &data.corpus_mean))
-                            .clamp(0.0, 1.0)
-                    })
-                    .collect();
-                top2_mean_scores(scores).clamp(0.0, 1.0)
-            }
-            None => 0.0,
-        },
-        LawMode::Naive => match h_naive {
-            Some(c) => {
-                let scores: Vec<f32> = cand
-                    .chunks
-                    .iter()
-                    .map(|v| algebra::dot(v, c).max(0.0).clamp(0.0, 1.0))
-                    .collect();
-                top2_mean_scores(scores).clamp(0.0, 1.0)
-            }
-            None => 0.0,
-        },
+    match prep {
+        Some(p) => {
+            let scores: Vec<f32> = cand
+                .chunks
+                .iter()
+                .map(|v| {
+                    p.score(&algebra::center_and_normalize(v, &data.corpus_mean))
+                        .clamp(0.0, 1.0)
+                })
+                .collect();
+            top2_mean_scores(scores).clamp(0.0, 1.0)
+        }
+        None => 0.0,
     }
 }
 
@@ -672,25 +644,18 @@ fn web_horizon_score(
 struct HorizonSpec {
     crystal: Crystal,
     prep: Option<algebra::PreparedCenteredCore>,
-    h_naive: Option<Vec<f32>>,
     pos_docs: BTreeSet<String>,
     neg_docs: BTreeSet<String>,
 }
 
 impl HorizonSpec {
-    fn new(h: &Crystal, data: &CartridgeData, law: LawMode) -> Self {
-        let h_naive = algebra::crystal_centroid(&h.core).map(|v| algebra::normalize(&v));
-        let prep = if law == LawMode::Glas {
-            Some(algebra::PreparedCenteredCore::new(&h.core, &data.corpus_mean))
-        } else {
-            None
-        };
+    fn new(h: &Crystal, data: &CartridgeData, _law: LawMode) -> Self {
+        let prep = Some(algebra::PreparedCenteredCore::new(&h.core, &data.corpus_mean));
         let pos_docs = h.core.pos.iter().filter_map(|w| w.doc_key.clone()).collect();
         let neg_docs = h.core.neg.iter().filter_map(|w| w.doc_key.clone()).collect();
         Self {
             crystal: h.clone(),
             prep,
-            h_naive,
             pos_docs,
             neg_docs,
         }
@@ -724,48 +689,20 @@ impl HorizonSpec {
         }
     }
 
-    fn doc_score(&self, data: &CartridgeData, dk: &str, law: LawMode) -> f32 {
-        doc_horizon_score(
-            &self.crystal,
-            data,
-            dk,
-            self.prep.as_ref(),
-            self.h_naive.as_deref(),
-            law,
-        )
+    fn doc_score(&self, data: &CartridgeData, dk: &str, _law: LawMode) -> f32 {
+        doc_horizon_score(&self.crystal, data, dk, self.prep.as_ref())
     }
 
-    fn every_doc_score(&self, data: &CartridgeData, dk: &str, law: LawMode) -> f32 {
-        every_doc_horizon_score(
-            &self.crystal,
-            data,
-            dk,
-            self.prep.as_ref(),
-            self.h_naive.as_deref(),
-            law,
-        )
+    fn every_doc_score(&self, data: &CartridgeData, dk: &str, _law: LawMode) -> f32 {
+        every_doc_horizon_score(&self.crystal, data, dk, self.prep.as_ref())
     }
 
-    fn symbol_score(&self, c: &Crystal, data: &CartridgeData, law: LawMode) -> f32 {
-        symbol_horizon_score(
-            &self.crystal,
-            c,
-            data,
-            self.prep.as_ref(),
-            self.h_naive.as_deref(),
-            law,
-        )
+    fn symbol_score(&self, c: &Crystal, data: &CartridgeData, _law: LawMode) -> f32 {
+        symbol_horizon_score(&self.crystal, c, data, self.prep.as_ref())
     }
 
-    fn web_score(&self, wc: &WebCandidate, data: &CartridgeData, law: LawMode) -> f32 {
-        web_horizon_score(
-            &self.crystal,
-            wc,
-            data,
-            self.prep.as_ref(),
-            self.h_naive.as_deref(),
-            law,
-        )
+    fn web_score(&self, wc: &WebCandidate, data: &CartridgeData, _law: LawMode) -> f32 {
+        web_horizon_score(&self.crystal, wc, data, self.prep.as_ref())
     }
 }
 
@@ -871,8 +808,6 @@ fn symbol_horizon_score(
     c: &Crystal,
     data: &CartridgeData,
     prep: Option<&algebra::PreparedCenteredCore>,
-    h_naive: Option<&[f32]>,
-    mode: LawMode,
 ) -> f32 {
     if h.from_lens {
         let Some(scores) = &h.override_scores else {
@@ -907,24 +842,18 @@ fn symbol_horizon_score(
         }
         return top2_mean_scores(vals).clamp(0.0, 1.0);
     }
-    match mode {
-        LawMode::Glas => match prep {
-            Some(p) => match algebra::core_summary_centered(data, &c.core) {
-                Some(v) => p.score(&v).clamp(0.0, 1.0),
-                None => match algebra::crystal_pos_centroid(&c.core) {
-                    Some(raw) => {
-                        let v = algebra::center_and_normalize(&raw, &data.corpus_mean);
-                        p.score(&v).clamp(0.0, 1.0)
-                    }
-                    None => 0.0,
-                },
+    match prep {
+        Some(p) => match algebra::core_summary_centered(data, &c.core) {
+            Some(v) => p.score(&v).clamp(0.0, 1.0),
+            None => match algebra::crystal_pos_centroid(&c.core) {
+                Some(raw) => {
+                    let v = algebra::center_and_normalize(&raw, &data.corpus_mean);
+                    p.score(&v).clamp(0.0, 1.0)
+                }
+                None => 0.0,
             },
-            None => 0.0,
         },
-        LawMode::Naive => match (h_naive, algebra::crystal_centroid(&c.core)) {
-            (Some(hc), Some(cc)) => algebra::dot(&cc, hc).max(0.0).clamp(0.0, 1.0),
-            _ => 0.0,
-        },
+        None => 0.0,
     }
 }
 
@@ -959,11 +888,8 @@ fn core_single_doc_key(core: &CrystalCore) -> Option<String> {
     key
 }
 
-fn membership_tau(mode: LawMode) -> f32 {
-    match mode {
-        LawMode::Glas => 0.18,
-        LawMode::Naive => 0.28,
-    }
+fn membership_tau(_mode: LawMode) -> f32 {
+    0.18
 }
 
 fn all_pos_doc_keys(core: &CrystalCore) -> BTreeSet<String> {
@@ -1182,79 +1108,63 @@ pub fn eval_membership_detail(
         doc_ids
     };
 
-    let score = match mode {
-        LawMode::Naive => match (
-            algebra::crystal_centroid(&a.core),
-            algebra::crystal_centroid(&b.core),
-        ) {
-            (Some(ca), Some(cb)) => {
-                let d = algebra::dot(&ca, &cb);
-                if d.is_finite() {
-                    d.clamp(0.0, 1.0)
-                } else {
-                    0.0
+    let score = {
+        let prep_b = algebra::PreparedCenteredCore::new(&b.core, &data.corpus_mean);
+        let cen_score = algebra::core_summary_centered(data, &a.core)
+            .map(|v| prep_b.score(&v).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let own_top2 = if !a_bead_ids.is_empty() {
+            let vals: Vec<f32> = a_bead_ids
+                .iter()
+                .map(|id| prep_b.score(data.centered_vector(*id)).clamp(0.0, 1.0))
+                .collect();
+            top2_mean_scores(vals)
+        } else {
+            let vals: Vec<f32> = a
+                .core
+                .pos
+                .iter()
+                .filter(|w| {
+                    w.doc_key
+                        .as_ref()
+                        .map(|dk| !a_neg_docs.contains(dk))
+                        .unwrap_or(true)
+                })
+                .map(|w| {
+                    let c = algebra::center_and_normalize(&w.vec, &data.corpus_mean);
+                    prep_b.score(&c).clamp(0.0, 1.0)
+                })
+                .collect();
+            top2_mean_scores(vals)
+        };
+        let mut local = (0.50 * cen_score + 0.50 * own_top2).clamp(0.0, 1.0);
+        let raw_a = if !a_bead_ids.is_empty() {
+            let mut sum = vec![0.0f32; data.dim];
+            for id in &a_bead_ids {
+                let v = data.vector(*id);
+                for d in 0..data.dim.min(v.len()) {
+                    sum[d] += v[d];
                 }
             }
-            _ => 0.0,
-        },
-        LawMode::Glas => {
-            let prep_b = algebra::PreparedCenteredCore::new(&b.core, &data.corpus_mean);
-            let cen_score = algebra::core_summary_centered(data, &a.core)
-                .map(|v| prep_b.score(&v).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
-            let own_top2 = if !a_bead_ids.is_empty() {
-                let vals: Vec<f32> = a_bead_ids
-                    .iter()
-                    .map(|id| prep_b.score(data.centered_vector(*id)).clamp(0.0, 1.0))
-                    .collect();
-                top2_mean_scores(vals)
+            if algebra::norm(&sum) > 1e-9 {
+                algebra::normalize(&sum)
             } else {
-                let vals: Vec<f32> = a
+                Vec::new()
+            }
+        } else {
+            algebra::crystal_pos_centroid(&a.core).unwrap_or_default()
+        };
+        if !b.core.pos.is_empty()
+            && (raw_a.is_empty()
+                || !b
                     .core
                     .pos
                     .iter()
-                    .filter(|w| {
-                        w.doc_key
-                            .as_ref()
-                            .map(|dk| !a_neg_docs.contains(dk))
-                            .unwrap_or(true)
-                    })
-                    .map(|w| {
-                        let c = algebra::center_and_normalize(&w.vec, &data.corpus_mean);
-                        prep_b.score(&c).clamp(0.0, 1.0)
-                    })
-                    .collect();
-                top2_mean_scores(vals)
-            };
-            let mut local = (0.50 * cen_score + 0.50 * own_top2).clamp(0.0, 1.0);
-            let raw_a = if !a_bead_ids.is_empty() {
-                let mut sum = vec![0.0f32; data.dim];
-                for id in &a_bead_ids {
-                    let v = data.vector(*id);
-                    for d in 0..data.dim.min(v.len()) {
-                        sum[d] += v[d];
-                    }
-                }
-                if algebra::norm(&sum) > 1e-9 {
-                    algebra::normalize(&sum)
-                } else {
-                    Vec::new()
-                }
-            } else {
-                algebra::crystal_pos_centroid(&a.core).unwrap_or_default()
-            };
-            if !b.core.pos.is_empty()
-                && (raw_a.is_empty()
-                    || !b
-                        .core
-                        .pos
-                        .iter()
-                        .any(|p| algebra::dot(&raw_a, &p.vec) > 0.0))
-            {
-                local = 0.0;
-            }
-            local
+                    .any(|p| algebra::dot(&raw_a, &p.vec) > 0.0))
+        {
+            local = 0.0;
         }
+        local
     };
     let score = if score.is_finite() {
         score.clamp(0.0, 1.0)
@@ -1476,11 +1386,8 @@ fn combine_system_scores(
     }
 }
 
-fn every_tau_named(mode: LawMode) -> f32 {
-    match mode {
-        LawMode::Glas => 0.26,
-        LawMode::Naive => 0.45,
-    }
+fn every_tau_named(_mode: LawMode) -> f32 {
+    0.26
 }
 
 /// Evaluate one constraint for a universal claim (`every`).
@@ -2352,10 +2259,6 @@ impl Engine {
 
     pub fn clear_interrupt(&self) {
         self.interrupt.store(false, Ordering::Relaxed);
-    }
-
-    pub fn set_law(&mut self, law: LawMode) {
-        self.law = law;
     }
 
     pub fn last_value(&self) -> Option<&Value> {

@@ -115,12 +115,6 @@ enum Commands {
         /// Automatically run `glas ingest` on the crawl output
         #[arg(long, default_value_t = false)]
         ingest: bool,
-        /// Only print the final crawl summary (no live progress)
-        #[arg(short = 'q', long, default_value_t = false)]
-        quiet: bool,
-        /// Print detailed per-page and link-steering trace
-        #[arg(short = 'v', long, default_value_t = false)]
-        verbose: bool,
     },
     /// Import local .md/.txt directories or .jsonl files into a cartridge
     Ingest {
@@ -231,8 +225,6 @@ fn main() {
             focus,
             steer_expr,
             ingest,
-            quiet,
-            verbose,
         }) => {
             let jev_client = if jev_gate || focus.is_some() || !no_jev_gate {
                 JevClient::from_env().ok()
@@ -285,8 +277,6 @@ fn main() {
                         focus,
                         steer,
                         cache_dir: None,
-                        quiet,
-                        verbose,
                     };
                     let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
                     crawl::crawl_url(&url, &opts, scorer).and_then(|_| {

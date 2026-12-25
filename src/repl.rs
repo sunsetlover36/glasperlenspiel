@@ -889,7 +889,6 @@ const META_COMMANDS: &[&str] = &[
     ":clear",
     ":cls",
     ":color",
-    ":law",
     ":tree",
     ":goto",
     ":back",
@@ -1233,8 +1232,6 @@ pub struct ParsedAddCommand {
     pub min_score: Option<f32>,
     pub no_jev: bool,
     pub yes: bool,
-    pub quiet: bool,
-    pub verbose: bool,
     pub by_expr: Option<String>,
 }
 
@@ -1436,8 +1433,6 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
     let mut min_score = None;
     let mut no_jev = false;
     let mut yes = false;
-    let mut quiet = false;
-    let mut verbose = false;
     let mut i = 0usize;
     while i < tokens.len() {
         let t = &tokens[i];
@@ -1478,8 +1473,6 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
             }
             "--no-jev" | "--no-jev-gate" => no_jev = true,
             "-y" | "--yes" => yes = true,
-            "-q" | "--quiet" => quiet = true,
-            "-v" | "--verbose" => verbose = true,
             other if other.starts_with("--") => {
                 return Err(GlasError::msg(format!("unknown :add/:crawl option '{}'", other)));
             }
@@ -1493,7 +1486,7 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         i += 1;
     }
     let target = target.ok_or_else(|| {
-        GlasError::msg("usage: :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q|--quiet] [-v|--verbose] [-y|--yes] · :crawl <url-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [by <expr>]")
+        GlasError::msg("usage: :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-y|--yes] · :crawl <url-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [by <expr>]")
     })?;
     if focus.is_some() && by_expr.is_some() {
         return Err(GlasError::msg(
@@ -1515,8 +1508,6 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         min_score,
         no_jev,
         yes,
-        quiet,
-        verbose,
         by_expr,
     })
 }
@@ -2055,7 +2046,7 @@ fn render_witness_line(p: &Paint, rank: usize, w: &ScoredBead) -> String {
 pub fn render_value_lines(
     value: &Value,
     _data: &CartridgeData,
-    law: LawMode,
+    _law: LawMode,
     color: bool,
 ) -> Vec<String> {
     let p = Paint { color };
@@ -2064,9 +2055,8 @@ pub fn render_value_lines(
         Value::Crystal(c) => {
             let header = if c.is_probe {
                 let rest = format!(
-                    "  [fit {:.2} · {}{}]",
+                    "  [fit {:.2}{}]",
                     c.max_score,
-                    law.name(),
                     if c.witnesses.is_empty() {
                         " · none"
                     } else {
@@ -2082,10 +2072,9 @@ pub fn render_value_lines(
                         coherence,
                     } => {
                         let rest = format!(
-                            "  [fit {:.2} · coh {:.2} · {}]",
+                            "  [fit {:.2} · coh {:.2}]",
                             fit,
-                            coherence,
-                            law.name()
+                            coherence
                         );
                         format!(
                             "{} {}{}",
@@ -2096,27 +2085,24 @@ pub fn render_value_lines(
                     }
                     Outcome::Unnamed { fit, coherence } => {
                         let rest = format!(
-                            " [unnamed crystal · fit {:.2} · coh {:.2} · {}]",
+                            " [unnamed crystal · fit {:.2} · coh {:.2}]",
                             fit,
-                            coherence,
-                            law.name()
+                            coherence
                         );
                         format!("{}{}", p.yellow("◇"), p.bold(&rest))
                     }
                     Outcome::Empty { max_score } => {
                         let rest = if *max_score < TAU_FLOOR {
                             format!(
-                                " [silence · max {:.2} < {:.2} · {}]",
+                                " [silence · max {:.2} < {:.2}]",
                                 max_score,
-                                TAU_FLOOR,
-                                law.name()
+                                TAU_FLOOR
                             )
                         } else {
                             format!(
-                                " [silence · max {:.2} · coh < {:.2} · {}]",
+                                " [silence · max {:.2} · coh < {:.2}]",
                                 max_score,
-                                COHERENCE_MIN,
-                                law.name()
+                                COHERENCE_MIN
                             )
                         };
                         format!("{}{}", p.red("∅"), p.dim(&rest))
@@ -2131,10 +2117,9 @@ pub fn render_value_lines(
         }
         Value::Rotor(r) => {
             let rest = format!(
-                " rotor  {} → {}  [{}]",
+                " rotor  {} → {}",
                 crystal_label(&r.from),
-                crystal_label(&r.to),
-                law.name()
+                crystal_label(&r.to)
             );
             lines.push(format!("{}{}", p.cyan("⟳"), p.bold(&rest)));
             for (i, w) in r.to.witnesses.iter().take(4).enumerate() {
@@ -2195,24 +2180,13 @@ pub fn render_map_lines(
 pub fn render_solve_lines(
     report: &SolveReport,
     _data: &CartridgeData,
-    law: LawMode,
+    _law: LawMode,
     color: bool,
 ) -> Vec<String> {
     let p = Paint { color };
     let mut lines = Vec::new();
     let eq = truncate(&report.equation, 72);
-    let coverage = report
-        .lens_coverage
-        .map(|(s, t)| format!(" (lens {}/{} scored)", s, t))
-        .unwrap_or_default();
-    let rest = format!(
-        " · {}  {}  [scanned {}{} · {}]",
-        report.kind,
-        eq,
-        report.scanned,
-        coverage,
-        law.name()
-    );
+    let rest = format!(" · {}  {}", report.kind, eq);
     lines.push(format!("{}{}", p.cyan("solve"), p.bold(&rest)));
     let label = if report.kind == "op-search" {
         "op"
@@ -2266,7 +2240,7 @@ pub fn render_solve_lines(
 
 pub fn render_every_lines(
     report: &EveryReport,
-    law: LawMode,
+    _law: LawMode,
     color: bool,
 ) -> Vec<String> {
     let p = Paint { color };
@@ -2283,19 +2257,13 @@ pub fn render_every_lines(
     } else {
         p.red(verdict)
     };
-    let coverage = report
-        .lens_coverage
-        .map(|(s, t)| format!(" · lens {}/{} scored", s, t))
-        .unwrap_or_default();
     let head = format!(
-        " · every {}: {}  [held {}/{} ({}%){} · {}]",
+        " · every {}: {}  [held {}/{} ({}%)]",
         report.var,
         report.horizon,
         report.held,
         report.total,
-        pct,
-        coverage,
-        law.name()
+        pct
     );
     lines.push(format!("{}{}", verdict_styled, p.bold(&head)));
     if !report.counterexamples.is_empty() {
@@ -2372,19 +2340,18 @@ pub fn render_every_lines(
 
 pub fn render_check_member_lines(
     report: &CheckMemberReport,
-    law: LawMode,
+    _law: LawMode,
     color: bool,
 ) -> Vec<String> {
     let p = Paint { color };
     let op = if report.negated { "!in" } else { "in" };
     if report.unscored {
         let rest = format!(
-            " · {} {} {}  [0/{} beads scored by lens · {}]",
+            " · {} {} {}  [0/{} beads scored by lens]",
             truncate(&report.lhs, 42),
             op,
             truncate(&report.rhs, 42),
-            report.total_count,
-            law.name()
+            report.total_count
         );
         return vec![format!("{}{}", p.cyan("? unscored"), p.bold(&rest))];
     }
@@ -2399,14 +2366,13 @@ pub fn render_check_member_lines(
         (false, false) | (true, true) => "<",
     };
     let rest = format!(
-        " · {} {} {}  [support {:.2} {} {:.2} · {}]",
+        " · {} {} {}  [support {:.2} {} {:.2}]",
         truncate(&report.lhs, 42),
         op,
         truncate(&report.rhs, 42),
         report.support,
         cmp,
-        report.threshold,
-        law.name()
+        report.threshold
     );
     vec![format!("{}{}", verdict_styled, p.bold(&rest))]
 }
@@ -2420,7 +2386,6 @@ pub struct Node {
     pub output: Vec<String>,
     pub value: Option<Value>,
     pub witnesses: Vec<ScoredBead>,
-    pub law: LawMode,
     pub is_move: bool,
 }
 
@@ -2508,11 +2473,11 @@ Every:
 
 Meta commands:
 - :open <1..4>; :peek; :unfold <name>; :ask "question" (general chat); :ask [<expr>] ["question"] (grounded explanation)
-- :law [glas|naive]; :tree; :goto <n>; :back; :symbols; :delete <name>; :save <file>; :load <file>
+- :tree; :goto <n>; :back; :symbols; :delete <name>; :save <file>; :load <file>
 - :map [<expr>] [thr]; :links <expr> [by <steer>]; :crawl <url-or-expr|[...]> [flags] [by <expr>]
 - :add <local path> [flags] (local files only); :solve crawl [flags] <solve-body>; :lens <name> [@ <seed>] = "rubric"
 - :setup [show]; :color [auto|on|off]; :clear/:cls; :help [ "question" ]; :quit
-- :crawl flags: --depth N --max-pages N --focus "..." --rubric "..." --min-score F --no-jev -y -q -v
+- :crawl flags: --depth N --max-pages N --focus "..." --rubric "..." --min-score F --no-jev -y
 - :solve crawl flags: --max-pages N --depth D --no-jev --rubric "..." --min-score F -y -n
 - :load and glas play run in a session-only overlay; plain "..." is always arbitrary text
 "#;
@@ -2766,7 +2731,6 @@ pub struct Session {
 
 impl Session {
     pub fn new(engine: Engine) -> Self {
-        let law = engine.law;
         let root = Node {
             id: 0,
             parent: None,
@@ -2775,7 +2739,6 @@ impl Session {
             output: Vec::new(),
             value: None,
             witnesses: Vec::new(),
-            law,
             is_move: false,
         };
         Session {
@@ -2867,7 +2830,6 @@ impl Session {
     ) -> usize {
         let parent = self.current;
         let id = self.nodes.len();
-        let law = self.engine.law;
         self.nodes[parent].children.push(id);
         self.nodes.push(Node {
             id,
@@ -2877,7 +2839,6 @@ impl Session {
             output,
             value,
             witnesses,
-            law,
             is_move,
         });
         self.current = id;
@@ -2984,24 +2945,6 @@ impl Session {
             ":links" => self.handle_links(arg, color),
             ":ask" => self.handle_ask(arg, color),
             ":map" => self.handle_map(arg, color),
-            ":law" => {
-                if arg.is_empty() {
-                    return Ok(vec![format!(
-                        "{} {}",
-                        p.cyan("law mode:"),
-                        p.bold(self.engine.law.name())
-                    )]);
-                }
-                let law = LawMode::parse(arg).ok_or_else(|| {
-                    GlasError::msg(format!("unknown law '{}' (use glas or naive)", arg))
-                })?;
-                self.engine.set_law(law);
-                Ok(vec![format!(
-                    "{} {}",
-                    p.green("law mode →"),
-                    p.bold(law.name())
-                )])
-            }
             ":open" => {
                 let n: usize = arg.parse().map_err(|_| {
                     GlasError::msg("usage: :open <1..4>  (current position card witness)")
@@ -3094,7 +3037,6 @@ impl Session {
                 }
                 self.current = id;
                 let node = self.nodes[id].clone();
-                self.engine.set_law(node.law);
                 self.engine.restore_last(node.value.clone(), node.witnesses.clone());
                 self.sync_move_history();
                 let mut out = vec![format!(
@@ -3113,7 +3055,6 @@ impl Session {
                     Some(parent) => {
                         self.current = parent;
                         let node = self.nodes[parent].clone();
-                        self.engine.set_law(node.law);
                         self.engine.restore_last(node.value.clone(), node.witnesses.clone());
                         self.sync_move_history();
                         Ok(vec![format!(
@@ -3131,20 +3072,10 @@ impl Session {
                 }
                 let path = Path::new(arg);
                 let mut lines = Vec::new();
-                let mut last_law: Option<LawMode> = None;
                 for id in self.path_to_current() {
                     let node = &self.nodes[id];
                     if node.id == 0 {
                         continue;
-                    }
-                    if !node.is_move {
-                        // Definitions and pole cultivation replay before moves.
-                        lines.push(node.line.clone());
-                        continue;
-                    }
-                    if last_law != Some(node.law) {
-                        lines.push(format!(":law {}", node.law.name()));
-                        last_law = Some(node.law);
                     }
                     lines.push(node.line.clone());
                 }
@@ -3178,20 +3109,10 @@ impl Session {
                     self.engine
                         .compile_lens_rubric(&parsed.name, &parsed.rubric, 120)?
                 };
-                let stats = format!(
-                    "[{} evaluated · {} cached · {} fetched · coverage {}/{} · {}]",
-                    report.evaluated,
-                    report.cached,
-                    report.fetched,
-                    report.scored_count,
-                    report.total_count,
-                    report.model
-                );
                 let mut out = vec![format!(
-                    "{} {}  {}",
+                    "{} {}",
                     p.cyan("lens"),
-                    p.bold(&format!("{} compiled", report.name)),
-                    p.dim(&stats)
+                    p.bold(&format!("{} compiled", report.name))
                 )];
                 let card = render_value_lines(
                     &Value::Crystal(report.crystal.clone()),
@@ -3252,7 +3173,7 @@ impl Session {
                     "       :links [^1, ^3] by me and :crawl [^2, ^4] --max-pages 15 by ^1 take multi-seed lists".into(),
                     "       :ask \"question\" general chat · :ask <expr> [\"question\"] grounded explanation".into(),
                     "       %N result of move N on active branch · %N#K witness K of move N · ^N map cluster N".into(),
-                    "meta :open <n> · :peek · :unfold <name> · :law [glas|naive] · :symbols · :delete <name> · :tree".into(),
+                    "meta :open <n> · :peek · :unfold <name> · :symbols · :delete <name> · :tree".into(),
                     "     :goto <n> · :back · :save <file> · :load <file> · :solve full".into(),
                     "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                     "     :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-q] [-v] [-y]  (local .md/.txt/.jsonl only)".into(),
@@ -3386,8 +3307,6 @@ impl Session {
             focus: None,
             steer,
             cache_dir: Some(staging_root.clone()),
-            quiet: false,
-            verbose: false,
         };
         let summary = crawl::crawl_urls(&seeds, &opts, scorer)?;
 
@@ -3398,21 +3317,6 @@ impl Session {
         let report = self.engine.solve_with_extra_candidates(&stmt, &web_candidates)?;
 
         let mut lines = render_solve_lines(&report, self.engine.data(), self.engine.law, color);
-        lines.push(format!(
-            "{} {}",
-            p.cyan("[solve seeds]"),
-            p.dim(&seeds.join(", "))
-        ));
-        lines.push(format!(
-            "{} {}",
-            p.cyan("staged"),
-            p.bold(&format!(
-                "{} chunk(s) from {} doc(s) -> {}",
-                summary.kept_chunks,
-                summary.kept_docs,
-                out_path.display()
-            ))
-        ));
         for (idx, (title, jev_score, steer_score)) in summary.top_docs.iter().take(5).enumerate() {
             let score = if let Some(s) = steer_score {
                 p.dim(&format!("  [steer {:.2}]", s))
@@ -3427,25 +3331,6 @@ impl Session {
                 truncate(title, 64),
                 score
             ));
-        }
-        let prompt_follows = !parsed.no_ingest && !parsed.yes && !web_candidates.is_empty();
-        if summary.rejected > 0 {
-            if prompt_follows {
-                lines.push(format!(
-                    "  {} {}  ({}) -> {}",
-                    p.yellow("rejected"),
-                    p.dim(&summary.rejected.to_string()),
-                    p.dim(&rejected_path.display().to_string()),
-                    p.dim("inspect rejected to list")
-                ));
-            } else {
-                lines.push(format!(
-                    "  {} {}  ({})",
-                    p.yellow("rejected"),
-                    p.dim(&summary.rejected.to_string()),
-                    p.dim(&rejected_path.display().to_string())
-                ));
-            }
         }
         let witnesses = self.engine.last_witnesses().to_vec();
         self.push_node(
@@ -3570,8 +3455,7 @@ impl Session {
             .unwrap_or_else(|| prepare::DEFAULT_JEV_RUBRIC.to_string());
         let min_score = parsed.min_score.unwrap_or(0.35);
 
-        let mut extra_lines: Vec<String> = Vec::new();
-        let (kept_docs, kept_chunks, rejected_count, top_docs) = if cmd == ":crawl" {
+        let (kept_chunks, top_docs) = if cmd == ":crawl" {
             let steer = if let Some(expr) = parsed.by_expr.as_deref() {
                 let crystal = self.engine.eval_steer_crystal(expr)?;
                 Some(crawl::SteerTarget {
@@ -3597,23 +3481,14 @@ impl Session {
                 focus: parsed.focus.clone(),
                 steer,
                 cache_dir: Some(staging_root.clone()),
-                quiet: parsed.quiet,
-                verbose: parsed.verbose,
             };
             let summary = if is_url {
-                extra_lines.push(p.dim(&format!("[crawl seeds] {}", normalized_target)));
                 crawl::crawl_url(&normalized_target, &opts, scorer)?
             } else {
                 let (_, seeds) = self.engine.resolve_crawl_seeds(&raw_target, 4)?;
-                extra_lines.push(p.dim(&format!("[crawl seeds] {}", seeds.join(", "))));
                 crawl::crawl_urls(&seeds, &opts, scorer)?
             };
-            (
-                summary.kept_docs,
-                summary.kept_chunks,
-                summary.rejected,
-                summary.top_docs,
-            )
+            (summary.kept_chunks, summary.top_docs)
         } else {
             let llm = prepare::OpenRouterChatClient::from_env().ok();
             let opts = PrepareOptions {
@@ -3632,25 +3507,10 @@ impl Session {
                 llm.as_ref().map(|c| c as &dyn ChatCompleter),
                 scorer,
             )?;
-            (
-                summary.kept_docs,
-                summary.kept_chunks,
-                summary.rejected,
-                summary.top_docs,
-            )
+            (summary.kept_chunks, summary.top_docs)
         };
 
-        let mut lines = extra_lines;
-        lines.push(format!(
-            "{} {}",
-            p.cyan("staged"),
-            p.bold(&format!(
-                "{} chunk(s) from {} doc(s) -> {}",
-                kept_chunks,
-                kept_docs,
-                out_path.display()
-            ))
-        ));
+        let mut lines = Vec::new();
         for (idx, (title, jev_score, steer_score)) in top_docs.iter().take(5).enumerate() {
             let score = if let Some(s) = steer_score {
                 p.dim(&format!("  [steer {:.2}]", s))
@@ -3664,33 +3524,6 @@ impl Session {
                 p.cyan(&format!("#{}", idx + 1)),
                 truncate(title, 64),
                 score
-            ));
-        }
-        let rejected_rows = crawl::parse_rejected_rows(&rejected_path).unwrap_or_default();
-        if rejected_count > 0 || !rejected_rows.is_empty() {
-            let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-            for row in &rejected_rows {
-                let reason = row
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                *reasons.entry(reason).or_insert(0) += 1;
-            }
-            let reason_str = reasons
-                .iter()
-                .map(|(k, v)| format!("{}×{}", k, v))
-                .collect::<Vec<_>>()
-                .join(", ");
-            lines.push(format!(
-                "  {} {}  ({}) -> {}",
-                p.yellow("rejected"),
-                p.dim(&format!(
-                    "{}",
-                    rejected_count.max(rejected_rows.len())
-                )),
-                p.dim(&reason_str),
-                p.dim(&rejected_path.display().to_string())
             ));
         }
         if kept_chunks == 0 {
@@ -4564,12 +4397,7 @@ impl Session {
         let mut out = vec![format!(
             "{} {}",
             p.cyan("ask"),
-            p.bold(&format!(
-                "· {}  [{} passage(s) · {}]",
-                prepared.expr_source,
-                prepared.passages.len(),
-                chat.model()
-            ))
+            p.bold(&format!("· {}", prepared.expr_source))
         )];
         for line in answer.lines() {
             let t = line.trim_end();
@@ -4609,7 +4437,7 @@ impl Session {
         let mut out = vec![format!(
             "{} {}",
             p.cyan("ask"),
-            p.bold(&format!("· {}  [{}]", one_line, chat.model()))
+            p.bold(&format!("· {}", one_line))
         )];
         for line in answer.lines() {
             let t = line.trim_end();
@@ -4667,8 +4495,7 @@ impl Session {
         let symbols = self.engine.symbol_names().join(", ");
         let lenses = self.engine.lens_names().join(", ");
         let mut out = format!(
-            "Session: law={}, beads={}, symbols=[{}], lenses=[{}]",
-            self.engine.law.name(),
+            "Session: beads={}, symbols=[{}], lenses=[{}]",
             self.engine.data().len(),
             symbols,
             lenses
@@ -4714,7 +4541,7 @@ impl Session {
         let mut out = vec![format!(
             "{} {}",
             p.cyan("help"),
-            p.bold(&format!("· {}  [{}]", one_line, chat.model()))
+            p.bold(&format!("· {}", one_line))
         )];
         for line in answer.lines() {
             let t = line.trim_end();
@@ -4785,8 +4612,6 @@ impl Session {
             focus: None,
             steer,
             cache_dir: Some(staging_root.clone()),
-            quiet: true,
-            verbose: false,
         };
         let fetcher = crawl::ReqwestFetcher::new()?;
         let links = crawl::discover_links(&seeds, &opts, &fetcher)?;
@@ -5086,10 +4911,9 @@ impl Session {
         }
         if let Some(sym) = self.engine.symbol(arg) {
             let mut out = vec![format!(
-                "{} {}  {}",
+                "{} {}",
                 p.cyan("symbol"),
-                p.bold(&sym.name),
-                p.dim(&format!("[{}]", sym.kind_label()))
+                p.bold(&sym.name)
             )];
             match &sym.source {
                 Some(s) if s.starts_with("fn:") => {
@@ -5105,13 +4929,6 @@ impl Session {
                     out.push(p.dim("  frozen snapshot: does not change with later pole edits"));
                 }
                 _ => {}
-            }
-            if let SymbolKind::Snapshot(core) = &sym.kind {
-                out.push(format!(
-                    "  frozen pos vectors: {} · neg vectors: {}",
-                    core.pos.len(),
-                    core.neg.len()
-                ));
             }
             let poles = self.engine.poles_for(arg);
             if poles.is_empty() {
@@ -5150,16 +4967,10 @@ impl Session {
             return Ok(out);
         }
         if let Some(lens) = self.engine.lens(arg) {
-            let n = lens.total_count().max(self.engine.data().len());
-            let scored = lens.scored_count();
             let mut out = vec![format!(
-                "{} {}  {}",
+                "{} {}",
                 p.cyan("lens"),
-                p.bold(&lens.name),
-                p.dim(&format!(
-                    "[{} · coverage {}/{}]",
-                    lens.model, scored, n
-                ))
+                p.bold(&lens.name)
             )];
             out.push(format!("  {} {}", p.dim("rubric:"), lens.rubric));
             if let Some(crystal) = self.engine.lens_crystal(arg) {
@@ -5298,42 +5109,23 @@ impl Session {
             lens_names.len()
         ))];
         for name in names {
-            if let Some(sym) = self.engine.symbol(&name) {
+            if self.engine.symbol(&name).is_some() {
                 let poles = self.engine.poles_for(&name);
                 let pos = poles.iter().filter(|p| p.polarity > 0).count();
                 let neg = poles.iter().filter(|p| p.polarity < 0).count();
-                let detail = sym
-                    .source
-                    .as_deref()
-                    .map(|s| {
-                        if let Some(rest) = s.strip_prefix("fn:") {
-                            rest.to_string()
-                        } else if s.starts_with("snap:") {
-                            "frozen snapshot".to_string()
-                        } else {
-                            s.to_string()
-                        }
-                    })
-                    .unwrap_or_else(|| "(bead poles only)".to_string());
                 out.push(format!(
-                    "  {} {} {}/{}  {}",
+                    "  {} {}/{}",
                     p.bold(&format!("{:<16}", name)),
-                    p.dim(&format!("{:<8}", sym.kind_label())),
                     p.green(&format!("+{}", pos)),
-                    p.red(&format!("-{}", neg)),
-                    truncate(&detail, 60)
+                    p.red(&format!("-{}", neg))
                 ));
             }
         }
         for name in lens_names {
             if let Some(lens) = self.engine.lens(&name) {
-                let scored = lens.scores.iter().filter(|s| !s.is_nan()).count();
                 out.push(format!(
-                    "  {} {} {} {}  {}",
+                    "  {}  {}",
                     p.bold(&format!("{:<16}", name)),
-                    p.dim(&format!("{:<8}", "lens")),
-                    p.cyan(&format!("{}/{}", scored, self.engine.data().len())),
-                    p.dim("scored"),
                     truncate(&lens.rubric, 60)
                 ));
             }
@@ -5437,10 +5229,9 @@ pub fn run_repl(mut engine: Engine) -> Result<()> {
     }));
     let banner = Paint { color };
     println!(
-        "{} — {} {} cartridge: {} bead(s) · {}",
+        "{} — {} cartridge: {} bead(s) · {}",
         banner.bold("glas"),
         banner.bold("Glasperlenspiel"),
-        banner.cyan(session.engine.law.name()),
         banner.cyan(&session.engine.data().len().to_string()),
         banner.dim(":help for moves")
     );

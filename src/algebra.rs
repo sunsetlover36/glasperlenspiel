@@ -47,24 +47,6 @@ pub const HORIZON_LIMIT: usize = 250;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LawMode {
     Glas,
-    Naive,
-}
-
-impl LawMode {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_lowercase().as_str() {
-            "glas" => Some(LawMode::Glas),
-            "naive" => Some(LawMode::Naive),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            LawMode::Glas => "glas",
-            LawMode::Naive => "naive",
-        }
-    }
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -1059,23 +1041,13 @@ pub fn score_external_vector(
     c: &Crystal,
     data: &CartridgeData,
     raw_vec: &[f32],
-    mode: LawMode,
+    _mode: LawMode,
 ) -> f32 {
     if raw_vec.is_empty() || data.dim == 0 || raw_vec.len() != data.dim {
         return 0.0;
     }
-    let value = match mode {
-        LawMode::Glas => {
-            let centered = center_and_normalize(raw_vec, &data.corpus_mean);
-            finite_score(score_core_noalloc(data, &centered, &c.core))
-        }
-        LawMode::Naive => {
-            let Some(cent) = crystal_centroid(&c.core) else {
-                return 0.0;
-            };
-            dot(raw_vec, &cent).max(0.0).clamp(0.0, 1.0)
-        }
-    };
+    let centered = center_and_normalize(raw_vec, &data.corpus_mean);
+    let value = finite_score(score_core_noalloc(data, &centered, &c.core));
     finite_score(apply_lens_outer_scale(c, value)).clamp(0.0, 1.0)
 }
 
@@ -1118,13 +1090,12 @@ pub fn score_crystal_mode(c: &Crystal, data: &CartridgeData, bead_id: usize, mod
 }
 
 /// Precomputed scorer for scanning many beads against the same crystal.
-/// Mirrors `score_crystal_mode`: override scores, lens outer scale, prepared
-/// centered scoring for `Glas`, and a precomputed centroid for `Naive`.
+/// Mirrors `score_crystal_mode`: override scores, lens outer scale, and
+/// prepared centered scoring.
 pub struct PreparedCrystalScorer<'a> {
     override_scores: Option<&'a [f32]>,
     outer_scale: Option<f32>,
     prepared: Option<PreparedCenteredCore>,
-    naive_centroid: Option<Vec<f32>>,
 }
 
 impl<'a> PreparedCrystalScorer<'a> {
@@ -1145,16 +1116,10 @@ impl<'a> PreparedCrystalScorer<'a> {
         } else {
             None
         };
-        let naive_centroid = if override_scores.is_none() && mode == LawMode::Naive {
-            crystal_centroid(&c.core)
-        } else {
-            None
-        };
         Self {
             override_scores,
             outer_scale,
             prepared,
-            naive_centroid,
         }
     }
 
@@ -1162,14 +1127,10 @@ impl<'a> PreparedCrystalScorer<'a> {
     pub fn score(&self, data: &CartridgeData, bead_id: usize) -> f32 {
         let raw = if let Some(ov) = self.override_scores {
             raw_override_probability(ov, bead_id)
+        } else if let Some(p) = &self.prepared {
+            p.score(data.centered_vector(bead_id))
         } else {
-            match &self.prepared {
-                Some(p) => p.score(data.centered_vector(bead_id)),
-                None => match &self.naive_centroid {
-                    Some(cen) => dot(data.vector(bead_id), cen).max(0.0),
-                    None => 0.0,
-                },
-            }
+            0.0
         };
         match self.outer_scale {
             Some(f) => raw * f,
@@ -1602,10 +1563,6 @@ fn score_crystal_prepared_all_raw(
             Some(p) => p.score(data.centered_vector(bead_id)),
             None => score_bead_centered(data, bead_id, &c.core),
         },
-        LawMode::Naive => match crystal_centroid(&c.core) {
-            Some(cen) => dot(data.vector(bead_id), &cen).max(0.0),
-            None => 0.0,
-        },
     }
 }
 
@@ -1638,10 +1595,6 @@ fn score_crystal_prepared_lens_raw(
         LawMode::Glas => match prepared {
             Some(p) => p.score(data.centered_vector(bead_id)),
             None => score_bead_centered(data, bead_id, &c.core),
-        },
-        LawMode::Naive => match crystal_centroid(&c.core) {
-            Some(cen) => dot(data.vector(bead_id), &cen).max(0.0),
-            None => 0.0,
         },
     }
 }
@@ -1727,11 +1680,6 @@ fn materialize_with_floor_inner(
     floor: f32,
     allow_single: bool,
 ) -> Crystal {
-    let naive_centroid = if mode == LawMode::Naive && override_scores.is_none() {
-        crystal_centroid(core)
-    } else {
-        None
-    };
     let prepared = if mode == LawMode::Glas && override_scores.is_none() {
         Some(PreparedCenteredCore::new(core, &data.corpus_mean))
     } else {
@@ -1755,11 +1703,6 @@ fn materialize_with_floor_inner(
                 raw * core.outer_scale
             } else {
                 raw
-            }
-        } else if mode == LawMode::Naive {
-            match &naive_centroid {
-                Some(c) => dot(data.vector(i), c).max(0.0),
-                None => 0.0,
             }
         } else if let Some(p) = &prepared {
             p.score(data.centered_vector(i))
@@ -1976,64 +1919,6 @@ pub fn bead_crystal(data: &CartridgeData, bead_id: usize, mode: LawMode) -> Crys
     materialize_core(data, &bead_candle_core(data, bead_id), mode)
 }
 
-fn naive_combine(
-    data: &CartridgeData,
-    a: &Crystal,
-    b: &Crystal,
-    op: BinOpNaive,
-) -> Crystal {
-    let ca = crystal_centroid(&a.core);
-    let cb = crystal_centroid(&b.core);
-    let result = match op {
-        BinOpNaive::Add => match (ca, cb) {
-            (Some(x), Some(y)) => {
-                let s: Vec<f32> = x.iter().zip(y.iter()).map(|(u, v)| u + v).collect();
-                normalize(&s)
-            }
-            (Some(x), None) | (None, Some(x)) => x,
-            (None, None) => return empty_crystal(data, LawMode::Naive),
-        },
-        BinOpNaive::Sub => match (ca, cb) {
-            (Some(x), Some(y)) => {
-                let s: Vec<f32> = x.iter().zip(y.iter()).map(|(u, v)| u - v).collect();
-                normalize(&s)
-            }
-            (Some(x), None) => x,
-            _ => return empty_crystal(data, LawMode::Naive),
-        },
-        BinOpNaive::And => match (ca, cb) {
-            (Some(x), Some(y)) => {
-                if dot(&x, &y) < TAU_MIN {
-                    return empty_crystal(data, LawMode::Naive);
-                }
-                let s: Vec<f32> = x.iter().zip(y.iter()).map(|(u, v)| u + v).collect();
-                normalize(&s)
-            }
-            _ => return empty_crystal(data, LawMode::Naive),
-        },
-    };
-    let mut core = CrystalCore::default();
-    core.pos.push(WeightedVec {
-        vec: result,
-        weight: 1.0,
-        doc_key: None,
-    });
-    core.excluded_docs = a
-        .core
-        .excluded_docs
-        .union(&b.core.excluded_docs)
-        .cloned()
-        .collect();
-    core.year = intersect_year(a.core.year, b.core.year);
-    materialize_core(data, &core, LawMode::Naive)
-}
-
-enum BinOpNaive {
-    Add,
-    Sub,
-    And,
-}
-
 /// Balanced addition in `LawMode::Glas`.
 ///
 /// Each operand is source-balanced internally, then combined with
@@ -2043,9 +1928,6 @@ enum BinOpNaive {
 /// `2 * A + B` differs from `A + 2 * B`. Nested sums compose as a binary tree:
 /// `(A + B) + C` gives the `A + B` group and `C` equal initial influence.
 pub fn add(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -> Crystal {
-    if mode == LawMode::Naive {
-        return naive_combine(data, a, b, BinOpNaive::Add);
-    }
     let mut core = CrystalCore::default();
     // Merged provenance view for downstream filters, subtraction and aliases.
     core.pos.extend(a.core.pos.iter().cloned());
@@ -2191,9 +2073,6 @@ fn centered_source_basis(core: &CrystalCore, mean: &[f32], max: usize) -> Vec<Ve
 }
 
 pub fn subtract(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -> Crystal {
-    if mode == LawMode::Naive {
-        return naive_combine(data, a, b, BinOpNaive::Sub);
-    }
     let mean = &data.corpus_mean;
     // Reject B in centered space across every distinct source in B, not only
     // the first six chunks in insertion order.
@@ -2239,9 +2118,6 @@ pub fn subtract(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -
 }
 
 pub fn harmonic(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -> Crystal {
-    if mode == LawMode::Naive {
-        return naive_combine(data, a, b, BinOpNaive::And);
-    }
     let n = data.len();
     let mut scores = vec![0.0f32; n];
     let mut excluded = a
@@ -2354,7 +2230,7 @@ struct CachedHorizon {
     /// per-candidate `exclude_docs` are filtered when the horizon is built.
     ranked: Vec<(f32, usize)>,
     /// `score_crystal_centered_mode(b, data, id, mode, Some(prep_b))` for
-    /// every bead (empty in `LawMode::Naive`, where the loop uses a centroid).
+    /// every bead.
     inner: Vec<f32>,
 }
 
@@ -2473,13 +2349,8 @@ fn hc_core(h: &mut u64, core: &CrystalCore) {
 
 fn crystal_cache_fingerprint(b: &Crystal, mode: LawMode) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    hc_fold(
-        &mut h,
-        match mode {
-            LawMode::Glas => 1,
-            LawMode::Naive => 2,
-        },
-    );
+    let _ = mode;
+    hc_fold(&mut h, 1);
     hc_core(&mut h, &b.core);
     hc_fold(&mut h, b.from_lens as u64);
     match &b.override_scores {
@@ -2504,11 +2375,6 @@ fn build_cached_horizon(data: &CartridgeData, b: &Crystal, mode: LawMode) -> Cac
     } else {
         None
     };
-    let centroid = if mode == LawMode::Naive {
-        crystal_centroid(&b.core)
-    } else {
-        None
-    };
     let mut ranked: Vec<(f32, usize)> = Vec::with_capacity(n);
     let mut inner: Vec<f32> = if mode == LawMode::Glas {
         vec![0.0; n]
@@ -2524,10 +2390,6 @@ fn build_cached_horizon(data: &CartridgeData, b: &Crystal, mode: LawMode) -> Cac
                 .as_ref()
                 .map(|p| p.score(data.centered_vector(i)))
                 .unwrap_or_else(|| score_bead_centered(data, i, &b.core)),
-            LawMode::Naive => centroid
-                .as_ref()
-                .map(|cen| dot(data.vector(i), cen).max(0.0))
-                .unwrap_or(0.0),
         };
         let rank_raw = match &b.override_scores {
             Some(ov) => raw_override_probability(ov, i),
@@ -2796,40 +2658,24 @@ pub fn shuffle_crystal_with_cache(
         None
     };
 
-    match mode {
-        LawMode::Naive => {
-            let a_cent = match crystal_centroid(&a.core) {
-                Some(c) => c,
-                None => return empty_crystal(data, mode),
-            };
-            for i in horizon {
-                let bead = &data.beads[i];
-                if exclude.contains(&bead.doc_key) {
-                    continue;
-                }
-                scores[i] = dot(data.vector(i), &a_cent).max(0.0);
+    {
+        let prep_a = PreparedCenteredCore::new(&a.core, &data.corpus_mean);
+        for i in horizon {
+            let bead = &data.beads[i];
+            if exclude.contains(&bead.doc_key) {
+                continue;
             }
-            top_core_pos_from_scores(data, &scores, &mut core, 6);
-        }
-        LawMode::Glas => {
-            let prep_a = PreparedCenteredCore::new(&a.core, &data.corpus_mean);
-            for i in horizon {
-                let bead = &data.beads[i];
-                if exclude.contains(&bead.doc_key) {
-                    continue;
-                }
-                let rb = match &cached {
-                    Some(c) => c.inner[i],
-                    None => score_crystal_centered_mode(b, data, i, mode, prep_b.as_ref()),
-                }
-                .max(0.0);
-                let ra = score_crystal_centered_mode(a, data, i, mode, Some(&prep_a)).max(0.0);
-                if rb > TAU_MIN && ra > TAU_MIN {
-                    scores[i] = 2.0 * ra * rb / (ra + rb);
-                }
+            let rb = match &cached {
+                Some(c) => c.inner[i],
+                None => score_crystal_centered_mode(b, data, i, mode, prep_b.as_ref()),
             }
-            top_core_pos_from_scores(data, &scores, &mut core, 6);
+            .max(0.0);
+            let ra = score_crystal_centered_mode(a, data, i, mode, Some(&prep_a)).max(0.0);
+            if rb > TAU_MIN && ra > TAU_MIN {
+                scores[i] = 2.0 * ra * rb / (ra + rb);
+            }
         }
+        top_core_pos_from_scores(data, &scores, &mut core, 6);
     }
     core.neg.extend(a.core.neg.iter().cloned());
     core.neg.extend(b.core.neg.iter().cloned());
@@ -2857,31 +2703,6 @@ pub fn shuffle_rotor(
     let mut core = CrystalCore::default();
     core.excluded_docs = exclude.clone();
     core.year = c.core.year;
-
-    if mode == LawMode::Naive {
-        let ca = match crystal_centroid(&c.core) {
-            Some(v) => v,
-            None => return empty_crystal(data, mode),
-        };
-        let aa = match crystal_centroid(&rotor.from.core) {
-            Some(v) => v,
-            None => return empty_crystal(data, mode),
-        };
-        let bb = match crystal_centroid(&rotor.to.core) {
-            Some(v) => v,
-            None => return empty_crystal(data, mode),
-        };
-        let mut combo = vec![0.0f32; ca.len()];
-        for i in 0..ca.len() {
-            combo[i] = bb[i] - aa[i] + ca[i];
-        }
-        core.pos.push(WeightedVec {
-            vec: normalize(&combo),
-            weight: 1.0,
-            doc_key: None,
-        });
-        return materialize_core(data, &core, mode);
-    }
 
     let a_hat = match centered_pos_centroid(data, &rotor.from.core) {
         Some(v) => v,
@@ -3142,7 +2963,6 @@ pub fn shuffle_unknown(data: &CartridgeData, a: &Crystal, mode: LawMode) -> Crys
                         Some(p) => p.score(data.centered_vector(i)),
                         None => score_bead_centered(data, i, &secondary),
                     },
-                    LawMode::Naive => scorer.score(data, i),
                 }
             }
         })

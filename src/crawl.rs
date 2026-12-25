@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -275,8 +274,6 @@ pub struct CrawlOptions {
     pub focus: Option<String>,
     pub steer: Option<SteerTarget>,
     pub cache_dir: Option<PathBuf>,
-    pub quiet: bool,
-    pub verbose: bool,
 }
 
 impl CrawlOptions {
@@ -781,10 +778,7 @@ pub fn crawl_urls_with_fetcher(
 
     let cache = CrawlCache::open(&opts.cache_path())?;
     let existing = ExistingIndex::load(opts.cartridge.as_deref())?;
-    let progress_enabled = !opts.quiet
-        && io::stderr().is_terminal()
-        && env::var("TERM").map(|t| t != "dumb").unwrap_or(true);
-    let progress = CrawlProgress::new(progress_enabled);
+    let progress = CrawlProgress::new(false);
     progress.set(format!("crawl starting · {}", compact_url_for_progress(&seed)));
 
     let mut rejected: Vec<RejectedItem> = Vec::new();
@@ -797,7 +791,6 @@ pub fn crawl_urls_with_fetcher(
     let mut jev_cache_hits = 0usize;
     let mut jev_fetched = 0usize;
     let mut jev_checked = 0usize;
-    let mut focus_checked = 0usize;
     let mut steer_scores_by_url: HashMap<String, f32> = HashMap::new();
 
     for seed in &seeds {
@@ -892,7 +885,7 @@ pub fn crawl_urls_with_fetcher(
         pages_fetched += 1;
         let needs_anchor_refresh =
             wikipedia_article_url(&url).is_some() && wave_depth < opts.depth;
-        let (page, cached) = {
+        let (page, _cached) = {
             let cached_page = cache.get_http(&url)?;
             match cached_page {
                 Some(p) if !(needs_anchor_refresh && p.extra_anchors.is_empty()) => (p, true),
@@ -916,16 +909,6 @@ pub fn crawl_urls_with_fetcher(
                 }
             }
         };
-        if opts.verbose {
-            progress.clear_line();
-            eprintln!(
-                "[crawling {}/{}] {}{}",
-                pages_fetched,
-                opts.max_pages,
-                url,
-                if cached { " (cached)" } else { "" }
-            );
-        }
         progress.set(format!(
             "crawl {}/{} · kept {} · rej {} · jev {} · {}",
             pages_fetched,
@@ -1049,13 +1032,6 @@ pub fn crawl_urls_with_fetcher(
                 jev_fetched += 1;
                 prob
             };
-            if opts.verbose {
-                progress.clear_line();
-                eprintln!(
-                    "[jev gate {}] {} -> {:.3}",
-                    jev_checked, source_url, score
-                );
-            }
             progress.set(format!(
                 "crawl {}/{} · kept {} · rej {} · jev {}/{} -> {:.2} · {}",
                 pages_fetched,
@@ -1178,15 +1154,6 @@ pub fn crawl_urls_with_fetcher(
                     for (score, cand) in &scored {
                         steer_scores_by_url.insert(cand.target_url.clone(), *score);
                     }
-                    let top_trace: Vec<String> = scored
-                        .iter()
-                        .take(5)
-                        .map(|(score, cand)| format!("{} ({:.2})", steer_trace_label(cand), score))
-                        .collect();
-                    if opts.verbose {
-                        progress.clear_line();
-                        eprintln!("[steer] top links: {}", top_trace.join(", "));
-                    }
                     candidates = scored.into_iter().take(free).map(|(_, c)| c).collect();
                 } else if let Some(focus) = opts.focus.as_deref() {
                     if candidates.len() > free {
@@ -1198,8 +1165,7 @@ pub fn crawl_urls_with_fetcher(
                         }
                         let mut scored: Vec<(f32, AnchorCandidate)> =
                             Vec::with_capacity(candidates.len());
-                        for (idx, cand) in candidates.into_iter().enumerate() {
-                            focus_checked += 1;
+                        for cand in candidates.into_iter() {
                             let key = format!("focus:{}", cand.target_url);
                             let score = if let Some(s) = cache.get_jev(&model, rubric, &key)? {
                                 jev_cache_hits += 1;
@@ -1218,16 +1184,6 @@ pub fn crawl_urls_with_fetcher(
                                 jev_fetched += 1;
                                 prob
                             };
-                            if opts.verbose {
-                                progress.clear_line();
-                                eprintln!(
-                                    "[jev focus {}/{}] {} -> {:.3}",
-                                    idx + 1,
-                                    focus_checked,
-                                    cand.target_url,
-                                    score
-                                );
-                            }
                             if score >= opts.min_score {
                                 scored.push((score, cand));
                             }
@@ -1367,14 +1323,6 @@ pub fn crawl_urls_with_fetcher(
         top_docs,
     };
     drop(progress);
-    eprintln!(
-        "✓ crawl: {} page(s) · {} doc(s) / {} chunk(s) · {} rejected · {} link(s)",
-        summary.pages_fetched,
-        summary.kept_docs,
-        summary.kept_chunks,
-        summary.rejected,
-        summary.links_resolved,
-    );
     Ok(summary)
 }
 

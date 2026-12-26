@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +12,223 @@ use rusqlite::{params, Connection};
 use crate::algebra::{dot, normalize};
 use crate::{GlasError, Result};
 
+struct MmapFile {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+impl std::fmt::Debug for MmapFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapFile").field("len", &self.len).finish()
+    }
+}
+
+impl MmapFile {
+    fn from_file(file: &fs::File, len: usize) -> Result<Self> {
+        if len == 0 {
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(GlasError::msg(format!(
+                    "failed to mmap vectors.f16: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(Self { ptr, len })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Err(GlasError::msg(
+                "vectors.f16 mmap is only supported on Unix targets",
+            ))
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        }
+    }
+}
+
+impl Drop for MmapFile {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+unsafe impl Send for MmapFile {}
+unsafe impl Sync for MmapFile {}
+
+#[derive(Clone, Debug)]
+struct RawVectorStore {
+    dim: usize,
+    disk_len: usize,
+    mmap: Option<Arc<MmapFile>>,
+    fallback: Vec<f32>,
+}
+
+impl RawVectorStore {
+    fn empty(dim: usize) -> Self {
+        Self {
+            dim,
+            disk_len: 0,
+            mmap: None,
+            fallback: Vec::new(),
+        }
+    }
+
+    fn from_mmap(dim: usize, disk_len: usize, mmap: Option<Arc<MmapFile>>) -> Self {
+        Self {
+            dim,
+            disk_len,
+            mmap,
+            fallback: Vec::new(),
+        }
+    }
+
+    fn push_normalized(&mut self, v: &[f32]) {
+        debug_assert_eq!(v.len(), self.dim);
+        self.fallback.extend_from_slice(v);
+    }
+
+    #[inline]
+    fn disk_bytes(&self, id: usize) -> &[u8] {
+        let start = id * self.dim * 2;
+        let end = start + self.dim * 2;
+        &self.mmap.as_ref().expect("disk mapping").bytes()[start..end]
+    }
+
+    #[inline]
+    fn f16_at(bytes: &[u8], off: usize) -> f32 {
+        f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32()
+    }
+
+    #[inline]
+    fn disk_norm(&self, bytes: &[u8]) -> f32 {
+        let mut s = 0.0f32;
+        for d in 0..self.dim {
+            let x = Self::f16_at(bytes, d * 2);
+            s += x * x;
+        }
+        s.max(0.0).sqrt()
+    }
+
+    fn raw_vector_into(&self, id: usize, out: &mut Vec<f32>) {
+        out.clear();
+        if self.dim == 0 {
+            return;
+        }
+        if id < self.disk_len {
+            let bytes = self.disk_bytes(id);
+            let n = self.disk_norm(bytes);
+            out.reserve(self.dim);
+            if n > 1e-12 {
+                for d in 0..self.dim {
+                    out.push(Self::f16_at(bytes, d * 2) / n);
+                }
+            } else {
+                out.resize(self.dim, 0.0);
+            }
+        } else {
+            let start = (id - self.disk_len) * self.dim;
+            out.extend_from_slice(&self.fallback[start..start + self.dim]);
+        }
+    }
+
+    fn raw_vector(&self, id: usize) -> Cow<'_, [f32]> {
+        if id < self.disk_len {
+            let mut out = Vec::with_capacity(self.dim);
+            self.raw_vector_into(id, &mut out);
+            Cow::Owned(out)
+        } else {
+            let start = (id - self.disk_len) * self.dim;
+            Cow::Borrowed(&self.fallback[start..start + self.dim])
+        }
+    }
+
+    fn dot_raw(&self, id: usize, rhs: &[f32]) -> f32 {
+        if self.dim == 0 {
+            return 0.0;
+        }
+        let upto = self.dim.min(rhs.len());
+        if id < self.disk_len {
+            let bytes = self.disk_bytes(id);
+            let n = self.disk_norm(bytes);
+            if !(n > 1e-12) {
+                return 0.0;
+            }
+            let mut s = 0.0f32;
+            for d in 0..upto {
+                s += (Self::f16_at(bytes, d * 2) / n) * rhs[d];
+            }
+            s
+        } else {
+            let start = (id - self.disk_len) * self.dim;
+            let mut s = 0.0f32;
+            for d in 0..upto {
+                s += self.fallback[start + d] * rhs[d];
+            }
+            s
+        }
+    }
+
+    fn dot_raw_pair(&self, a: usize, b: usize) -> f32 {
+        if self.dim == 0 {
+            return 0.0;
+        }
+        let a_disk = a < self.disk_len;
+        let b_disk = b < self.disk_len;
+        let bytes_a = if a_disk { Some(self.disk_bytes(a)) } else { None };
+        let bytes_b = if b_disk { Some(self.disk_bytes(b)) } else { None };
+        let norm_a = bytes_a.map(|bytes| self.disk_norm(bytes));
+        let norm_b = bytes_b.map(|bytes| self.disk_norm(bytes));
+        if norm_a.map(|n| !(n > 1e-12)).unwrap_or(false)
+            || norm_b.map(|n| !(n > 1e-12)).unwrap_or(false)
+        {
+            return 0.0;
+        }
+        let start_a = if a_disk { 0 } else { (a - self.disk_len) * self.dim };
+        let start_b = if b_disk { 0 } else { (b - self.disk_len) * self.dim };
+        let mut s = 0.0f32;
+        for d in 0..self.dim {
+            let va = match bytes_a {
+                Some(bytes) => Self::f16_at(bytes, d * 2) / norm_a.unwrap_or(1.0),
+                None => self.fallback[start_a + d],
+            };
+            let vb = match bytes_b {
+                Some(bytes) => Self::f16_at(bytes, d * 2) / norm_b.unwrap_or(1.0),
+                None => self.fallback[start_b + d],
+            };
+            s += va * vb;
+        }
+        s
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Bead {
     pub id: usize,
@@ -19,7 +238,6 @@ pub struct Bead {
     pub year: Option<i32>,
     pub source_url: String,
     pub snippet: String,
-    pub full_text: String,
     pub model: String,
     pub dim: usize,
 }
@@ -72,7 +290,7 @@ pub struct DocCentroid {
 pub struct CartridgeData {
     pub dim: usize,
     pub beads: Vec<Bead>,
-    pub vectors: Vec<f32>,
+    raw_vectors: RawVectorStore,
     pub centroids: HashMap<String, DocCentroid>,
     pub centroid_order: Vec<String>,
     pub outgoing: HashMap<usize, Vec<Link>>,
@@ -80,6 +298,7 @@ pub struct CartridgeData {
     pub corpus_mean: Vec<f32>,
     pub centered_vectors: Vec<f32>,
     pub model: String,
+    transient_full_text: HashMap<usize, String>,
 }
 
 impl CartridgeData {
@@ -91,9 +310,29 @@ impl CartridgeData {
         self.beads.is_empty()
     }
 
-    pub fn vector(&self, id: usize) -> &[f32] {
-        let d = self.dim;
-        &self.vectors[id * d..(id + 1) * d]
+    pub fn raw_vector(&self, id: usize) -> Cow<'_, [f32]> {
+        assert!(id < self.beads.len(), "bead id {} out of range", id);
+        self.raw_vectors.raw_vector(id)
+    }
+
+    pub fn raw_vector_into(&self, id: usize, out: &mut Vec<f32>) {
+        assert!(id < self.beads.len(), "bead id {} out of range", id);
+        self.raw_vectors.raw_vector_into(id, out);
+    }
+
+    pub fn dot_raw(&self, id: usize, rhs: &[f32]) -> f32 {
+        assert!(id < self.beads.len(), "bead id {} out of range", id);
+        self.raw_vectors.dot_raw(id, rhs)
+    }
+
+    pub fn dot_raw_pair(&self, a: usize, b: usize) -> f32 {
+        assert!(a < self.beads.len(), "bead id {} out of range", a);
+        assert!(b < self.beads.len(), "bead id {} out of range", b);
+        self.raw_vectors.dot_raw_pair(a, b)
+    }
+
+    pub fn transient_full_text(&self, id: usize) -> Option<&str> {
+        self.transient_full_text.get(&id).map(String::as_str)
     }
 
     pub fn centered_vector(&self, id: usize) -> &[f32] {
@@ -208,22 +447,31 @@ impl CartridgeData {
             )));
         }
         let id = self.beads.len();
-        let vector = normalize(&item.vector);
-        let doc_key = item.doc_key.clone();
-        let model = item.model.clone();
+        let NewBead {
+            doc_key,
+            title,
+            section,
+            year,
+            source_url,
+            snippet,
+            full_text,
+            model,
+            vector: item_vector,
+        } = item;
+        let vector = normalize(&item_vector);
         self.beads.push(Bead {
             id,
             doc_key: doc_key.clone(),
-            title: item.title,
-            section: item.section,
-            year: item.year,
-            source_url: item.source_url,
-            snippet: item.snippet,
-            full_text: item.full_text,
-            model: item.model,
+            title,
+            section,
+            year,
+            source_url,
+            snippet,
+            model: model.clone(),
             dim: self.dim,
         });
-        self.vectors.extend_from_slice(&vector);
+        self.raw_vectors.push_normalized(&vector);
+        self.transient_full_text.insert(id, full_text);
         if self.model.is_empty() {
             self.model = model;
         }
@@ -239,11 +487,12 @@ impl CartridgeData {
             self.centroid_order.push(doc_key.clone());
         }
         entry.bead_ids.push(id);
+        let mut buf = Vec::with_capacity(self.dim);
         let mut sum = vec![0.0f32; self.dim];
         for bid in &entry.bead_ids {
-            let v = &self.vectors[*bid * self.dim..(*bid + 1) * self.dim];
+            self.raw_vectors.raw_vector_into(*bid, &mut buf);
             for d in 0..self.dim {
-                sum[d] += v[d];
+                sum[d] += buf[d];
             }
         }
         entry.vector = normalize(&sum);
@@ -252,9 +501,9 @@ impl CartridgeData {
         let inv = 1.0 / n as f32;
         let mut mean = vec![0.0f32; self.dim];
         for i in 0..n {
-            let v = &self.vectors[i * self.dim..(i + 1) * self.dim];
+            self.raw_vectors.raw_vector_into(i, &mut buf);
             for d in 0..self.dim {
-                mean[d] += v[d];
+                mean[d] += buf[d];
             }
         }
         for x in mean.iter_mut() {
@@ -262,10 +511,10 @@ impl CartridgeData {
         }
         let mut centered = Vec::with_capacity(n * self.dim);
         for i in 0..n {
-            let v = &self.vectors[i * self.dim..(i + 1) * self.dim];
+            self.raw_vectors.raw_vector_into(i, &mut buf);
             let mut c = vec![0.0f32; self.dim];
             for d in 0..self.dim {
-                c[d] = v[d] - mean[d];
+                c[d] = buf[d] - mean[d];
             }
             centered.extend_from_slice(&normalize(&c));
         }
@@ -417,7 +666,7 @@ impl Cartridge {
         let mut beads = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id, doc_key, title, section, year, source_url, snippet, full_text, model, dim FROM beads ORDER BY id",
+                "SELECT id, doc_key, title, section, year, source_url, snippet, model, dim FROM beads ORDER BY id",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(Bead {
@@ -428,9 +677,8 @@ impl Cartridge {
                     year: r.get::<_, Option<i64>>(4)?.map(|v| v as i32),
                     source_url: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     snippet: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                    full_text: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                    model: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
-                    dim: r.get::<_, Option<i64>>(9)?.unwrap_or(0) as usize,
+                    model: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    dim: r.get::<_, Option<i64>>(8)?.unwrap_or(0) as usize,
                 })
             })?;
             for row in rows {
@@ -447,36 +695,43 @@ impl Cartridge {
         }
         let n = beads.len();
         let dim = if n > 0 { beads[0].dim } else { 0 };
-        let mut vectors = Vec::with_capacity(n * dim);
-        if n > 0 && dim > 0 {
-            let raw = fs::read(dir.join("vectors.f16")).map_err(|e| {
+        let raw_vectors = if n > 0 && dim > 0 {
+            let vec_path = dir.join("vectors.f16");
+            let file = fs::File::open(&vec_path).map_err(|e| {
                 GlasError::msg(format!(
                     "failed to read {}: {}",
-                    dir.join("vectors.f16").display(),
+                    vec_path.display(),
                     e
                 ))
             })?;
-            if raw.len() != n * dim * 2 {
+            let actual = file
+                .metadata()
+                .map_err(|e| {
+                    GlasError::msg(format!(
+                        "failed to read {}: {}",
+                        vec_path.display(),
+                        e
+                    ))
+                })?
+                .len() as usize;
+            if actual != n * dim * 2 {
                 return Err(GlasError::msg(format!(
                     "vectors.f16 has {} bytes, expected {} ({} beads × {} dims × 2)",
-                    raw.len(),
+                    actual,
                     n * dim * 2,
                     n,
                     dim
                 )));
             }
-            for i in 0..n {
-                let start = i * dim * 2;
-                let mut v = Vec::with_capacity(dim);
-                for d in 0..dim {
-                    let off = start + d * 2;
-                    let val = f16::from_le_bytes([raw[off], raw[off + 1]]).to_f32();
-                    v.push(val);
-                }
-                let v = normalize(&v);
-                vectors.extend_from_slice(&v);
-            }
-        }
+            let mmap = if actual > 0 {
+                Some(Arc::new(MmapFile::from_file(&file, actual)?))
+            } else {
+                None
+            };
+            RawVectorStore::from_mmap(dim, n, mmap)
+        } else {
+            RawVectorStore::empty(dim)
+        };
 
         let mut links = Vec::new();
         {
@@ -502,29 +757,27 @@ impl Cartridge {
             }
         }
 
-        // Corpus mean.
+        // Corpus mean and per-doc centroids, streamed from vectors.f16.
         let mut mean = vec![0.0f32; dim];
-        if n > 0 && dim > 0 {
-            for i in 0..n {
-                for d in 0..dim {
-                    mean[d] += vectors[i * dim + d];
-                }
-            }
-            for x in mean.iter_mut() {
-                *x /= n as f32;
-            }
-        }
-
-        // Per-doc centroids.
         let mut acc: BTreeMap<String, (Vec<f32>, Vec<usize>)> = BTreeMap::new();
+        let mut buf = Vec::with_capacity(dim);
         for b in &beads {
+            raw_vectors.raw_vector_into(b.id, &mut buf);
+            for d in 0..dim {
+                mean[d] += buf[d];
+            }
             let entry = acc
                 .entry(b.doc_key.clone())
                 .or_insert_with(|| (vec![0.0f32; dim], Vec::new()));
             for d in 0..dim {
-                entry.0[d] += vectors[b.id * dim + d];
+                entry.0[d] += buf[d];
             }
             entry.1.push(b.id);
+        }
+        if n > 0 && dim > 0 {
+            for x in mean.iter_mut() {
+                *x /= n as f32;
+            }
         }
         let mut centroids = HashMap::new();
         let mut centroid_order = Vec::with_capacity(acc.len());
@@ -544,9 +797,10 @@ impl Cartridge {
         // Centered vectors (relative to the global corpus mean).
         let mut centered_vectors = Vec::with_capacity(n * dim);
         for i in 0..n {
+            raw_vectors.raw_vector_into(i, &mut buf);
             let mut c = vec![0.0f32; dim];
             for d in 0..dim {
-                c[d] = vectors[i * dim + d] - mean[d];
+                c[d] = buf[d] - mean[d];
             }
             centered_vectors.extend_from_slice(&normalize(&c));
         }
@@ -559,7 +813,7 @@ impl Cartridge {
         let data = Arc::new(CartridgeData {
             dim,
             beads,
-            vectors,
+            raw_vectors,
             centroids,
             centroid_order,
             outgoing,
@@ -567,6 +821,7 @@ impl Cartridge {
             corpus_mean: mean,
             centered_vectors,
             model,
+            transient_full_text: HashMap::new(),
         });
 
         Ok(Cartridge {
@@ -633,14 +888,17 @@ impl Cartridge {
         }
         drop(conn);
 
-        let mut raw = Vec::with_capacity(n * dim * 2);
-        for item in items {
-            let v = normalize(&item.vector);
-            for x in &v {
-                raw.extend_from_slice(&f16::from_f32(*x).to_le_bytes());
+        {
+            let file = fs::File::create(&vec_path)?;
+            let mut writer = BufWriter::new(file);
+            for item in items {
+                let v = normalize(&item.vector);
+                for x in &v {
+                    writer.write_all(&f16::from_f32(*x).to_le_bytes())?;
+                }
             }
+            writer.flush()?;
         }
-        fs::write(&vec_path, raw)?;
         Cartridge::open(dir)
     }
 
@@ -696,22 +954,77 @@ impl Cartridge {
         }
         drop(conn);
 
-        // Append normalized f16 little-endian vectors.
-        let existing = fs::read(self.dir.join("vectors.f16")).unwrap_or_default();
-        let mut raw = existing;
+        // Append normalized f16 little-endian vectors without truncating or
+        // rewriting the existing file (old read-only mappings stay valid).
+        let vec_path = self.dir.join("vectors.f16");
+        let expected_bytes = base * dim * 2;
+        let existing_len = match fs::metadata(&vec_path) {
+            Ok(meta) => meta.len() as usize,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && base == 0 => 0,
+            Err(e) => {
+                return Err(GlasError::msg(format!(
+                    "failed to read {}: {}",
+                    vec_path.display(),
+                    e
+                )))
+            }
+        };
+        if existing_len != expected_bytes {
+            return Err(GlasError::msg(format!(
+                "vectors.f16 has {} bytes, expected {} before append ({} beads × {} dims × 2)",
+                existing_len, expected_bytes, base, dim
+            )));
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&vec_path)?;
+        let mut buf = Vec::with_capacity(dim * 2);
         for item in items {
             let v = normalize(&item.vector);
+            buf.clear();
             for x in &v {
-                raw.extend_from_slice(&f16::from_f32(*x).to_le_bytes());
+                buf.extend_from_slice(&f16::from_f32(*x).to_le_bytes());
             }
+            file.write_all(&buf)?;
         }
-        fs::write(self.dir.join("vectors.f16"), raw)?;
-        let _ = (base, n);
+        file.flush()?;
+        let _ = n;
         Ok(())
     }
 
     pub fn reload(&self) -> Result<Self> {
         Cartridge::open(&self.dir)
+    }
+
+    pub fn bead_full_text(&self, id: usize) -> Result<String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GlasError::msg("cartridge connection lock poisoned"))?;
+        let text: Option<String> = conn.query_row(
+            "SELECT full_text FROM beads WHERE id = ?1",
+            params![id as i64],
+            |r| r.get(0),
+        )?;
+        Ok(text.unwrap_or_default())
+    }
+
+    pub fn bead_full_texts(&self, ids: &[usize]) -> Result<Vec<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GlasError::msg("cartridge connection lock poisoned"))?;
+        let mut stmt = conn.prepare("SELECT full_text FROM beads WHERE id = ?1")?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let text: Option<String> = stmt.query_row(
+                params![*id as i64],
+                |r| r.get(0),
+            )?;
+            out.push(text.unwrap_or_default());
+        }
+        Ok(out)
     }
 
     // ---------- symbols / poles ----------
@@ -1011,9 +1324,9 @@ impl Cartridge {
                     year: b.year,
                     source_url: b.source_url.clone(),
                     snippet: b.snippet.clone(),
-                    full_text: b.full_text.clone(),
+                    full_text: self.bead_full_text(id)?,
                     model: b.model.clone(),
-                    vector: self.data.vector(id).to_vec(),
+                    vector: self.data.raw_vector(id).into_owned(),
                 },
             });
         }
@@ -1158,6 +1471,33 @@ impl Cartridge {
     }
 }
 
+fn replace_file_atomically(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().unwrap_or(Path::new("."));
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{}.restore-{}-{}",
+        name,
+        std::process::id(),
+        stamp
+    ));
+    if let Err(e) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn recover_interrupted_switch(dir: &Path) {
     let marker = dir.join(".seed_switch");
     if !marker.exists() {
@@ -1168,9 +1508,9 @@ fn recover_interrupted_switch(dir: &Path) {
         let backup_meta = backup.join("meta.sqlite");
         let backup_vec = backup.join("vectors.f16");
         if backup_meta.exists() {
-            let _ = fs::copy(&backup_meta, dir.join("meta.sqlite"));
+            let _ = replace_file_atomically(&backup_meta, &dir.join("meta.sqlite"));
             if backup_vec.exists() {
-                let _ = fs::copy(&backup_vec, dir.join("vectors.f16"));
+                let _ = replace_file_atomically(&backup_vec, &dir.join("vectors.f16"));
             }
         }
     }
@@ -1288,13 +1628,14 @@ fn validate_personal_snapshot(
         })?;
         let got = check.data.bead(new_id);
         let exp = &pb.bead;
+        let got_full_text = check.bead_full_text(new_id)?;
         if got.doc_key != exp.doc_key
             || got.title != exp.title
             || got.section != exp.section
             || got.year != exp.year
             || got.source_url != exp.source_url
             || got.snippet != exp.snippet
-            || got.full_text != exp.full_text
+            || got_full_text != exp.full_text
             || got.model != exp.model
             || got.dim != exp.vector.len()
         {
@@ -1303,8 +1644,8 @@ fn validate_personal_snapshot(
                 pb.old_id
             )));
         }
-        let got_vec = check.data.vector(new_id);
-        if got_vec.len() != exp.vector.len() || dot(got_vec, &exp.vector) < 0.999 {
+        let got_vec = check.data.raw_vector(new_id);
+        if got_vec.len() != exp.vector.len() || dot(got_vec.as_ref(), &exp.vector) < 0.999 {
             return Err(GlasError::msg(format!(
                 "preservation validation failed: bead {} vector differs",
                 pb.old_id
@@ -1456,9 +1797,12 @@ pub fn rebuild_cartridge_preserving(
         fs::rename(&new_live_meta, &live_meta)?;
         if let Err(e) = fs::rename(&new_live_vec, &live_vec) {
             if let Some(backup) = &backup_dir {
-                let _ = fs::copy(backup.join("meta.sqlite"), &live_meta);
+                let _ = replace_file_atomically(&backup.join("meta.sqlite"), &live_meta);
                 if backup.join("vectors.f16").exists() {
-                    let _ = fs::copy(backup.join("vectors.f16"), &live_vec);
+                    let _ = replace_file_atomically(
+                        &backup.join("vectors.f16"),
+                        &live_vec,
+                    );
                 }
             } else {
                 let _ = fs::remove_file(&live_meta);
@@ -1471,9 +1815,9 @@ pub fn rebuild_cartridge_preserving(
         let _ = fs::remove_file(dir.join(".meta.sqlite.new"));
         let _ = fs::remove_file(dir.join(".vectors.f16.new"));
         if let Some(backup) = &backup_dir {
-            let _ = fs::copy(backup.join("meta.sqlite"), &live_meta);
+            let _ = replace_file_atomically(&backup.join("meta.sqlite"), &live_meta);
             if backup.join("vectors.f16").exists() {
-                let _ = fs::copy(backup.join("vectors.f16"), &live_vec);
+                let _ = replace_file_atomically(&backup.join("vectors.f16"), &live_vec);
             }
         }
         let _ = fs::remove_file(&marker);

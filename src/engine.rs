@@ -404,7 +404,7 @@ fn lightweight_doc_crystal(
         let mut cnt = 0usize;
         for a in 0..coh_n {
             for b in (a + 1)..coh_n {
-                sum += algebra::dot(data.vector(witnesses[a].bead_id), data.vector(witnesses[b].bead_id));
+                sum += data.dot_raw_pair(witnesses[a].bead_id, witnesses[b].bead_id);
                 cnt += 1;
             }
         }
@@ -1141,7 +1141,7 @@ pub fn eval_membership_detail(
         let raw_a = if !a_bead_ids.is_empty() {
             let mut sum = vec![0.0f32; data.dim];
             for id in &a_bead_ids {
-                let v = data.vector(*id);
+                let v = data.raw_vector(*id);
                 for d in 0..data.dim.min(v.len()) {
                     sum[d] += v[d];
                 }
@@ -2190,6 +2190,35 @@ impl Engine {
             .unwrap_or(&self.cartridge.data)
     }
 
+    pub fn bead_full_text(&self, id: usize) -> Result<String> {
+        if let Some(text) = self.data().transient_full_text(id) {
+            return Ok(text.to_string());
+        }
+        self.cartridge.bead_full_text(id)
+    }
+
+    pub fn bead_full_texts(&self, ids: &[usize]) -> Result<Vec<String>> {
+        let data = self.data();
+        let mut out = vec![String::new(); ids.len()];
+        let mut missing_ids = Vec::new();
+        let mut missing_pos = Vec::new();
+        for (pos, &id) in ids.iter().enumerate() {
+            if let Some(text) = data.transient_full_text(id) {
+                out[pos] = text.to_string();
+            } else {
+                missing_ids.push(id);
+                missing_pos.push(pos);
+            }
+        }
+        if !missing_ids.is_empty() {
+            let got = self.cartridge.bead_full_texts(&missing_ids)?;
+            for (pos, text) in missing_pos.into_iter().zip(got) {
+                out[pos] = text;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn is_replay_scope(&self) -> bool {
         self.overlay_active
     }
@@ -2492,7 +2521,7 @@ impl Engine {
                 .find(|b| b.doc_key == note_key)
                 .map(|b| (b.id, b.model.clone()));
             if let Some((bead_id, model)) = found {
-                let vector = algebra::normalize(self.data().vector(bead_id)).to_vec();
+                let vector = algebra::normalize(self.data().raw_vector(bead_id).as_ref());
                 self.literals.insert(
                     text.clone(),
                     LiteralEmbedding {
@@ -2990,7 +3019,7 @@ impl Engine {
         let mut ids: Vec<usize> = Vec::new();
         if let Some(dk) = doc_key {
             for id in data.doc_bead_ids(dk) {
-                let d = algebra::dot(data.vector(id), vec);
+                let d = data.dot_raw(id, vec);
                 if d > 1.0 - 1e-4 {
                     ids.push(id);
                 }
@@ -3004,7 +3033,7 @@ impl Engine {
             }
         } else {
             for i in 0..data.len() {
-                let d = algebra::dot(data.vector(i), vec);
+                let d = data.dot_raw(i, vec);
                 if d > 1.0 - 1e-4 {
                     ids.push(i);
                     break;
@@ -3676,6 +3705,10 @@ impl Engine {
         if !missing.is_empty() {
             let client = jev::JevClient::from_env()?;
             model = client.model.clone();
+            let missing_texts: HashMap<usize, String> = {
+                let texts = self.bead_full_texts(&missing)?;
+                missing.iter().copied().zip(texts).collect()
+            };
             let data = self.data().clone();
             let rubric_owned = rubric.to_string();
             let pool = rayon::ThreadPoolBuilder::new()
@@ -3711,7 +3744,8 @@ impl Engine {
                             return Err(GlasError::msg("interrupted"));
                         }
                         let b = data.bead(id);
-                        let prob = client.score(&b.title, &b.full_text, &rubric_owned)?;
+                        let text = missing_texts.get(&id).map(String::as_str).unwrap_or("");
+                        let prob = client.score(&b.title, text, &rubric_owned)?;
                         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                         report_progress(d);
                         Ok((id, prob))
@@ -5646,7 +5680,7 @@ pub fn lens_crystal(data: &CartridgeData, lens: &LensDef, mode: LawMode) -> Crys
         let dk = data.beads[id].doc_key.clone();
         if pos_docs.insert(dk.clone()) {
             core.pos.push(WeightedVec {
-                vec: data.vector(id).to_vec(),
+                vec: data.raw_vector(id).into_owned(),
                 weight: 1.0,
                 doc_key: Some(dk),
             });
@@ -5675,7 +5709,7 @@ pub fn lens_crystal(data: &CartridgeData, lens: &LensDef, mode: LawMode) -> Crys
             continue;
         }
         core.neg.push(WeightedVec {
-            vec: data.vector(id).to_vec(),
+            vec: data.raw_vector(id).into_owned(),
             weight: 1.0,
             doc_key: Some(dk),
         });
@@ -5701,7 +5735,7 @@ fn eval_symbol(ctx: &EvalCtx<'_>, sym: &SymbolDef) -> Result<Value> {
                     if p.bead_id < ctx.data.len() {
                         let b = ctx.data.bead(p.bead_id);
                         let w = WeightedVec {
-                            vec: ctx.data.vector(p.bead_id).to_vec(),
+                            vec: ctx.data.raw_vector(p.bead_id).into_owned(),
                             weight: p.weight,
                             doc_key: Some(b.doc_key.clone()),
                         };

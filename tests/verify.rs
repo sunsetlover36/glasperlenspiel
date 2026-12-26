@@ -480,6 +480,35 @@ fn eval_crystal(engine: &mut Engine, line: &str) -> Crystal {
         .unwrap()
 }
 
+fn find_bead_id_by_full_text(engine: &Engine, text: &str) -> Option<usize> {
+    engine.data().beads.iter().find_map(|b| {
+        if engine.bead_full_text(b.id).ok().as_deref() == Some(text) {
+            Some(b.id)
+        } else {
+            None
+        }
+    })
+}
+
+fn count_beads_by_full_text(engine: &Engine, text: &str) -> usize {
+    engine
+        .data()
+        .beads
+        .iter()
+        .filter(|b| engine.bead_full_text(b.id).ok().as_deref() == Some(text))
+        .count()
+}
+
+fn find_cartridge_bead_by_full_text(cart: &Cartridge, text: &str) -> Option<usize> {
+    cart.data.beads.iter().find_map(|b| {
+        if cart.bead_full_text(b.id).ok().as_deref() == Some(text) {
+            Some(b.id)
+        } else {
+            None
+        }
+    })
+}
+
 fn run_script(dir: &Path, lines: &[&str]) -> Vec<Vec<String>> {
     let engine = Engine::open(dir).unwrap();
     let mut session = Session::new(engine);
@@ -843,7 +872,10 @@ fn empty_let_flexible_cultivation_text_note_and_persistence() {
     let note_id = initial_len;
     let note_bead = engine.data().bead(note_id);
     assert!(note_bead.doc_key.starts_with("note:"));
-    assert!(note_bead.full_text.contains("hand-copied concordance"));
+    assert!(engine
+        .bead_full_text(note_id)
+        .unwrap()
+        .contains("hand-copied concordance"));
     assert!(note_bead.title.contains("lived practice"));
     let note_pole = engine
         .poles_for("notes")
@@ -877,7 +909,7 @@ fn empty_let_flexible_cultivation_text_note_and_persistence() {
         .poles_for("notes")
         .iter()
         .any(|p| p.bead_id == note_id && p.polarity == 1));
-    assert_eq!(engine2.data().bead(note_id).full_text, note_text);
+    assert_eq!(engine2.bead_full_text(note_id).unwrap(), note_text);
     assert_eq!(engine2.symbol("snap").unwrap().kind_label(), "snapshot");
     assert_eq!(engine2.poles_for("snap").len(), snap_poles_before);
     let mut engine2 = engine2;
@@ -1169,20 +1201,9 @@ fn arbitrary_text_literals_algebra_functions_and_cultivation() {
     engine.execute("a += @\"Solaris\"").unwrap();
     engine.execute("a -= @\"Solaris (1972 film)\"").unwrap();
     assert_eq!(engine.data().len(), initial_len + 2);
-    let perfume_id = engine
-        .data()
-        .beads
-        .iter()
-        .find(|b| b.full_text == "Vintage perfume")
-        .unwrap()
-        .id;
-    let website_id = engine
-        .data()
-        .beads
-        .iter()
-        .find(|b| b.full_text == "An abandoned personal website from 2004")
-        .unwrap()
-        .id;
+    let perfume_id = find_bead_id_by_full_text(&engine, "Vintage perfume").unwrap();
+    let website_id =
+        find_bead_id_by_full_text(&engine, "An abandoned personal website from 2004").unwrap();
     assert!(engine
         .poles_for("a")
         .iter()
@@ -1257,11 +1278,10 @@ fn literal_vs_corpus_reference_and_temporal() {
         .execute("old += \"text: literal personal note\"")
         .unwrap();
     assert_eq!(engine.data().len(), before + 1);
-    assert!(engine
-        .data()
-        .beads
-        .iter()
-        .any(|b| b.full_text == "text: literal personal note"));
+    assert_eq!(
+        count_beads_by_full_text(&engine, "text: literal personal note"),
+        1
+    );
 }
 
 #[test]
@@ -1926,7 +1946,9 @@ fn subtract_centered_basis_covers_all_sources_and_single_pole_orthogonality() {
     let pole_centered: Vec<Vec<f32>> = engine
         .poles_for("me")
         .iter()
-        .map(|p| algebra::center_and_normalize(engine.data().vector(p.bead_id), &mean))
+        .map(|p| {
+            algebra::center_and_normalize(engine.data().raw_vector(p.bead_id).as_ref(), &mean)
+        })
         .collect();
 
     let res = eval_crystal(&mut engine, "@\"Target\" - me");
@@ -1946,7 +1968,8 @@ fn subtract_centered_basis_covers_all_sources_and_single_pole_orthogonality() {
     }
 
     let single = eval_crystal(&mut engine, "@\"Target\" - @\"Doc A\"");
-    let a_centered = algebra::center_and_normalize(engine.data().vector(0), &mean);
+    let a_centered =
+        algebra::center_and_normalize(engine.data().raw_vector(0).as_ref(), &mean);
     for p in &single.core.pos {
         let pc = algebra::center_and_normalize(&p.vec, &mean);
         assert!(
@@ -2212,13 +2235,7 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
     let poles = engine.poles_for("me");
     assert_eq!(poles.len(), 4);
     let by_full = |text: &str| -> usize {
-        engine
-            .data()
-            .beads
-            .iter()
-            .find(|b| b.full_text == text)
-            .expect(text)
-            .id
+        find_bead_id_by_full_text(&engine, text).expect(text)
     };
     let old_a_id = by_full("Original A passage");
     let old_b_id = by_full("Original B passage");
@@ -2233,8 +2250,16 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
     assert_eq!(find_pole(old_c_id).unwrap().polarity, -1);
     assert_eq!(find_pole(note_id).unwrap().polarity, 1);
     assert!(find_pole(edited_a_id).is_none(), "old pole must not bind edited A");
-    assert_vec_close(engine.data().vector(old_a_id), &unit(0), 1e-2);
-    assert_vec_close(engine.data().vector(note_id), &unit(4), 1e-2);
+    assert_vec_close(
+        engine.data().raw_vector(old_a_id).as_ref(),
+        &unit(0),
+        1e-2,
+    );
+    assert_vec_close(
+        engine.data().raw_vector(note_id).as_ref(),
+        &unit(4),
+        1e-2,
+    );
 
     let lens = engine.lens("craft").unwrap();
     assert_eq!(lens.rubric, "lived craft vs summary");
@@ -2261,11 +2286,7 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
     assert!(!backups.is_empty());
     let backup_cart = Cartridge::open(&backups[0]).unwrap();
     assert_eq!(backup_cart.data.len(), 4);
-    assert!(backup_cart
-        .data
-        .beads
-        .iter()
-        .any(|b| b.full_text == "Original A passage"));
+    assert!(find_cartridge_bead_by_full_text(&backup_cart, "Original A passage").is_some());
 
     // Repeated reseed preserves once and does not duplicate personal beads.
     let rebuilt2 = rebuild_cartridge_preserving(&dir, &new_items, &[]).unwrap();
@@ -2277,7 +2298,9 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
         "Edited A passage",
     ] {
         assert_eq!(
-            rebuilt2.data.beads.iter().filter(|b| b.full_text == text).count(),
+            rebuilt2.data.beads.iter().filter(|b| {
+                rebuilt2.bead_full_text(b.id).ok().as_deref() == Some(text)
+            }).count(),
             1,
             "repeated reseed duplicated {}",
             text
@@ -2291,13 +2314,7 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
 
     // Interrupted rebuild leaves the live cartridge usable and unchanged.
     let before_len = engine2.data().len();
-    let before_a = engine2
-        .data()
-        .beads
-        .iter()
-        .find(|b| b.full_text == "Original A passage")
-        .unwrap()
-        .id;
+    let before_a = find_bead_id_by_full_text(&engine2, "Original A passage").unwrap();
     drop(engine2);
     glas::interrupt::global_flag().store(true, std::sync::atomic::Ordering::SeqCst);
     let interrupted = rebuild_cartridge_preserving(&dir, &new_items, &[]);
@@ -2306,12 +2323,7 @@ fn reseed_preserves_symbols_poles_notes_lenses_and_handles_interrupt() {
     let live = Cartridge::open(&dir).unwrap();
     assert_eq!(live.data.len(), before_len);
     assert_eq!(
-        live.data
-            .beads
-            .iter()
-            .find(|b| b.full_text == "Original A passage")
-            .unwrap()
-            .id,
+        find_cartridge_bead_by_full_text(&live, "Original A passage").unwrap(),
         before_a
     );
 }
@@ -6494,7 +6506,7 @@ fn prepared_crystal_scorer_matches_score_crystal_mode() {
             .bead_ids
             .iter()
             .map(|&id| WeightedVec {
-                vec: data.vector(id).to_vec(),
+                vec: data.raw_vector(id).into_owned(),
                 weight,
                 doc_key: Some(doc_key.to_string()),
             })
@@ -8414,5 +8426,271 @@ fn solve_does_not_admit_notes_from_negative_constraints_or_negative_poles() {
             assert!(labels.contains(&"other"), "expected non-excluded doc: {:?}", labels);
         }
         _ => panic!("expected Solved"),
+    }
+}
+
+fn golden_mix_bytes(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn golden_mix_usize(h: &mut u64, x: usize) {
+    golden_mix_bytes(h, &(x as u64).to_le_bytes());
+}
+
+fn golden_mix_f32(h: &mut u64, x: f32) {
+    golden_mix_bytes(h, &x.to_bits().to_le_bytes());
+}
+
+fn golden_mix_crystal(h: &mut u64, c: &Crystal) {
+    match &c.outcome {
+        Outcome::Named { title, fit, coherence } => {
+            golden_mix_bytes(h, b"named");
+            golden_mix_bytes(h, title.as_bytes());
+            golden_mix_f32(h, *fit);
+            golden_mix_f32(h, *coherence);
+        }
+        Outcome::Unnamed { fit, coherence } => {
+            golden_mix_bytes(h, b"unnamed");
+            golden_mix_f32(h, *fit);
+            golden_mix_f32(h, *coherence);
+        }
+        Outcome::Empty { max_score } => {
+            golden_mix_bytes(h, b"empty");
+            golden_mix_f32(h, *max_score);
+        }
+    }
+    golden_mix_f32(h, c.max_score);
+    for w in &c.witnesses {
+        golden_mix_usize(h, w.bead_id);
+        golden_mix_bytes(h, w.doc_key.as_bytes());
+        golden_mix_bytes(h, w.title.as_bytes());
+        golden_mix_usize(h, w.year.unwrap_or(i32::MIN) as usize);
+        golden_mix_bytes(h, w.section.as_bytes());
+        golden_mix_f32(h, w.score);
+        golden_mix_bytes(h, w.snippet.as_bytes());
+    }
+    if let Some(ov) = &c.override_scores {
+        golden_mix_usize(h, ov.len());
+        for x in ov {
+            golden_mix_f32(h, *x);
+        }
+    }
+    for w in &c.peek {
+        golden_mix_usize(h, w.bead_id);
+        golden_mix_f32(h, w.score);
+    }
+    golden_mix_bytes(h, &[c.is_probe as u8, c.from_lens as u8]);
+}
+
+fn golden_engine_digest(engine: &mut Engine) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    {
+        let data = engine.data();
+        for x in &data.corpus_mean {
+            golden_mix_f32(&mut h, *x);
+        }
+        for dk in &data.centroid_order {
+            golden_mix_bytes(&mut h, dk.as_bytes());
+            if let Some(c) = data.centroids.get(dk) {
+                golden_mix_usize(&mut h, c.bead_ids.len());
+                for id in &c.bead_ids {
+                    golden_mix_usize(&mut h, *id);
+                }
+                for x in &c.vector {
+                    golden_mix_f32(&mut h, *x);
+                }
+            }
+        }
+        for x in &data.centered_vectors {
+            golden_mix_f32(&mut h, *x);
+        }
+        golden_mix_usize(&mut h, data.len());
+        for i in 0..data.len() {
+            let v = data.raw_vector(i);
+            for x in v.iter() {
+                golden_mix_f32(&mut h, *x);
+            }
+        }
+    }
+    for expr in [
+        "@\"Alpha One\"",
+        "@\"Alpha One\" + @\"Beta One\"",
+        "@\"Alpha One\" - @\"Beta One\"",
+        "@\"Alpha One\" & @\"Beta One\"",
+        "@\"Alpha One\" >> @\"Beta One\"",
+        "@\"Alpha One\" >> ?",
+        "?@\"Alpha One\"",
+    ] {
+        let c = eval_crystal(engine, expr);
+        golden_mix_crystal(&mut h, &c);
+    }
+    match engine.execute("solve x = @\"Beta Two\"").unwrap() {
+        RunResult::Solved(r) => {
+            golden_mix_bytes(&mut h, b"solve");
+            golden_mix_bytes(&mut h, r.kind.as_bytes());
+            golden_mix_usize(&mut h, r.scanned);
+            for s in &r.solutions {
+                golden_mix_bytes(&mut h, s.label.as_bytes());
+                golden_mix_f32(&mut h, s.score);
+                golden_mix_bytes(&mut h, s.alias_doc.as_deref().unwrap_or("").as_bytes());
+            }
+        }
+        _ => panic!("expected solve"),
+    }
+    match engine.execute("every x: @\"Alpha One\" { x != () }").unwrap() {
+        RunResult::Every(r) => {
+            golden_mix_bytes(&mut h, b"every");
+            golden_mix_usize(&mut h, r.held);
+            golden_mix_usize(&mut h, r.total);
+            golden_mix_usize(&mut h, r.scanned);
+            for it in &r.counterexamples {
+                golden_mix_bytes(&mut h, it.label.as_bytes());
+                golden_mix_f32(&mut h, it.score);
+                golden_mix_f32(&mut h, it.h_score);
+                golden_mix_f32(&mut h, it.condition_score);
+            }
+            for it in &r.holding {
+                golden_mix_bytes(&mut h, it.label.as_bytes());
+                golden_mix_f32(&mut h, it.score);
+                golden_mix_f32(&mut h, it.h_score);
+                golden_mix_f32(&mut h, it.condition_score);
+            }
+        }
+        _ => panic!("expected every"),
+    }
+    h
+}
+
+#[test]
+fn golden_digest_matches_pre_refactor_baseline() {
+    let (_tmp, dir) = build_general();
+    let engine = Engine::open(&dir).unwrap();
+    let n = engine.data().len();
+    for id in 0..n {
+        let prob = if id % 3 == 0 { 0.91 } else { 0.08 };
+        engine.cartridge.set_jev_score("golden", id, prob).unwrap();
+    }
+    engine
+        .cartridge
+        .upsert_jev_lens("golden", "golden rubric", "jev-latest", 1)
+        .unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    let mut h = golden_engine_digest(&mut engine);
+    if let Some(c) = engine.lens_crystal("golden") {
+        golden_mix_crystal(&mut h, &c);
+    }
+    assert_eq!(
+        h, 0x6df955c40e3c852d,
+        "streaming cartridge refactor changed algebra/lens bits"
+    );
+}
+
+#[test]
+fn cartridge_full_text_and_raw_vectors_match_f16_and_survive_append_reload() {
+    let (_tmp, dir) = build_general();
+    let cart = Cartridge::open(&dir).unwrap();
+    let n = cart.data.len();
+    let dim = cart.data.dim;
+    let raw = std::fs::read(dir.join("vectors.f16")).unwrap();
+    assert_eq!(raw.len(), n * dim * 2);
+    let rhs: Vec<f32> = (0..dim).map(|d| (d as f32 + 1.0) * 0.125).collect();
+    let mut expected_vectors = Vec::with_capacity(n);
+
+    for id in 0..n {
+        let text = cart.bead_full_text(id).unwrap();
+        assert!(!text.is_empty(), "bead {} has empty full_text", id);
+        let mut decoded = Vec::with_capacity(dim);
+        for d in 0..dim {
+            let off = (id * dim + d) * 2;
+            decoded.push(half::f16::from_le_bytes([raw[off], raw[off + 1]]).to_f32());
+        }
+        let expected = normalize(&decoded);
+        let got = cart.data.raw_vector(id);
+        assert_eq!(got.len(), dim);
+        for d in 0..dim {
+            assert_eq!(
+                got[d].to_bits(),
+                expected[d].to_bits(),
+                "raw vector mismatch at bead {} dim {}",
+                id,
+                d
+            );
+        }
+        assert_eq!(
+            cart.data.dot_raw(id, &rhs).to_bits(),
+            dot(&expected, &rhs).to_bits(),
+            "dot_raw mismatch at bead {}",
+            id
+        );
+        expected_vectors.push(expected);
+    }
+    for a in 0..n.min(4) {
+        for b in 0..n.min(4) {
+            assert_eq!(
+                cart.data.dot_raw_pair(a, b).to_bits(),
+                dot(&expected_vectors[a], &expected_vectors[b]).to_bits(),
+                "dot_raw_pair mismatch for {} {}",
+                a,
+                b
+            );
+        }
+    }
+
+    // Append while the old mmap is alive: old mapping must stay valid and
+    // return identical bits; reload must see the new row/file length.
+    let old_first_bits: Vec<u32> = cart
+        .data
+        .raw_vector(0)
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    let mut new_vec = vec![0.0f32; dim];
+    new_vec[1] = 1.0;
+    new_vec[3] = 0.5;
+    let appended = NewBead {
+        doc_key: "appended".to_string(),
+        title: "Appended".to_string(),
+        section: "Lead".to_string(),
+        year: Some(2026),
+        source_url: "test://appended".to_string(),
+        snippet: "appended snippet".to_string(),
+        full_text: "appended full text".to_string(),
+        model: "test".to_string(),
+        vector: new_vec.clone(),
+    };
+    cart.append_beads(&[appended], &[]).unwrap();
+    let old_after_bits: Vec<u32> = cart
+        .data
+        .raw_vector(0)
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    assert_eq!(old_first_bits, old_after_bits, "old mapping changed on append");
+
+    let reloaded = cart.reload().unwrap();
+    assert_eq!(reloaded.data.len(), n + 1);
+    assert_eq!(
+        reloaded.bead_full_text(n).unwrap(),
+        "appended full text"
+    );
+    let raw_after = std::fs::read(dir.join("vectors.f16")).unwrap();
+    assert_eq!(raw_after.len(), (n + 1) * dim * 2);
+    let mut decoded = Vec::with_capacity(dim);
+    for d in 0..dim {
+        let off = (n * dim + d) * 2;
+        decoded.push(half::f16::from_le_bytes([raw_after[off], raw_after[off + 1]]).to_f32());
+    }
+    let expected = normalize(&decoded);
+    let got = reloaded.data.raw_vector(n);
+    for d in 0..dim {
+        assert_eq!(
+            got[d].to_bits(),
+            expected[d].to_bits(),
+            "reloaded appended vector mismatch at dim {}",
+            d
+        );
     }
 }

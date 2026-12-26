@@ -1194,7 +1194,7 @@ fn cluster_source_label(
         if !b.doc_key.starts_with("note:") {
             continue;
         }
-        let v = center_and_normalize(data.vector(b.id), mean);
+        let v = center_and_normalize(data.raw_vector(b.id).as_ref(), mean);
         let sim = dot(centered_vec, &v);
         if sim > 0.9995 && best.as_ref().map(|(s, _)| sim > *s).unwrap_or(true) {
             let label = if !b.title.trim().is_empty() {
@@ -1237,7 +1237,7 @@ fn extract_lens_cluster_sources(data: &CartridgeData, crystal: &Crystal) -> Vec<
         }
         let vec = match data.centroids.get(&dk) {
             Some(doc) => center_and_normalize(&doc.vector, mean),
-            None => center_and_normalize(data.vector(id), mean),
+            None => center_and_normalize(data.raw_vector(id).as_ref(), mean),
         };
         if norm(&vec) <= 1e-9 {
             continue;
@@ -1472,7 +1472,7 @@ pub fn cluster_crystal(
                 if let Some(dk) = &sources[si].doc_key {
                     for id in data.doc_bead_ids(dk) {
                         sub_core.pos.push(WeightedVec {
-                            vec: data.vector(id).to_vec(),
+                            vec: data.raw_vector(id).into_owned(),
                             weight: 1.0,
                             doc_key: Some(dk.clone()),
                         });
@@ -1783,7 +1783,7 @@ fn materialize_with_floor_inner(
         let mut cnt = 0usize;
         for a in 0..coh_n {
             for b in (a + 1)..coh_n {
-                sum += dot(data.vector(distinct[a].1), data.vector(distinct[b].1));
+                sum += data.dot_raw_pair(distinct[a].1, distinct[b].1);
                 cnt += 1;
             }
         }
@@ -1799,7 +1799,7 @@ fn materialize_with_floor_inner(
         for (idx, (s, i)) in remaining.iter().enumerate() {
             let max_sim = selected
                 .iter()
-                .map(|(_, j)| dot(data.vector(*i), data.vector(*j)))
+                .map(|(_, j)| data.dot_raw_pair(*i, *j))
                 .fold(f32::NEG_INFINITY, f32::max);
             let sim = if max_sim.is_finite() { max_sim } else { 0.0 };
             let val = MMR_LAMBDA * *s - (1.0 - MMR_LAMBDA) * sim;
@@ -1890,7 +1890,7 @@ pub fn doc_core(data: &CartridgeData, doc_key: &str) -> CrystalCore {
     if let Some(c) = data.centroids.get(doc_key) {
         for id in &c.bead_ids {
             core.pos.push(WeightedVec {
-                vec: data.vector(*id).to_vec(),
+                vec: data.raw_vector(*id).into_owned(),
                 weight: 1.0,
                 doc_key: Some(doc_key.to_string()),
             });
@@ -1907,7 +1907,7 @@ pub fn bead_candle_core(data: &CartridgeData, bead_id: usize) -> CrystalCore {
     let mut core = CrystalCore::default();
     if bead_id < data.len() {
         core.pos.push(WeightedVec {
-            vec: data.vector(bead_id).to_vec(),
+            vec: data.raw_vector(bead_id).into_owned(),
             weight: 1.0,
             doc_key: Some(data.beads[bead_id].doc_key.clone()),
         });
@@ -2177,7 +2177,7 @@ pub fn harmonic(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -
                 || c.core
                     .pos
                     .iter()
-                    .any(|p| dot(data.vector(i), &p.vec) > 0.0)
+                    .any(|p| data.dot_raw(i, &p.vec) > 0.0)
         };
         if ra > TAU_MIN && rb > TAU_MIN && raw_positive(a) && raw_positive(b) {
             let s = (2.0 * ra * rb / (ra + rb)).clamp(0.0, 1.0);
@@ -2197,7 +2197,7 @@ pub fn harmonic(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -
         let dk = &data.beads[i].doc_key;
         if seen.insert(dk.clone()) {
             core.pos.push(WeightedVec {
-                vec: data.vector(i).to_vec(),
+                vec: data.raw_vector(i).into_owned(),
                 weight: 1.0,
                 doc_key: Some(dk.clone()),
             });
@@ -2592,7 +2592,7 @@ fn top_core_pos_from_scores(
         let dk = &data.beads[i].doc_key;
         if seen.insert(dk.clone()) {
             core.pos.push(WeightedVec {
-                vec: data.vector(i).to_vec(),
+                vec: data.raw_vector(i).into_owned(),
                 weight: 1.0,
                 // Derived witnesses are not input documents; keep them out of
                 // crystal_doc_keys so downstream moves do not self-exclude.
@@ -3003,7 +3003,7 @@ pub fn time_filter(
         for w in mat.witnesses.iter().take(6) {
             if w.bead_id < data.len() {
                 new_pos.push(WeightedVec {
-                    vec: data.vector(w.bead_id).to_vec(),
+                    vec: data.raw_vector(w.bead_id).into_owned(),
                     weight: 1.0,
                     doc_key: Some(w.doc_key.clone()),
                 });
@@ -3056,7 +3056,7 @@ pub fn probe(data: &CartridgeData, a: &Crystal, mode: LawMode) -> Crystal {
     let b = &data.beads[bead_id];
     let mut core = CrystalCore::default();
     core.pos.push(WeightedVec {
-        vec: data.vector(bead_id).to_vec(),
+        vec: data.raw_vector(bead_id).into_owned(),
         weight: 1.0,
         doc_key: Some(b.doc_key.clone()),
     });

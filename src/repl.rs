@@ -4231,11 +4231,14 @@ impl Session {
         Ok(out)
     }
 
-    fn passages_from_witnesses(&self, witnesses: &[ScoredBead]) -> Vec<WhyPassage> {
+    fn passages_from_witnesses(&self, witnesses: &[ScoredBead]) -> Result<Vec<WhyPassage>> {
+        let ids: Vec<usize> = witnesses.iter().map(|w| w.bead_id).collect();
+        let texts = self.engine.bead_full_texts(&ids)?;
         let data = self.engine.data();
-        witnesses
+        Ok(witnesses
             .iter()
-            .map(|w| {
+            .zip(texts)
+            .map(|(w, text)| {
                 let bead = data.bead(w.bead_id);
                 WhyPassage {
                     title: bead.title.clone(),
@@ -4243,10 +4246,10 @@ impl Session {
                     section: bead.section.clone(),
                     doc_key: bead.doc_key.clone(),
                     score: w.score,
-                    text: truncate_words(&bead.full_text, 300),
+                    text: truncate_words(&text, 300),
                 }
             })
-            .collect()
+            .collect())
     }
 
     fn prepare_why_from_parsed(&mut self, parsed: &ParsedAskCommand) -> Result<PreparedWhy> {
@@ -4272,7 +4275,7 @@ impl Session {
         }
         if let Expr::List(items) = &expr {
             let selected_witnesses = self.resolve_ask_selector_witnesses(items)?;
-            let passages = self.passages_from_witnesses(&selected_witnesses);
+            let passages = self.passages_from_witnesses(&selected_witnesses)?;
             context_notes.push(format!(
                 "selected witnesses from the current card: {}",
                 parsed.expr_source
@@ -4298,7 +4301,7 @@ impl Session {
                 selected: false,
             });
         }
-        let passages = self.passages_from_witnesses(&witnesses[..witnesses.len().min(4)]);
+        let passages = self.passages_from_witnesses(&witnesses[..witnesses.len().min(4)])?;
         Ok(PreparedWhy {
             expr_source: parsed.expr_source.clone(),
             expanded_expr,
@@ -4826,7 +4829,8 @@ impl Session {
         ));
         out.push(format!("  {} {}", p.dim("snippet:"), b.snippet));
         out.push(p.dim("  full passage:"));
-        for l in wrap_text(&b.full_text, 100) {
+        let full_text = self.engine.bead_full_text(sb.bead_id)?;
+        for l in wrap_text(&full_text, 100) {
             out.push(format!("    {}", l));
         }
         let outs: Vec<String> = data
@@ -4955,10 +4959,11 @@ impl Session {
                             p.dim(&year),
                             p.dim(&weight_label(pole.weight))
                         ));
-                        if !b.full_text.is_empty() {
+                        let full_text = self.engine.bead_full_text(pole.bead_id)?;
+                        if !full_text.is_empty() {
                             out.push(p.dim(&format!(
                                 "       \"{}\"",
-                                truncate(&b.full_text, 110)
+                                truncate(&full_text, 110)
                             )));
                         }
                     }
@@ -5028,7 +5033,8 @@ impl Session {
                 ids.len(),
                 b.section
             )));
-            for l in wrap_text(&b.full_text, 100) {
+            let full_text = self.engine.bead_full_text(*id)?;
+            for l in wrap_text(&full_text, 100) {
                 out.push(format!("    {}", l));
             }
         }

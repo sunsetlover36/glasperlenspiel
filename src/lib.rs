@@ -8,6 +8,7 @@ pub mod ingest;
 pub mod interrupt;
 pub mod jev;
 pub mod parser;
+pub mod pdf;
 pub mod prepare;
 pub mod repl;
 

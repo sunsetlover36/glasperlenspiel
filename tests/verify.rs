@@ -4226,6 +4226,7 @@ impl CrawlFakeFetcher {
                     content_type: ct.to_string(),
                     final_url: final_url.to_string(),
                     body,
+                    body_bytes: None,
                     extra_anchors: Vec::new(),
                 },
             );
@@ -4317,6 +4318,33 @@ fn crawl_extracts_article_text_and_ignores_nav_footer_links() {
     assert_eq!(extracted.anchors.len(), 1);
     assert_eq!(extracted.anchors[0].target_url, "https://other.example/essay");
     assert_eq!(extracted.anchors[0].anchor_text, "Other Essay");
+}
+
+#[test]
+fn crawl_strips_inline_markup_from_og_title_and_title() {
+    let long = crawl_long_para("Verbatim opening sentence about the open web.", 180);
+    let og_html = format!(
+        "<!doctype html><html><head><title>Fallback</title>\
+         <meta property=\"og:title\" content=\"Our Interview With &lt;em&gt;Jeopardy!&lt;/em&gt; Champion Arthur Chu\">\
+         </head><body><article><h1>Heading</h1><p>{}</p></article></body></html>",
+        long
+    );
+    let extracted = crawl::extract_html_article(&og_html, "https://example.com/chu");
+    assert_eq!(
+        extracted.title,
+        "Our Interview With Jeopardy! Champion Arthur Chu"
+    );
+
+    let title_only = format!(
+        "<!doctype html><html><head><title>Our Interview With &lt;em&gt;Jeopardy!&lt;/em&gt; Champion Arthur Chu</title></head>\
+         <body><article><p>{}</p></article></body></html>",
+        crawl_long_para("Title fallback body.", 180)
+    );
+    let extracted2 = crawl::extract_html_article(&title_only, "https://example.com/chu2");
+    assert_eq!(
+        extracted2.title,
+        "Our Interview With Jeopardy! Champion Arthur Chu"
+    );
 }
 
 #[test]
@@ -5484,6 +5512,7 @@ fn crawl_traverses_extra_anchors_from_plain_text_wikipedia_fetcher() {
                         "Seed Title\n\n{}",
                         crawl_long_para("Wikipedia seed article body.", 170)
                     ),
+                    body_bytes: None,
                     extra_anchors: vec![crawl::AnchorCandidate {
                         target_url: self.child.clone(),
                         anchor_text: "Child".to_string(),
@@ -5496,6 +5525,7 @@ fn crawl_traverses_extra_anchors_from_plain_text_wikipedia_fetcher() {
                     content_type: "text/html".to_string(),
                     final_url: url.to_string(),
                     body: self.child_html.clone(),
+                    body_bytes: None,
                     extra_anchors: Vec::new(),
                 })
             }
@@ -6373,6 +6403,33 @@ fn pick_selection_parses_ranges_and_filters_kept_rows() {
     assert_eq!(all.len(), 2);
     let none = glas::repl::parse_pick_selection("none", &items).unwrap();
     assert!(none.is_empty());
+
+    let excluded = glas::repl::parse_exclude_selection("K1", &items).unwrap();
+    assert_eq!(excluded.iter().cloned().collect::<Vec<_>>(), vec!["K1"]);
+    let remaining = glas::repl::subtract_selection(&all, &excluded);
+    assert_eq!(
+        remaining.iter().cloned().collect::<Vec<_>>(),
+        vec!["K2"]
+    );
+    let exclude_range = glas::repl::parse_exclude_selection("K1-K2", &items).unwrap();
+    assert!(exclude_range.len() == 2);
+    assert!(glas::repl::subtract_selection(&all, &exclude_range).is_empty());
+    let exclude_err = glas::repl::parse_exclude_selection("R1", &items)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        exclude_err.contains("rejected items cannot be ingested"),
+        "{}",
+        exclude_err
+    );
+    let bad_exclude = glas::repl::parse_exclude_selection("K2-K1", &items)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_exclude.contains("invalid exclude range"),
+        "{}",
+        bad_exclude
+    );
 
     let err = glas::repl::parse_pick_selection("R1", &items)
         .unwrap_err()
@@ -8693,4 +8750,374 @@ fn cartridge_full_text_and_raw_vectors_match_f16_and_survive_append_reload() {
             d
         );
     }
+}
+
+fn pdf_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+fn synthetic_text_pdf(title: Option<&str>, pages: &[&str]) -> Vec<u8> {
+    let n = pages.len();
+    let mut objects: Vec<(usize, Vec<u8>)> = Vec::new();
+    objects.push((
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+    ));
+    let kids = (0..n)
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objects.push((
+        2,
+        format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids, n).into_bytes(),
+    ));
+    objects.push((
+        3,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ));
+    for (i, text) in pages.iter().enumerate() {
+        let page_id = 4 + i * 2;
+        let content_id = page_id + 1;
+        let mut stream = String::new();
+        if text.trim().is_empty() {
+            stream.push_str("BT\nET\n");
+        } else {
+            stream.push_str("BT\n/F1 12 Tf\n72 720 Td\n");
+            for (li, line) in text.lines().enumerate() {
+                if li > 0 {
+                    stream.push_str("0 -14 Td\n");
+                }
+                stream.push_str(&format!("({}) Tj\n", pdf_escape(line)));
+            }
+            stream.push_str("ET\n");
+        }
+        let content = format!(
+            "<< /Length {} >>\nstream\n{}endstream",
+            stream.as_bytes().len(),
+            stream
+        );
+        objects.push((
+            page_id,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                content_id
+            )
+            .into_bytes(),
+        ));
+        objects.push((content_id, content.into_bytes()));
+    }
+    let mut max_id = 3 + 2 * n;
+    let info_id = if let Some(t) = title {
+        max_id += 1;
+        objects.push((
+            max_id,
+            format!(
+                "<< /Title ({}) /CreationDate (D:20240101120000Z) >>",
+                pdf_escape(t)
+            )
+            .into_bytes(),
+        ));
+        Some(max_id)
+    } else {
+        None
+    };
+    objects.sort_by_key(|(id, _)| *id);
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize; max_id + 1];
+    for (id, body) in &objects {
+        offsets[*id] = pdf.len();
+        pdf.extend_from_slice(format!("{} 0 obj\n", id).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", max_id + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for id in 1..=max_id {
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", offsets[id]).as_bytes());
+    }
+    let mut trailer = format!("<< /Size {} /Root 1 0 R", max_id + 1);
+    if let Some(i) = info_id {
+        trailer.push_str(&format!(" /Info {} 0 R", i));
+    }
+    trailer.push_str(" >>");
+    pdf.extend_from_slice(
+        format!("trailer\n{}\nstartxref\n{}\n%%EOF\n", trailer, xref).as_bytes(),
+    );
+    pdf
+}
+
+fn synthetic_bad_cmap_pdf(page_text: &str) -> Vec<u8> {
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfrange\n<00> <01> <000000>\nendbfrange\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+    let escaped = pdf_escape(page_text);
+    let content_stream = format!(
+        "BT\n/F1 10 Tf\n40 760 Td\n({}) Tj\nET\n",
+        escaped
+    );
+    let cmap_obj = format!(
+        "<< /Length {} >>\nstream\n{}endstream",
+        cmap.as_bytes().len(),
+        cmap
+    );
+    let content_obj = format!(
+        "<< /Length {} >>\nstream\n{}endstream",
+        content_stream.as_bytes().len(),
+        content_stream
+    );
+    let objects: Vec<(usize, Vec<u8>)> = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 5 0 R >>".to_vec(),
+        ),
+        (
+            4,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        ),
+        (5, cmap_obj.into_bytes()),
+        (6, content_obj.into_bytes()),
+        (
+            7,
+            b"<< /Title (Fallback PDF Title) /CreationDate (D:20240202000000Z) >>".to_vec(),
+        ),
+    ];
+    let max_id = 7usize;
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize; max_id + 1];
+    for (id, body) in &objects {
+        offsets[*id] = pdf.len();
+        pdf.extend_from_slice(format!("{} 0 obj\n", id).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", max_id + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for id in 1..=max_id {
+        pdf.extend_from_slice(format!("{:010} 00000 n \n", offsets[id]).as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info 7 0 R >>\nstartxref\n{}\n%%EOF\n",
+            max_id + 1,
+            xref
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+const PDF_PAGE_ONE: &str = "Glass bead games encode constellations of ideas as playable moves across a shared library of texts and memories, where each move asks what resonates and what must be subtracted from the horizon.";
+const PDF_PAGE_TWO: &str = "Sacred cybernetics turns feedback loops into rituals of attention where players weave counterpoint and alignment together, stepping forward and back through passages that illuminate one another across generations.";
+
+#[test]
+fn pdf_extracts_pages_and_rejects_empty_or_scanned_pdf() {
+    let bytes = synthetic_text_pdf(Some("Synthetic PDF Title"), &[PDF_PAGE_ONE, PDF_PAGE_TWO]);
+    let doc = glas::pdf::extract_pdf(&bytes).unwrap();
+    assert_eq!(doc.title.as_deref(), Some("Synthetic PDF Title"));
+    assert_eq!(doc.year, Some(2024));
+    assert_eq!(doc.pages.len(), 2);
+    assert_eq!(doc.pages[0].number, 1);
+    assert_eq!(doc.pages[1].number, 2);
+    assert!(doc.pages[0].text.contains("Glass bead games"));
+    assert!(doc.pages[1].text.contains("Sacred cybernetics"));
+    assert!(doc.word_count >= 60);
+
+    let empty = synthetic_text_pdf(None, &["", ""]);
+    let err = glas::pdf::extract_pdf(&empty).unwrap_err();
+    assert_eq!(err.reason, "scanned_or_unreadable_pdf");
+    let short = synthetic_text_pdf(None, &["only a few words here"]);
+    let err = glas::pdf::extract_pdf(&short).unwrap_err();
+    assert_eq!(err.reason, "scanned_or_unreadable_pdf");
+}
+
+#[test]
+fn pdf_bad_bfrange_hexstring_falls_back_to_lopdf_and_extracts() {
+    let page = format!("{} {}", PDF_PAGE_ONE, PDF_PAGE_TWO);
+    let bytes = synthetic_bad_cmap_pdf(&page);
+    let doc = glas::pdf::extract_pdf(&bytes).unwrap();
+    assert_eq!(doc.pages.len(), 1);
+    assert!(
+        doc.pages[0].text.contains("Glass bead games"),
+        "lopdf fallback text missing: {:?}",
+        doc.pages[0].text
+    );
+    assert_eq!(doc.title.as_deref(), Some("Fallback PDF Title"));
+    assert_eq!(doc.year, Some(2024));
+    assert!(doc.word_count >= 60);
+}
+
+#[test]
+fn prepare_pdf_preserves_pages_shared_doc_key_and_rejects_scanned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf_path = tmp.path().join("manual.pdf");
+    let bytes = synthetic_text_pdf(Some("Synthetic PDF Title"), &[PDF_PAGE_ONE, PDF_PAGE_TWO]);
+    std::fs::write(&pdf_path, &bytes).unwrap();
+    let out = tmp.path().join("prepared.jsonl");
+    let opts = PrepareOptions {
+        out: out.clone(),
+        rejected_out: None,
+        cartridge: None,
+        skip_existing: true,
+        jev_gate: false,
+        rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
+        min_score: 0.35,
+        cache_dir: None,
+    };
+    let summary = prepare::prepare_path_optional_llm(&pdf_path, &opts, None, None).unwrap();
+    assert_eq!(summary.kept_docs, 1);
+    assert!(summary.kept_chunks >= 2);
+    assert_eq!(summary.rejected, 0);
+    let rows = glas::crawl::parse_rejected_rows(&out).unwrap();
+    assert_eq!(rows.len(), summary.kept_chunks);
+    let mut doc_keys = std::collections::BTreeSet::new();
+    let mut page1 = false;
+    let mut page2 = false;
+    let base = format!("file://{}", pdf_path.display());
+    for row in &rows {
+        doc_keys.insert(row["doc_key"].as_str().unwrap().to_string());
+        assert_eq!(row["title"], "Synthetic PDF Title");
+        assert_eq!(row["year"], 2024);
+        match row["section"].as_str().unwrap() {
+            "p. 1" => {
+                page1 = true;
+                assert_eq!(row["source_url"], format!("{}#page=1", base));
+            }
+            "p. 2" => {
+                page2 = true;
+                assert_eq!(row["source_url"], format!("{}#page=2", base));
+            }
+            other => panic!("unexpected section: {}", other),
+        }
+    }
+    assert_eq!(doc_keys.len(), 1, "pages must share one doc_key");
+    assert!(page1 && page2);
+
+    let bad_pdf = tmp.path().join("scanned.pdf");
+    std::fs::write(&bad_pdf, synthetic_text_pdf(None, &["", ""])).unwrap();
+    let bad_out = tmp.path().join("bad.jsonl");
+    let bad_opts = PrepareOptions {
+        out: bad_out.clone(),
+        rejected_out: None,
+        cartridge: None,
+        skip_existing: true,
+        jev_gate: false,
+        rubric: prepare::DEFAULT_JEV_RUBRIC.to_string(),
+        min_score: 0.35,
+        cache_dir: None,
+    };
+    let summary = prepare::prepare_path_optional_llm(&bad_pdf, &bad_opts, None, None).unwrap();
+    assert_eq!(summary.kept_docs, 0);
+    assert_eq!(summary.rejected, 1);
+    let rejected = std::fs::read_to_string(bad_opts.rejected_path()).unwrap();
+    assert!(
+        rejected.contains("scanned_or_unreadable_pdf"),
+        "rejected reason missing: {}",
+        rejected
+    );
+}
+
+#[test]
+fn ingest_local_pdf_creates_page_sections_and_source_urls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf_path = tmp.path().join("manual.pdf");
+    std::fs::write(
+        &pdf_path,
+        synthetic_text_pdf(Some("Synthetic PDF Title"), &[PDF_PAGE_ONE, PDF_PAGE_TWO]),
+    )
+    .unwrap();
+    let cart_dir = tmp.path().join("cart");
+    let inserted = with_empty_embedding_keys(|| ingest::ingest_path(&pdf_path, &cart_dir, None))
+        .unwrap();
+    assert!(inserted >= 2);
+    let cart = Cartridge::open(&cart_dir).unwrap();
+    let base = format!("file://{}", pdf_path.display());
+    let rows: Vec<_> = cart.data.beads.iter().collect();
+    assert!(rows.iter().all(|b| b.doc_key == rows[0].doc_key));
+    assert!(rows.iter().any(|b| b.section == "p. 1" && b.source_url == format!("{}#page=1", base)));
+    assert!(rows.iter().any(|b| b.section == "p. 2" && b.source_url == format!("{}#page=2", base)));
+}
+
+struct PdfFetcher {
+    bytes: Vec<u8>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl crawl::PageFetcher for PdfFetcher {
+    fn fetch(&self, url: &str) -> glas::Result<crawl::FetchedPage> {
+        self.calls.lock().unwrap().push(url.to_string());
+        Ok(crawl::FetchedPage {
+            status: 200,
+            content_type: "application/pdf".to_string(),
+            final_url: url.to_string(),
+            body: String::from_utf8_lossy(&self.bytes).into_owned(),
+            body_bytes: Some(self.bytes.clone()),
+            extra_anchors: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn crawl_explicit_pdf_seed_splits_pages_and_reskips_existing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("crawl.jsonl");
+    let opts = crawl_opts(out.clone());
+    let pdf_bytes = synthetic_text_pdf(
+        Some("Synthetic PDF Title"),
+        &[PDF_PAGE_ONE, PDF_PAGE_TWO],
+    );
+    let fetcher = PdfFetcher {
+        bytes: pdf_bytes,
+        calls: Mutex::new(Vec::new()),
+    };
+    let seed = "https://example.com/books/manual.pdf?utm_source=feed&utm_medium=test";
+    let summary = crawl::crawl_url_with_fetcher(seed, &opts, &fetcher, None).unwrap();
+    assert_eq!(summary.kept_docs, 1);
+    assert!(summary.kept_chunks >= 2);
+    let rows = crawl::parse_rejected_rows(&out).unwrap();
+    assert!(rows.iter().all(|r| r["doc_key"] == rows[0]["doc_key"]));
+    assert!(rows.iter().all(|r| r["title"] == "Synthetic PDF Title"));
+    assert!(rows.iter().all(|r| r["year"] == 2024));
+    assert!(rows.iter().all(|r| {
+        r["source_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://example.com/books/manual.pdf#page=")
+    }));
+    assert!(rows.iter().any(|r| {
+        r["section"] == "p. 1"
+            && r["source_url"] == "https://example.com/books/manual.pdf#page=1"
+    }));
+    assert!(rows.iter().any(|r| {
+        r["section"] == "p. 2"
+            && r["source_url"] == "https://example.com/books/manual.pdf#page=2"
+    }));
+    assert_eq!(fetcher.calls.lock().unwrap()[0], "https://example.com/books/manual.pdf");
+
+    // HTML child links still skip .pdf by default; explicit seeds still work.
+    assert!(crawl::is_filtered_url("https://example.com/books/manual.pdf"));
+
+    // Ingest the staged pages, then re-crawl the same PDF URL: the page
+    // fragment must normalize away and the existing source URL must skip it.
+    let cart_dir = tmp.path().join("cart");
+    let inserted = with_empty_embedding_keys(|| ingest::ingest_path(&out, &cart_dir, None)).unwrap();
+    assert!(inserted > 0, "pdf rows should ingest into cartridge");
+    let out2 = tmp.path().join("crawl2.jsonl");
+    let mut opts2 = crawl_opts(out2.clone());
+    opts2.cartridge = Some(cart_dir);
+    opts2.skip_existing = true;
+    opts2.cache_dir = Some(tmp.path().to_path_buf());
+    let summary2 = crawl::crawl_url_with_fetcher(seed, &opts2, &fetcher, None).unwrap();
+    assert_eq!(summary2.kept_docs, 0);
+    let rejected = std::fs::read_to_string(opts2.rejected_path()).unwrap();
+    assert!(
+        rejected.contains("existing_source_url"),
+        "expected existing_source_url skip, got: {}",
+        rejected
+    );
 }

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::ingest;
 use crate::jev::JevClient;
+use crate::pdf;
 use crate::{GlasError, Result};
 
 pub const DEFAULT_PREPARE_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
@@ -216,7 +217,7 @@ pub fn prepare_path_optional_llm(
     collect_inputs(path, &mut inputs)?;
     if inputs.is_empty() {
         return Err(GlasError::msg(format!(
-            "no .txt/.md/.jsonl input found at {}",
+            "no .txt/.md/.jsonl/.pdf input found at {}",
             path.display()
         )));
     }
@@ -227,6 +228,55 @@ pub fn prepare_path_optional_llm(
     let mut docs: Vec<PreparedDoc> = Vec::new();
 
     for (input_idx, input) in inputs.iter().enumerate() {
+        if let Some(reason) = &input.reject_reason {
+            let title = input
+                .title_hint
+                .clone()
+                .unwrap_or_else(|| "Untitled".to_string());
+            rejected.push(RejectedItem {
+                doc_key: ingest::slug(&title),
+                title,
+                reason: reason.clone(),
+                jev_score: None,
+                full_text: input.text.clone(),
+                source_url: input.source_url.clone(),
+            });
+            continue;
+        }
+        if let Some(pages) = &input.pdf_pages {
+            let title = input
+                .title_hint
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Untitled".to_string());
+            let doc_key = ingest::slug(&title);
+            let source_url = if input.source_url.trim().is_empty() {
+                format!("file://{}", input.origin)
+            } else {
+                pdf::strip_page_fragment(&input.source_url)
+            };
+            let year = input.year.or_else(|| ingest::extract_year(&input.text));
+            docs.push(PreparedDoc {
+                doc_key,
+                title,
+                section: String::new(),
+                year,
+                source_url,
+                full_text: input.text.clone(),
+                mentions: input.mentions.clone(),
+                explicit_links: input.links.clone(),
+                resolved_links: Vec::new(),
+                jev_score: None,
+                pages: pages
+                    .iter()
+                    .map(|p| PreparedPage {
+                        number: p.number,
+                        text: p.text.clone(),
+                    })
+                    .collect(),
+            });
+            continue;
+        }
         let blocks = split_structural_blocks(&input.text);
         if blocks.is_empty() {
             rejected.push(RejectedItem {
@@ -334,6 +384,7 @@ pub fn prepare_path_optional_llm(
                 explicit_links: input.links.clone(),
                 resolved_links: Vec::new(),
                 jev_score: None,
+                pages: Vec::new(),
             });
         }
 
@@ -464,6 +515,42 @@ pub fn prepare_path_optional_llm(
     let mut clean_lines: Vec<String> = Vec::new();
     let mut kept_chunks = 0usize;
     for doc in &kept_docs {
+        if !doc.pages.is_empty() {
+            let base_url = pdf::strip_page_fragment(&doc.source_url);
+            let mut emitted = 0usize;
+            for page in &doc.pages {
+                let section_label = format!("p. {}", page.number);
+                let chunks = chunk_document(&page.text, &section_label);
+                let source_url = pdf::page_source_url(&base_url, page.number);
+                for (section, chunk) in chunks {
+                    kept_chunks += 1;
+                    emitted += 1;
+                    let row = json!({
+                        "doc_key": doc.doc_key,
+                        "title": doc.title,
+                        "section": section,
+                        "year": doc.year,
+                        "source_url": source_url,
+                        "snippet": truncate_chars(&chunk, 180),
+                        "full_text": chunk,
+                        "mentions": doc.mentions,
+                        "links": doc.resolved_links,
+                    });
+                    clean_lines.push(serde_json::to_string(&row)?);
+                }
+            }
+            if emitted == 0 {
+                rejected.push(RejectedItem {
+                    doc_key: doc.doc_key.clone(),
+                    title: doc.title.clone(),
+                    reason: "empty_chunks".to_string(),
+                    jev_score: doc.jev_score,
+                    full_text: doc.full_text.clone(),
+                    source_url: doc.source_url.clone(),
+                });
+            }
+            continue;
+        }
         let chunks = chunk_document(&doc.full_text, &doc.section);
         if chunks.is_empty() {
             rejected.push(RejectedItem {
@@ -550,6 +637,14 @@ struct RawInput {
     text: String,
     mentions: Vec<String>,
     links: Vec<String>,
+    pdf_pages: Option<Vec<crate::pdf::PdfPage>>,
+    reject_reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedPage {
+    number: usize,
+    text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -564,6 +659,7 @@ struct PreparedDoc {
     explicit_links: Vec<String>,
     resolved_links: Vec<String>,
     jev_score: Option<f32>,
+    pages: Vec<PreparedPage>,
 }
 
 #[derive(Clone, Debug)]
@@ -598,7 +694,7 @@ fn collect_inputs(path: &Path, out: &mut Vec<RawInput>) -> Result<()> {
                 collect_inputs(&entry, out)?;
             } else if let Some(ext) = entry.extension().and_then(|s| s.to_str()) {
                 let ext = ext.to_lowercase();
-                if ext == "md" || ext == "txt" || ext == "jsonl" {
+                if ext == "md" || ext == "txt" || ext == "jsonl" || ext == "pdf" {
                     collect_file_inputs(&entry, out)?;
                 }
             }
@@ -668,6 +764,8 @@ fn collect_file_inputs(path: &Path, out: &mut Vec<RawInput>) -> Result<()> {
                     text,
                     mentions,
                     links,
+                    pdf_pages: None,
+                    reject_reason: None,
                 });
             }
         }
@@ -695,11 +793,60 @@ fn collect_file_inputs(path: &Path, out: &mut Vec<RawInput>) -> Result<()> {
                 text,
                 mentions: Vec::new(),
                 links: Vec::new(),
+                pdf_pages: None,
+                reject_reason: None,
             });
+        }
+        "pdf" => {
+            let bytes = fs::read(path).map_err(|e| {
+                GlasError::msg(format!("failed to read {}: {}", path.display(), e))
+            })?;
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("untitled")
+                .to_string();
+            let source_url = format!("file://{}", path.display());
+            match crate::pdf::extract_pdf(&bytes) {
+                Ok(doc) => {
+                    let full_text = doc.combined_text();
+                    let title = doc.title.clone().unwrap_or_else(|| stem.clone());
+                    let year = doc
+                        .year
+                        .or_else(|| ingest::extract_year(&stem))
+                        .or_else(|| ingest::extract_year(&full_text));
+                    out.push(RawInput {
+                        origin: path.display().to_string(),
+                        title_hint: Some(title),
+                        section: String::new(),
+                        year,
+                        source_url,
+                        text: full_text,
+                        mentions: Vec::new(),
+                        links: Vec::new(),
+                        pdf_pages: Some(doc.pages),
+                        reject_reason: None,
+                    });
+                }
+                Err(e) => {
+                    out.push(RawInput {
+                        origin: path.display().to_string(),
+                        title_hint: Some(stem),
+                        section: String::new(),
+                        year: None,
+                        source_url,
+                        text: e.detail,
+                        mentions: Vec::new(),
+                        links: Vec::new(),
+                        pdf_pages: None,
+                        reject_reason: Some(e.reason.to_string()),
+                    });
+                }
+            }
         }
         _ => {
             return Err(GlasError::msg(format!(
-                "unsupported prepare input extension for {} (expected .txt, .md, or .jsonl)",
+                "unsupported prepare input extension for {} (expected .txt, .md, .jsonl, or .pdf)",
                 path.display()
             )))
         }

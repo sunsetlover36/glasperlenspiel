@@ -1053,7 +1053,7 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
                 collect_files(&e, out)?;
             } else if let Some(ext) = e.extension().and_then(|s| s.to_str()) {
                 let ext = ext.to_lowercase();
-                if ext == "md" || ext == "txt" || ext == "jsonl" || ext == "json" {
+                if ext == "md" || ext == "txt" || ext == "jsonl" || ext == "json" || ext == "pdf" {
                     out.push(e);
                 }
             }
@@ -1156,6 +1156,60 @@ fn parse_jsonl_file(path: &Path, raw: &mut Vec<RawBead>, doc_links: &mut Vec<(St
             vector,
             model,
         });
+    }
+    Ok(())
+}
+
+fn parse_pdf_file(
+    path: &Path,
+    raw: &mut Vec<RawBead>,
+    doc_links: &mut Vec<(String, Vec<String>)>,
+) -> Result<()> {
+    let bytes = fs::read(path).map_err(|e| {
+        GlasError::msg(format!("failed to read {}: {}", path.display(), e))
+    })?;
+    let doc = crate::pdf::extract_pdf(&bytes).map_err(|e| {
+        GlasError::msg(format!(
+            "{} '{}': {}",
+            e.reason,
+            path.display(),
+            e.detail
+        ))
+    })?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("untitled")
+        .to_string();
+    let title = doc.title.clone().unwrap_or_else(|| stem.clone());
+    let doc_key = slug(&title);
+    let full_text = doc.combined_text();
+    let year = doc
+        .year
+        .or_else(|| extract_year(&stem))
+        .or_else(|| extract_year(&full_text));
+    let base_source_url = format!("file://{}", path.display());
+    let links = parse_wikilinks(&full_text);
+    if !links.is_empty() {
+        doc_links.push((doc_key.clone(), links));
+    }
+    for page in &doc.pages {
+        let section_label = format!("p. {}", page.number);
+        let chunks = crate::prepare::chunk_document(&page.text, &section_label);
+        let source_url = crate::pdf::page_source_url(&base_source_url, page.number);
+        for (section, chunk) in chunks {
+            raw.push(RawBead {
+                doc_key: doc_key.clone(),
+                title: title.clone(),
+                section,
+                year,
+                source_url: source_url.clone(),
+                snippet: truncate_chars(&chunk, 180),
+                full_text: chunk,
+                vector: None,
+                model: None,
+            });
+        }
     }
     Ok(())
 }
@@ -1295,7 +1349,7 @@ pub fn ingest_path_with_options(
     collect_files(path, &mut files)?;
     if files.is_empty() {
         return Err(GlasError::msg(format!(
-            "no .md/.txt/.jsonl files found at {}",
+            "no .md/.txt/.jsonl/.pdf files found at {}",
             path.display()
         )));
     }
@@ -1310,6 +1364,7 @@ pub fn ingest_path_with_options(
         match ext.as_str() {
             "jsonl" => parse_jsonl_file(f, &mut raw, &mut doc_links)?,
             "json" => parse_json_array_file(f, &mut raw, &mut doc_links)?,
+            "pdf" => parse_pdf_file(f, &mut raw, &mut doc_links)?,
             _ => parse_text_doc(f, &mut raw, &mut doc_links)?,
         }
     }

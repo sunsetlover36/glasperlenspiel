@@ -8,7 +8,7 @@ Instead of chatting with an LLM or scrolling a feed, you load a local library of
 - **Refract one idea through another** (`A >> B`, non-commutative)
 - **Follow citations & analogies** (`A >> links`, `A : B :: C : ?`)
 - **Travel in time** (`(A @ 1960..1978) - (A @ 2005..2025)`)
-- **Cultivate personal taste** (`let me`, `me += ...`, `me -= ...`), inspect your taste map (`:map me`), and steer a web crawler with it (`:crawl <url> by me`; use `pick K1 K3` in the staging preview to ingest only chosen documents)
+- **Cultivate personal taste** (`let me`, `me += ...`, `me -= ...`), inspect your taste map (`:map me`), and steer a web crawler with it (`:crawl <url> by me`; use `pick K1 K3` in the staging preview to ingest only chosen documents, or `exclude K3 K7` to ingest everything except them)
 - **Solve equations & test universal claims** (`solve`, `every`)
 
 Once a cartridge is embedded on disk, **all play is 100% offline with zero generative LLM calls** (except optional `:ask`, `:prepare`, and Jev `:lens` commands).
@@ -199,8 +199,8 @@ Meta-commands do not increment the move counter.
 | `:symbols` | List cultivated personal symbols and Jev lenses |
 | `:delete <name> [name...]` | Remove personal symbol(s) and/or Jev lens(es) from `meta.sqlite` (aliases: `:del`, `:forget`, `:rm`; disabled inside `:load` overlay) |
 | `:lens <name> [@ <seed>] = "<rubric>"` | Score 120 distinct docs via Typesafe Jev, cache `jev_scores`, show coverage & card |
-| `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl` (file or dir), preview kept/rejected, ingest & hot-reload. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
-| `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`show`, hot-reload |
+| `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl`/`.pdf` (file or dir), preview kept/rejected, ingest & hot-reload. Text-layer PDFs keep page sections `p. N` and `#page=N` URLs; scanned/empty PDFs reject as `scanned_or_unreadable_pdf`. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
+| `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`exclude`/`show`, hot-reload. Explicit `.pdf` seeds are extracted page-by-page; `.pdf` links found inside HTML stay skipped by default |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
 | `:ask "question"` / `:ask [<expr>] ["question"]` / `:ask [#3, #4] ["question"]` | Optional OpenRouter query: `:ask "question"` is general chat; `:ask <expr>` explains its witnesses; `:ask <expr> "question"` answers from those passages; `:ask [#3, #4]` selects exact witnesses from the last card |
 | `:help` / `:help "question"` | Static syntax reference, or ask the glas syntax tutor (LLM) how to express something |
@@ -253,6 +253,8 @@ OPENROUTER_API_KEY=... JEV_API_KEY=... glas prepare ./raw-notes \
 OPENROUTER_API_KEY=... glas ingest ./prepared/clean.jsonl --cartridge ./cartridges/canon
 ```
 
+Local `.pdf` files are accepted by `:add`, `glas ingest`, and `glas prepare`. Only text-layer PDFs are supported: each valid page is chunked under one shared `doc_key` with `section = "p. <N>"` and `source_url = "<base>#page=<N>"`; empty/scanned/garbled PDFs are rejected as `scanned_or_unreadable_pdf`.
+
 ### 4. Algebra-Steered Web Crawling (`glas crawl` & `:crawl`)
 
 Crawl web essays deterministically (no generative LLM; optional Jev page/link gate; caches responses & verdicts in `crawl_cache.sqlite` next to `--out`):
@@ -287,7 +289,7 @@ TempleOS >> "Socrates"
 
 `:links` does not write to the cartridge, staging output, or move counter. Existing seed pages are traversed (not re-ingested) when `--depth > 0`, so hubs already in your cartridge remain launch points for new material.
 
-When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Crawl output stays quiet (no spinner or per-page traces). On completion, preview `[Y/n/inspect/pick/show/open]` lets you inspect `K1..` (kept by default; `inspect rejected` / `inspect all` show rejected lists), view details with `show K1` / `show K1-K3` or `open K1`, select a subset with `pick K1 K3` or `pick K1-K3` (rejected `R*` are never ingestible), then `y` to ingest the selection and hot-reload the live cartridge in place without losing your move tree, `_`, or symbols.
+When `--no-jev` is omitted and a Jev key is present, Jev gates pages (`--rubric "..."`, `--min-score N`, default `0.35`) while still traversing outgoing links from hub/index pages (including existing skipped pages when `--depth > 0`; Wikipedia articles also pull their wikilinks through the MediaWiki API). Crawl output stays quiet (no spinner or per-page traces). On completion, preview `[Y/n/inspect/pick/exclude/show/open]` lets you inspect `K1..` (kept by default; `inspect rejected` / `inspect all` show rejected lists), view details with `show K1` / `show K1-K3` or `open K1`, select a subset with `pick K1 K3` or `pick K1-K3`, exclude a subset from the current selection with `exclude K3 K7` or `exclude K3-K6` (rejected `R*` are never ingestible), then `y` to ingest the selection and hot-reload the live cartridge in place without losing your move tree, `_`, or symbols.
 
 ### 5. Calibrated Jev Lenses (`glas lens` & `:lens`)
 
@@ -336,6 +338,6 @@ Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0` and is 
 cargo test
 ```
 
-Runs deterministic offline tests over synthetic fixtures (no network or API keys required), covering bit-identical determinism, `doc_key` deduplication, orthogonal rejection, honest `∅`, non-commutativity and non-starvation of `>>`, live vs frozen bindings, execution-based `solve` / `every`, `3CosMul` rotor analogies, time-slice re-anchoring, `:map`/`^N`, `:ask`, `crawl`, and `prepare`.
+Runs deterministic offline tests over synthetic fixtures (no network or API keys required), covering bit-identical determinism, `doc_key` deduplication, orthogonal rejection, honest `∅`, non-commutativity and non-starvation of `>>`, live vs frozen bindings, execution-based `solve` / `every`, `3CosMul` rotor analogies, time-slice re-anchoring, `:map`/`^N`, `:ask`, PDF page extraction/rejection, `crawl`, and `prepare`.
 
 </details>

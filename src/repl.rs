@@ -525,14 +525,36 @@ pub fn build_inspect_items(
 
 /// Parse a `pick` selection such as `K1 K3`, `K1,K3`, `K1-K3`, `all`, or `none`.
 pub fn parse_pick_selection(arg: &str, items: &[InspectItem]) -> Result<BTreeSet<String>> {
+    parse_kept_selection(arg, items, "pick")
+}
+
+/// Parse an `exclude` selection using the same K-id/range syntax as `pick`.
+pub fn parse_exclude_selection(arg: &str, items: &[InspectItem]) -> Result<BTreeSet<String>> {
+    parse_kept_selection(arg, items, "exclude")
+}
+
+/// Subtract `excluded` ids from `base`, preserving `base` order semantics.
+pub fn subtract_selection(
+    base: &BTreeSet<String>,
+    excluded: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    base.difference(excluded).cloned().collect()
+}
+
+fn parse_kept_selection(
+    arg: &str,
+    items: &[InspectItem],
+    verb: &str,
+) -> Result<BTreeSet<String>> {
     let tokens: Vec<&str> = arg
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
         .collect();
     if tokens.is_empty() {
-        return Err(GlasError::msg(
-            "usage: pick K1 K3 [K4-K6 | all | none]",
-        ));
+        return Err(GlasError::msg(format!(
+            "usage: {} K1 K3 [K4-K6 | all | none]",
+            verb
+        )));
     }
     let mut selected = BTreeSet::new();
     for token in &tokens {
@@ -546,7 +568,10 @@ pub fn parse_pick_selection(arg: &str, items: &[InspectItem]) -> Result<BTreeSet
         }
         if matches!(lower.as_str(), "none" | "clear") {
             if tokens.len() != 1 {
-                return Err(GlasError::msg("pick none cannot be combined with other ids"));
+                return Err(GlasError::msg(format!(
+                    "{} none cannot be combined with other ids",
+                    verb
+                )));
             }
             return Ok(BTreeSet::new());
         }
@@ -556,15 +581,21 @@ pub fn parse_pick_selection(arg: &str, items: &[InspectItem]) -> Result<BTreeSet
         {
             let (a, b) = (a.trim(), b.trim());
             let start = parse_kept_id_number(a).ok_or_else(|| {
-                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3 or K1..K3)", token))
+                GlasError::msg(format!(
+                    "invalid {} range '{}' (expected K1-K3 or K1..K3)",
+                    verb, token
+                ))
             })?;
             let end = parse_kept_id_number(b).ok_or_else(|| {
-                GlasError::msg(format!("invalid pick range '{}' (expected K1-K3 or K1..K3)", token))
+                GlasError::msg(format!(
+                    "invalid {} range '{}' (expected K1-K3 or K1..K3)",
+                    verb, token
+                ))
             })?;
             if start > end {
                 return Err(GlasError::msg(format!(
-                    "invalid pick range '{}': start is greater than end",
-                    token
+                    "invalid {} range '{}': start is greater than end",
+                    verb, token
                 )));
             }
             for n in start..=end {
@@ -3733,7 +3764,7 @@ impl Session {
         let mut selected_ids: Option<BTreeSet<String>> = None;
         loop {
             print!(
-                "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect/pick/show/open] ",
+                "Ingest {} chunk(s) from {} doc(s) into {}? [Y/n/inspect/pick/exclude/show/open] ",
                 prompt_chunks,
                 prompt_docs,
                 cart_dir.display()
@@ -3761,7 +3792,10 @@ impl Session {
                     let ids = if rest.is_empty() {
                         match &selected_ids {
                             Some(ids) if ids.is_empty() => {
-                                println!("{}", p.dim("nothing selected · use pick K1 K3 first"));
+                                println!(
+                                    "{}",
+                                    p.dim("nothing selected · use pick all or pick K1 K3 first")
+                                );
                                 continue;
                             }
                             Some(ids) => Some(ids.clone()),
@@ -3840,6 +3874,69 @@ impl Session {
                         Err(e) => println!("{} {}", p.red("!"), e),
                     }
                 }
+                "exclude" | "e" | "x" => {
+                    if rest.is_empty() {
+                        println!("{}", p.dim("usage: exclude K1 K3 | exclude K1-K3 | exclude all"));
+                        continue;
+                    }
+                    match parse_exclude_selection(rest, &inspect_items) {
+                        Ok(excluded) => {
+                            let base = match &selected_ids {
+                                Some(ids) => ids.clone(),
+                                None => default_ids
+                                    .clone()
+                                    .filter(|ids| !ids.is_empty())
+                                    .unwrap_or_else(|| {
+                                        inspect_items
+                                            .iter()
+                                            .filter(|it| it.kept)
+                                            .map(|it| it.id.clone())
+                                            .collect()
+                                    }),
+                            };
+                            let next = subtract_selection(&base, &excluded);
+                            let mut removed: Vec<String> = excluded
+                                .iter()
+                                .filter(|id| base.contains(*id))
+                                .cloned()
+                                .collect();
+                            removed.sort_by_key(|id| {
+                                parse_kept_id_number(id).unwrap_or(usize::MAX)
+                            });
+                            let (docs, _chunks) = selection_stats(&next);
+                            if removed.is_empty() {
+                                println!(
+                                    "{} {} · {} {} {}",
+                                    p.yellow("excluded"),
+                                    p.cyan("0 doc(s)"),
+                                    p.green("selected"),
+                                    p.cyan(&format!("{} of {} doc(s)", docs, kept_docs)),
+                                    p.dim("· pick all to reset")
+                                );
+                            } else if docs == 0 {
+                                println!(
+                                    "{} {} · {} {} {}",
+                                    p.yellow("excluded"),
+                                    p.cyan(&removed.join(", ")),
+                                    p.green("selected"),
+                                    p.cyan(&format!("0 of {} doc(s)", kept_docs)),
+                                    p.dim("· pick all to reset")
+                                );
+                            } else {
+                                println!(
+                                    "{} {} · {} {} {}",
+                                    p.yellow("excluded"),
+                                    p.cyan(&removed.join(", ")),
+                                    p.green("selected"),
+                                    p.cyan(&format!("{} of {} doc(s)", docs, kept_docs)),
+                                    p.dim("· [Y to ingest, pick all to reset]")
+                                );
+                            }
+                            selected_ids = Some(next);
+                        }
+                        Err(e) => println!("{} {}", p.red("!"), e),
+                    }
+                }
                 "show" | "s" => {
                     if rest.is_empty() {
                         println!("{}", p.dim("usage: show K1-K3 | show K1,K3 | show R1..R5 | show all"));
@@ -3898,7 +3995,7 @@ impl Session {
                     println!(
                         "{}",
                         p.dim(
-                            "please answer y, n, inspect, pick K1 K3, show K1-K3, show all, or open K1|R2"
+                            "please answer y, n, inspect, pick K1 K3, exclude K3 K7, show K1-K3, show all, or open K1|R2"
                         )
                     );
                 }

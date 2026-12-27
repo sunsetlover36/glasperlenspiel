@@ -16,6 +16,7 @@ use url::Url;
 use crate::algebra::{self, Crystal, LawMode};
 use crate::cartridge::CartridgeData;
 use crate::ingest;
+use crate::pdf;
 use crate::prepare::{self, JevScorer};
 use crate::{GlasError, Result};
 
@@ -202,6 +203,7 @@ fn fetch_wikipedia_extract(
             content_type: "text/plain; charset=utf-8".to_string(),
             final_url: original_url.to_string(),
             body: String::new(),
+            body_bytes: None,
             extra_anchors: Vec::new(),
         });
     }
@@ -247,6 +249,7 @@ fn fetch_wikipedia_extract(
         content_type: "text/plain; charset=utf-8".to_string(),
         final_url: resolved_url,
         body: extract,
+        body_bytes: None,
         extra_anchors,
     })
 }
@@ -413,7 +416,16 @@ pub struct FetchedPage {
     pub content_type: String,
     pub final_url: String,
     pub body: String,
+    pub body_bytes: Option<Vec<u8>>,
     pub extra_anchors: Vec<AnchorCandidate>,
+}
+
+impl FetchedPage {
+    pub fn raw_bytes(&self) -> &[u8] {
+        self.body_bytes
+            .as_deref()
+            .unwrap_or_else(|| self.body.as_bytes())
+    }
 }
 
 pub trait PageFetcher {
@@ -450,12 +462,14 @@ impl PageFetcher for ReqwestFetcher {
             .unwrap_or("")
             .to_string();
         let final_url = resp.url().to_string();
-        let body = resp.text().unwrap_or_default();
+        let bytes = resp.bytes().unwrap_or_default().to_vec();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         Ok(FetchedPage {
             status,
             content_type,
             final_url,
             body,
+            body_bytes: Some(bytes),
             extra_anchors: Vec::new(),
         })
     }
@@ -475,6 +489,7 @@ struct CrawledDoc {
     year: Option<i32>,
     source_url: String,
     full_text: String,
+    pages: Vec<ExtractedPage>,
     anchors: Vec<AnchorCandidate>,
     resolved_links: Vec<String>,
     jev_score: Option<f32>,
@@ -510,6 +525,7 @@ impl CrawlCache {
                 content_type TEXT NOT NULL,
                 final_url TEXT NOT NULL,
                 body TEXT NOT NULL,
+                body_blob BLOB,
                 fetched_at INTEGER NOT NULL,
                 extra_anchors TEXT NOT NULL DEFAULT '[]'
             );
@@ -526,22 +542,25 @@ impl CrawlCache {
             "ALTER TABLE http_cache ADD COLUMN extra_anchors TEXT NOT NULL DEFAULT '[]'",
             [],
         );
+        let _ = conn.execute("ALTER TABLE http_cache ADD COLUMN body_blob BLOB", []);
         Ok(Self { conn })
     }
 
     fn get_http(&self, url: &str) -> Result<Option<FetchedPage>> {
         let mut stmt = self.conn.prepare(
-            "SELECT status, content_type, final_url, body, extra_anchors FROM http_cache WHERE url = ?1",
+            "SELECT status, content_type, final_url, body, extra_anchors, body_blob FROM http_cache WHERE url = ?1",
         )?;
         let mut rows = stmt.query(params![url])?;
         if let Some(row) = rows.next()? {
             let raw_anchors: String = row.get(4).unwrap_or_else(|_| "[]".to_string());
             let extra_anchors = serde_json::from_str(&raw_anchors).unwrap_or_default();
+            let body_bytes: Option<Vec<u8>> = row.get(5).ok().flatten();
             Ok(Some(FetchedPage {
                 status: row.get::<_, i64>(0)? as u16,
                 content_type: row.get(1)?,
                 final_url: row.get(2)?,
                 body: row.get(3)?,
+                body_bytes,
                 extra_anchors,
             }))
         } else {
@@ -557,8 +576,8 @@ impl CrawlCache {
         let extra_anchors = serde_json::to_string(&page.extra_anchors)
             .unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
-            "INSERT OR REPLACE INTO http_cache (url, status, content_type, final_url, body, fetched_at, extra_anchors)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO http_cache (url, status, content_type, final_url, body, fetched_at, extra_anchors, body_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 url,
                 page.status as i64,
@@ -566,7 +585,8 @@ impl CrawlCache {
                 page.final_url,
                 page.body,
                 now,
-                extra_anchors
+                extra_anchors,
+                page.body_bytes.as_deref()
             ],
         )?;
         Ok(())
@@ -634,7 +654,7 @@ impl ExistingIndex {
                     .entry(normalize_ref(&title))
                     .or_insert_with(|| doc_key.clone());
             }
-            if let Some(canon) = canonicalize_url(&source_url) {
+            if let Some(canon) = canonicalize_crawl_url(&source_url) {
                 idx.urls
                     .entry(canon)
                     .or_insert_with(|| (doc_key.clone(), title.clone()));
@@ -671,10 +691,10 @@ fn canonicalize_crawl_seeds(seeds: &[String]) -> Result<Vec<String>> {
         if raw.starts_with("glas://") || raw.starts_with("file://") {
             continue;
         }
-        let Some(canon) = canonicalize_url(raw) else {
+        let Some(canon) = canonicalize_crawl_url(raw) else {
             continue;
         };
-        if is_filtered_url(&canon) {
+        if is_filtered_url_allowing_pdf(&canon) {
             continue;
         }
         if seen.insert(canon.clone()) {
@@ -840,7 +860,7 @@ pub fn crawl_urls_with_fetcher(
             if pages_fetched >= opts.max_pages {
                 break;
             }
-        if is_filtered_url(&url) {
+        if is_filtered_url_allowing_pdf(&url) {
             rejected.push(RejectedItem {
                 doc_key: ingest::slug(&title_from_url_str(&url)),
                 title: title_from_url_str(&url),
@@ -932,23 +952,68 @@ pub fn crawl_urls_with_fetcher(
         }
 
         let mime = effective_content_type(&page.content_type, &page.final_url, &page.body);
-        if mime != "text/html" && mime != "text/plain" {
+        let is_pdf = mime == "application/pdf";
+        let mut extracted = if is_pdf {
+            let source_url = canonicalize_url(&page.final_url)
+                .unwrap_or_else(|| pdf::clean_pdf_url(&page.final_url));
+            match pdf::extract_pdf(page.raw_bytes()) {
+                Ok(doc) => {
+                    let full_text = doc.combined_text();
+                    let title = doc
+                        .title
+                        .clone()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| title_from_url_str(&source_url));
+                    let year = doc
+                        .year
+                        .or_else(|| year_from_url(&source_url))
+                        .or_else(|| ingest::extract_year(&full_text));
+                    let pages = doc
+                        .pages
+                        .into_iter()
+                        .map(|p| ExtractedPage {
+                            number: p.number,
+                            text: p.text,
+                        })
+                        .collect();
+                    ExtractedArticle {
+                        title,
+                        year,
+                        canonical_url: Some(source_url),
+                        full_text,
+                        pages,
+                        anchors: Vec::new(),
+                    }
+                }
+                Err(e) => {
+                    let title = title_from_url_str(&source_url);
+                    rejected.push(RejectedItem {
+                        doc_key: ingest::slug(&title),
+                        title,
+                        reason: e.reason.to_string(),
+                        jev_score: None,
+                        full_text: e.detail,
+                        source_url,
+                    });
+                    continue;
+                }
+            }
+        } else if mime == "text/plain" {
+            extract_plain_text(&page.body, &page.final_url)
+        } else if mime == "text/html" {
+            extract_html_article(&page.body, &page.final_url)
+        } else {
             let source_url = canonicalize_url(&page.final_url).unwrap_or(page.final_url);
+            let title = title_from_url_str(&source_url);
             rejected.push(RejectedItem {
-                doc_key: ingest::slug(&title_from_url_str(&source_url)),
-                title: title_from_url_str(&source_url),
+                doc_key: ingest::slug(&title),
+                title,
                 reason: "unsupported_content_type".to_string(),
                 jev_score: None,
                 full_text: page.content_type.clone(),
                 source_url,
             });
             continue;
-        }
-
-        let mut extracted = if mime == "text/plain" {
-            extract_plain_text(&page.body, &page.final_url)
-        } else {
-            extract_html_article(&page.body, &page.final_url)
         };
         if !page.extra_anchors.is_empty() {
             extracted.anchors.extend(page.extra_anchors.clone());
@@ -965,7 +1030,7 @@ pub fn crawl_urls_with_fetcher(
         };
         let base_key = ingest::slug(&title);
         let word_count = extracted.full_text.split_whitespace().count();
-        if word_count < MIN_PAGE_WORDS {
+        if !is_pdf && word_count < MIN_PAGE_WORDS {
             rejected.push(RejectedItem {
                 doc_key: base_key,
                 title,
@@ -978,10 +1043,10 @@ pub fn crawl_urls_with_fetcher(
         }
 
         let existing_skip_reason = if opts.skip_existing {
-            if existing.doc_keys.contains(&base_key.to_lowercase()) {
-                Some("existing_doc_key")
-            } else if existing.urls.contains_key(&source_url) {
+            if existing.urls.contains_key(&source_url) {
                 Some("existing_source_url")
+            } else if existing.doc_keys.contains(&base_key.to_lowercase()) {
+                Some("existing_doc_key")
             } else {
                 None
             }
@@ -1129,6 +1194,7 @@ pub fn crawl_urls_with_fetcher(
         used_source_urls.insert(source_url.clone());
         seen_urls.insert(source_url.clone());
         let anchors = extracted.anchors;
+        let pages = extracted.pages;
         let steer_score = steer_scores_by_url.get(&source_url).copied();
         docs.push(CrawledDoc {
             doc_key,
@@ -1136,6 +1202,7 @@ pub fn crawl_urls_with_fetcher(
             year: extracted.year,
             source_url,
             full_text: extracted.full_text,
+            pages,
             anchors,
             resolved_links: Vec::new(),
             jev_score,
@@ -1253,6 +1320,42 @@ pub fn crawl_urls_with_fetcher(
     let mut clean_lines: Vec<String> = Vec::new();
     let mut kept_chunks = 0usize;
     for d in &docs {
+        if !d.pages.is_empty() {
+            let base_url = pdf::strip_page_fragment(&d.source_url);
+            let mut emitted = 0usize;
+            for page in &d.pages {
+                let section_label = format!("p. {}", page.number);
+                let chunks = prepare::chunk_document(&page.text, &section_label);
+                let page_url = pdf::page_source_url(&base_url, page.number);
+                for (section, chunk) in chunks {
+                    kept_chunks += 1;
+                    emitted += 1;
+                    let row = json!({
+                        "doc_key": d.doc_key,
+                        "title": d.title,
+                        "section": section,
+                        "year": d.year,
+                        "source_url": page_url,
+                        "snippet": truncate_chars(&chunk, 180),
+                        "full_text": chunk,
+                        "mentions": [],
+                        "links": d.resolved_links,
+                    });
+                    clean_lines.push(serde_json::to_string(&row)?);
+                }
+            }
+            if emitted == 0 {
+                rejected.push(RejectedItem {
+                    doc_key: d.doc_key.clone(),
+                    title: d.title.clone(),
+                    reason: "empty_chunks".to_string(),
+                    jev_score: None,
+                    full_text: d.full_text.clone(),
+                    source_url: d.source_url.clone(),
+                });
+            }
+            continue;
+        }
         let chunks = prepare::chunk_document(&d.full_text, "");
         if chunks.is_empty() {
             rejected.push(RejectedItem {
@@ -1434,11 +1537,18 @@ pub fn discover_links(
 }
 
 #[derive(Clone, Debug)]
+pub struct ExtractedPage {
+    pub number: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct ExtractedArticle {
     pub title: String,
     pub year: Option<i32>,
     pub canonical_url: Option<String>,
     pub full_text: String,
+    pub pages: Vec<ExtractedPage>,
     pub anchors: Vec<AnchorCandidate>,
 }
 
@@ -1462,11 +1572,17 @@ fn effective_content_type(raw_content_type: &str, final_url: &str, body: &str) -
     let path = url::Url::parse(final_url)
         .map(|u| u.path().to_ascii_lowercase())
         .unwrap_or_else(|_| final_url.to_ascii_lowercase());
+    if path.ends_with(".pdf") {
+        return "application/pdf".to_string();
+    }
     if path.ends_with(".txt") || path.ends_with(".text") || path.ends_with(".md") {
         return "text/plain".to_string();
     }
     let trimmed = body.trim_start();
     let head: String = trimmed.chars().take(1024).collect::<String>().to_ascii_lowercase();
+    if head.starts_with("%pdf-") {
+        return "application/pdf".to_string();
+    }
     if head.starts_with("<!doctype html")
         || head.starts_with("<html")
         || head.contains("<body")
@@ -1507,6 +1623,7 @@ fn extract_plain_text(body: &str, final_url: &str) -> ExtractedArticle {
         year,
         canonical_url: Some(final_url.to_string()),
         full_text,
+        pages: Vec::new(),
         anchors: Vec::new(),
     }
 }
@@ -1578,15 +1695,21 @@ pub fn extract_html_article(html: &str, final_url: &str) -> ExtractedArticle {
         year,
         canonical_url,
         full_text,
+        pages: Vec::new(),
         anchors,
     }
+}
+
+fn clean_title_markup(raw: &str) -> String {
+    let fragment = Html::parse_fragment(raw);
+    normalize_inline_ws(&fragment.root_element().text().collect::<String>())
 }
 
 fn extract_title(document: &Html, final_url: &str) -> String {
     let og_sel = Selector::parse("meta[property=\"og:title\"]").unwrap();
     if let Some(el) = document.select(&og_sel).next() {
         if let Some(content) = el.attr("content") {
-            let t = normalize_inline_ws(content);
+            let t = clean_title_markup(content);
             if !t.is_empty() {
                 return t;
             }
@@ -1594,7 +1717,7 @@ fn extract_title(document: &Html, final_url: &str) -> String {
     }
     let title_sel = Selector::parse("title").unwrap();
     if let Some(el) = document.select(&title_sel).next() {
-        let t = normalize_inline_ws(&el.text().collect::<String>());
+        let t = clean_title_markup(&el.text().collect::<String>());
         if !t.is_empty() {
             return t;
         }
@@ -1945,7 +2068,15 @@ pub fn canonicalize_url(raw: &str) -> Option<String> {
         let trimmed = path.trim_end_matches('/').to_string();
         u.set_path(if trimmed.is_empty() { "/" } else { &trimmed });
     }
-    Some(u.to_string())
+    let mut out = u.to_string();
+    if pdf::is_pdf_url(&out) {
+        let cleaned = pdf::clean_pdf_url(&out);
+        if let Ok(mut cu) = Url::parse(&cleaned) {
+            cu.set_fragment(None);
+            out = cu.to_string();
+        }
+    }
+    Some(out)
 }
 
 fn resolve_url(base_url: &str, href: &str) -> Option<String> {
@@ -1954,7 +2085,19 @@ fn resolve_url(base_url: &str, href: &str) -> Option<String> {
     canonicalize_url(joined.as_str())
 }
 
+fn canonicalize_crawl_url(raw: &str) -> Option<String> {
+    canonicalize_url(raw)
+}
+
 pub fn is_filtered_url(raw: &str) -> bool {
+    is_filtered_url_inner(raw, false)
+}
+
+fn is_filtered_url_allowing_pdf(raw: &str) -> bool {
+    is_filtered_url_inner(raw, true)
+}
+
+fn is_filtered_url_inner(raw: &str, allow_pdf: bool) -> bool {
     let Ok(u) = Url::parse(raw) else {
         return true;
     };
@@ -1963,7 +2106,9 @@ pub fn is_filtered_url(raw: &str) -> bool {
         return true;
     }
     let path = u.path().to_ascii_lowercase();
-    if CRAWL_SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext)) {
+    if CRAWL_SKIP_EXTENSIONS.iter().any(|ext| {
+        path.ends_with(ext) && !(allow_pdf && *ext == ".pdf")
+    }) {
         return true;
     }
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();

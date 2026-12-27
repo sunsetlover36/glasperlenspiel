@@ -200,7 +200,7 @@ Meta-commands do not increment the move counter.
 | `:delete <name> [name...]` | Remove personal symbol(s) and/or Jev lens(es) from `meta.sqlite` (aliases: `:del`, `:forget`, `:rm`; disabled inside `:load` overlay) |
 | `:lens <name> [@ <seed>] = "<rubric>"` | Score 120 distinct docs via Typesafe Jev, cache `jev_scores`, show coverage & card |
 | `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl`/`.pdf` (file or dir), preview kept/rejected, ingest & hot-reload. Text-layer PDFs keep page sections `p. N` and `#page=N` URLs; scanned/empty PDFs reject as `scanned_or_unreadable_pdf`. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
-| `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`exclude`/`show`, hot-reload. Explicit `.pdf` seeds are extracted page-by-page; `.pdf` links found inside HTML stay skipped by default |
+| `:crawl <url...\|expr> [flags]` | Web only: crawl one or more URLs (`:crawl url1 url2 ...`, or `--from-file urls.txt`) or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression. `--depth` defaults to `0` (seed pages only); optional `by <expr>` steering, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`exclude`/`show`, hot-reload. Explicit `.pdf` seeds are extracted page-by-page; `.pdf` links found inside HTML stay skipped by default |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
 | `:help` | Static syntax and command reference |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
@@ -272,7 +272,11 @@ Or live inside the REPL without leaving your game (`:crawl` is the single web en
 
 ```text
 :crawl https://example.com/essay --max-pages 20 by me - "crypto casino"
+:crawl https://a.example/one https://b.example/two --no-jev -y
+:crawl --from-file urls.txt --depth 0 --max-pages 50
 ```
+
+`:crawl` defaults to `--depth 0` (fetch only the supplied seed pages; add `--depth 1` to follow outgoing links). `--from-file <path>` reads one URL per line (blank lines and `# comments` ignored). Explicit URLs can be combined in one call: `:crawl url1 url2 ...`.
 
 You can also crawl directly from the current board — `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any crystal expression resolves its stored `source_url`s into up to 4 seeds:
 
@@ -285,6 +289,8 @@ TempleOS >> "Socrates"
 :crawl [^2, ^4] --max-pages 15 by ^1    # multi-seed crawl (round-robin seed URLs)
 :crawl (#1 + #2) --max-pages 15 by ^1   # quoted/parenthesized expressions work too
 ```
+
+`:crawl [^2, ^4]` does not crawl the full text of those clusters: it resolves the stored `source_url`s from their members/witnesses into seed URLs (up to 4 seeds) and round-robins them. Raw URLs (including `--from-file`) are not limited to 4 seeds, and `--max-pages` must be at least the number of seed URLs unless omitted (defaults to the seed count at depth 0).
 
 `:links` does not write to the cartridge, staging output, or move counter. Existing seed pages are traversed (not re-ingested) when `--depth > 0`, so hubs already in your cartridge remain launch points for new material.
 

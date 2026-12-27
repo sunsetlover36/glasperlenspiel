@@ -1156,6 +1156,8 @@ impl Validator for GlasHelper {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedAddCommand {
     pub target: String,
+    pub extra_targets: Vec<String>,
+    pub from_file: Option<String>,
     pub depth: Option<usize>,
     pub max_pages: Option<usize>,
     pub focus: Option<String>,
@@ -1316,7 +1318,7 @@ fn take_add_target_prefix(input: &str) -> Result<(String, String)> {
     }
     if end == 0 {
         return Err(GlasError::msg(
-            "usage: :add <local-path> [options] · :crawl <url-or-expr> [options] [by <expr>]",
+            "usage: :add <local-path> [options] · :crawl <url-or-expr> [more urls...] [options] [by <expr>]",
         ));
     }
     let target = input[..end].trim().to_string();
@@ -1354,9 +1356,19 @@ fn unquote_add_target(raw: &str) -> String {
 
 pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
     let (left, by_expr) = split_standalone_by(arg)?;
-    let (parsed_target, rest) = take_add_target_prefix(&left)?;
+    let trimmed_left = left.trim();
+    let (parsed_target, rest) = if trimmed_left.starts_with("--") {
+        (None, trimmed_left.to_string())
+    } else {
+        let (t, r) = take_add_target_prefix(trimmed_left)?;
+        (Some(t), r)
+    };
     let tokens = shell_tokens(&rest)?;
-    let target = Some(parsed_target);
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(t) = parsed_target {
+        targets.push(t);
+    }
+    let mut from_file: Option<String> = None;
     let mut depth = None;
     let mut max_pages = None;
     let mut focus = None;
@@ -1368,6 +1380,16 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
     while i < tokens.len() {
         let t = &tokens[i];
         match t.as_str() {
+            "--from-file" => {
+                i += 1;
+                let v = tokens
+                    .get(i)
+                    .ok_or_else(|| GlasError::msg("usage: --from-file <path>"))?;
+                if v.trim().is_empty() {
+                    return Err(GlasError::msg("--from-file path cannot be empty"));
+                }
+                from_file = Some(v.clone());
+            }
             "--depth" => {
                 i += 1;
                 let v = tokens.get(i).ok_or_else(|| GlasError::msg("usage: --depth <n>"))?;
@@ -1407,6 +1429,15 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
             other if other.starts_with("--") => {
                 return Err(GlasError::msg(format!("unknown :add/:crawl option '{}'", other)));
             }
+            other if other.starts_with("http://") || other.starts_with("https://") => {
+                targets.push(other.to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(GlasError::msg(format!(
+                    "unknown :add/:crawl option '{}'",
+                    other
+                )));
+            }
             other => {
                 return Err(GlasError::msg(format!(
                     "unexpected extra argument '{}' (quote paths or expressions containing spaces)",
@@ -1416,22 +1447,25 @@ pub fn parse_add_command(arg: &str) -> Result<ParsedAddCommand> {
         }
         i += 1;
     }
-    let target = target.ok_or_else(|| {
-        GlasError::msg("usage: :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-y|--yes] · :crawl <url-or-expr> [--depth N] [--max-pages N] [--focus \"...\"] [by <expr>]")
-    })?;
+    if targets.is_empty() && from_file.is_none() {
+        return Err(GlasError::msg(
+            "usage: :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-y|--yes] · :crawl <url-or-expr> [more urls...] [--from-file urls.txt] [--depth N] [--max-pages N] [--focus \"...\"] [by <expr>]",
+        ));
+    }
     if focus.is_some() && by_expr.is_some() {
         return Err(GlasError::msg(
             "cannot mix --focus and by <expr> in the same :add/:crawl call (use one)",
         ));
     }
-    if depth == Some(0) {
-        return Err(GlasError::msg("--depth must be greater than zero"));
-    }
     if max_pages == Some(0) {
         return Err(GlasError::msg("--max-pages must be greater than zero"));
     }
+    let target = targets.first().cloned().unwrap_or_default();
+    let extra_targets = targets.into_iter().skip(1).collect();
     Ok(ParsedAddCommand {
         target,
+        extra_targets,
+        from_file,
         depth,
         max_pages,
         focus,
@@ -2777,8 +2811,8 @@ impl Session {
                     "     :goto <n> · :back · :save <file> · :load <file> · :solve full".into(),
                     "     :lens <name> [@ <seed expr>] = \"<rubric>\" · :setup [show] · :quit".into(),
                     "     :add <local-path> [--rubric \"...\"] [--min-score N] [--no-jev] [-y]  (local .md/.txt/.jsonl/.pdf)".into(),
-                    "     :crawl <url-or-expr|[...]> [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y] [by <expr>]".into(),
-                    "       :crawl accepts a URL or a glas expression (#1, _, ^1, %4#2, @\"Title\", symbol); hot-reloads after ingest".into(),
+                    "     :crawl <url-or-expr|[...]> [more urls...] [--from-file urls.txt] [--depth N] [--max-pages N] [--focus \"...\"] [--rubric \"...\"] [--min-score N] [--no-jev] [-y] [by <expr>]".into(),
+                    "       :crawl accepts raw URL(s), --from-file (one URL per line), or a glas expression (#1, _, ^1, %4#2, @\"Title\", symbol); default --depth 0; hot-reloads after ingest".into(),
                     "       bridge(A, B) midpoint between two crystals; composable in any expression".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
                     "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :map [<expr>] [thr] · :help".into(),
@@ -2988,16 +3022,26 @@ impl Session {
         let p = Paint { color };
         let raw_target = parsed.target.clone();
         let normalized_target = unquote_add_target(&raw_target);
-        let is_url = normalized_target.starts_with("http://")
+        let target_is_url = normalized_target.starts_with("http://")
             || normalized_target.starts_with("https://");
-        let local_path_exists = !is_url && Path::new(&normalized_target).exists();
+        let local_path_exists =
+            !normalized_target.is_empty() && !target_is_url && Path::new(&normalized_target).exists();
+        let has_extra_targets = !parsed.extra_targets.is_empty();
         let crawl_options_present = parsed.depth.is_some()
             || parsed.max_pages.is_some()
             || parsed.focus.is_some()
-            || parsed.by_expr.is_some();
+            || parsed.by_expr.is_some()
+            || parsed.from_file.is_some()
+            || has_extra_targets;
         match cmd {
             ":add" => {
-                if is_url {
+                if parsed.from_file.is_some() {
+                    return Err(GlasError::msg("--from-file is only valid with :crawl"));
+                }
+                if has_extra_targets {
+                    return Err(GlasError::msg(":add accepts a single local path"));
+                }
+                if target_is_url {
                     return Err(GlasError::msg(
                         ":add ingests local files/dirs only; use :crawl <url-or-expr> for web sources",
                     ));
@@ -3020,6 +3064,14 @@ impl Session {
                         ":crawl handles web URLs and glas expressions; use :add {} for local files",
                         normalized_target
                     )));
+                }
+                if !normalized_target.is_empty()
+                    && !target_is_url
+                    && (parsed.from_file.is_some() || has_extra_targets)
+                {
+                    return Err(GlasError::msg(
+                        "cannot mix a glas expression with raw URL seeds",
+                    ));
                 }
             }
             _ => {}
@@ -3066,12 +3118,55 @@ impl Session {
             } else {
                 None
             };
+            let mut raw_urls: Vec<String> = Vec::new();
+            if target_is_url {
+                raw_urls.push(normalized_target.clone());
+            }
+            for extra in &parsed.extra_targets {
+                let u = unquote_add_target(extra);
+                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                    return Err(GlasError::msg(format!(
+                        ":crawl extra seed '{}' is not an http(s) URL",
+                        u
+                    )));
+                }
+                raw_urls.push(u);
+            }
+            if let Some(file) = parsed.from_file.as_deref() {
+                raw_urls.extend(crawl::read_url_list_file(Path::new(file))?);
+            }
+            let seeds = if !raw_urls.is_empty() {
+                raw_urls
+            } else {
+                let (_, seeds) = self.engine.resolve_crawl_seeds(&raw_target, 4)?;
+                seeds
+            };
+            if seeds.is_empty() {
+                return Err(GlasError::msg("no crawlable seed URLs provided"));
+            }
+            let depth = parsed.depth.unwrap_or(0);
+            if let Some(m) = parsed.max_pages {
+                if m < seeds.len() {
+                    return Err(GlasError::msg(format!(
+                        "--max-pages {} is smaller than {} seed URL(s)",
+                        m,
+                        seeds.len()
+                    )));
+                }
+            }
+            let max_pages = parsed.max_pages.unwrap_or_else(|| {
+                if depth == 0 {
+                    seeds.len()
+                } else {
+                    seeds.len().max(30)
+                }
+            });
             let opts = crawl::CrawlOptions {
                 out: out_path.clone(),
                 rejected_out: Some(rejected_path.clone()),
                 cartridge: Some(cart_dir.clone()),
-                depth: parsed.depth.unwrap_or(1),
-                max_pages: parsed.max_pages.unwrap_or(30),
+                depth,
+                max_pages,
                 same_domain: false,
                 skip_existing: true,
                 jev_gate: gate_enabled,
@@ -3081,12 +3176,7 @@ impl Session {
                 steer,
                 cache_dir: Some(staging_root.clone()),
             };
-            let summary = if is_url {
-                crawl::crawl_url(&normalized_target, &opts, scorer)?
-            } else {
-                let (_, seeds) = self.engine.resolve_crawl_seeds(&raw_target, 4)?;
-                crawl::crawl_urls(&seeds, &opts, scorer)?
-            };
+            let summary = crawl::crawl_urls(&seeds, &opts, scorer)?;
             (summary.kept_chunks, summary.top_docs)
         } else {
             let llm = prepare::OpenRouterChatClient::from_env().ok();

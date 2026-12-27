@@ -4228,6 +4228,7 @@ impl CrawlFakeFetcher {
                     body,
                     body_bytes: None,
                     extra_anchors: Vec::new(),
+                    page_title: None,
                 },
             );
         }
@@ -5163,7 +5164,7 @@ fn repl_add_local_and_crawl_by_expr_hot_reload() {
         let (seed_url, stop, handle, log) = spawn_local_http_server(routes);
         let crawl_lines = session
             .handle_line(
-                &format!(":crawl {} --max-pages 2 -y by me - B", seed_url),
+                &format!(":crawl {} --depth 1 --max-pages 2 -y by me - B", seed_url),
                 false,
             )
             .unwrap();
@@ -5180,6 +5181,127 @@ fn repl_add_local_and_crawl_by_expr_hot_reload() {
         );
         assert!(session.engine.data().centroids.contains_key("alpha_child"));
         assert!(!session.engine.data().centroids.contains_key("beta_child"));
+    });
+}
+
+#[test]
+fn repl_multi_url_and_from_file_crawl_defaults_depth_zero() {
+    with_empty_embedding_keys(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let cart_dir = tmp.path().join("multi-url-cart");
+        let dim = ingest::LOCAL_DIM;
+        let model = format!("local-hash-{}", dim);
+        let items = vec![NewBead {
+            doc_key: "base_doc".to_string(),
+            title: "Base Doc".to_string(),
+            section: "Lead".to_string(),
+            year: None,
+            source_url: "test://base".to_string(),
+            snippet: "base".to_string(),
+            full_text: "base doc".to_string(),
+            model: model.clone(),
+            vector: ingest::hash_embed_dim("Base Doc", dim),
+        }];
+        Cartridge::create(&cart_dir, &items, &[]).unwrap();
+        let mut session = Session::new(Engine::open(&cart_dir).unwrap());
+
+        let seed_html = crawl_html_doc(
+            "Seed Page",
+            &[crawl_long_para("Seed prose.", 170)],
+            &[("/child", "Child One")],
+        );
+        let second_html = crawl_html_doc(
+            "Second Page",
+            &[crawl_long_para("Second prose.", 170)],
+            &[("/child2", "Child Two")],
+        );
+        let seed_two_html = crawl_html_doc(
+            "Seed Two",
+            &[crawl_long_para("Seed two prose.", 170)],
+            &[("/child3", "Child Three")],
+        );
+        let second_two_html = crawl_html_doc(
+            "Second Two",
+            &[crawl_long_para("Second two prose.", 170)],
+            &[],
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/seed".to_string(), seed_html);
+        routes.insert("/b".to_string(), second_html);
+        routes.insert("/seed2".to_string(), seed_two_html);
+        routes.insert("/b2".to_string(), second_two_html);
+        routes.insert(
+            "/child".to_string(),
+            crawl_html_doc("Child One", &[crawl_long_para("Child one prose.", 170)], &[]),
+        );
+        routes.insert(
+            "/child2".to_string(),
+            crawl_html_doc("Child Two", &[crawl_long_para("Child two prose.", 170)], &[]),
+        );
+        routes.insert(
+            "/child3".to_string(),
+            crawl_html_doc("Child Three", &[crawl_long_para("Child three prose.", 170)], &[]),
+        );
+        let (seed_url, stop, handle, log) = spawn_local_http_server(routes);
+        let base = seed_url.trim_end_matches("/seed");
+        let b_url = format!("{}/b", base);
+        let seed_two_url = format!("{}/seed2", base);
+        let b_two_url = format!("{}/b2", base);
+
+        let urls_file = tmp.path().join("urls.txt");
+        std::fs::write(
+            &urls_file,
+            format!("# seeds\n{}\n\n{}  # second\n", seed_url, b_url),
+        )
+        .unwrap();
+        let out = session
+            .handle_line(
+                &format!(":crawl --from-file {} --no-jev -y", urls_file.display()),
+                false,
+            )
+            .unwrap()
+            .join("\n");
+        assert!(out.contains("hot-reloaded"), "output: {}", out);
+        {
+            let paths = log.lock().unwrap().clone();
+            assert!(paths.iter().any(|p| p == "/seed"), "missing /seed: {:?}", paths);
+            assert!(paths.iter().any(|p| p == "/b"), "missing /b: {:?}", paths);
+            assert!(
+                !paths.iter().any(|p| p == "/child" || p == "/child2"),
+                "depth default must be 0: {:?}",
+                paths
+            );
+        }
+        assert!(session.engine.data().centroids.contains_key("seed_page"));
+        assert!(session.engine.data().centroids.contains_key("second_page"));
+        assert!(!session.engine.data().centroids.contains_key("child_one"));
+        assert!(!session.engine.data().centroids.contains_key("child_two"));
+
+        log.lock().unwrap().clear();
+        let out2 = session
+            .handle_line(
+                &format!(":crawl {} {} --no-jev -y", seed_two_url, b_two_url),
+                false,
+            )
+            .unwrap()
+            .join("\n");
+        assert!(out2.contains("hot-reloaded"), "output: {}", out2);
+        {
+            let paths = log.lock().unwrap().clone();
+            assert!(paths.iter().any(|p| p == "/seed2"), "missing /seed2: {:?}", paths);
+            assert!(paths.iter().any(|p| p == "/b2"), "missing /b2: {:?}", paths);
+            assert!(
+                !paths.iter().any(|p| p == "/child3"),
+                "inline multi URL default depth must be 0: {:?}",
+                paths
+            );
+        }
+        assert!(session.engine.data().centroids.contains_key("seed_two"));
+        assert!(session.engine.data().centroids.contains_key("second_two"));
+        assert!(!session.engine.data().centroids.contains_key("child_three"));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
     });
 }
 
@@ -5518,6 +5640,7 @@ fn crawl_traverses_extra_anchors_from_plain_text_wikipedia_fetcher() {
                         anchor_text: "Child".to_string(),
                         surrounding_context: String::new(),
                     }],
+                    page_title: None,
                 })
             } else {
                 Ok(crawl::FetchedPage {
@@ -5527,6 +5650,7 @@ fn crawl_traverses_extra_anchors_from_plain_text_wikipedia_fetcher() {
                     body: self.child_html.clone(),
                     body_bytes: None,
                     extra_anchors: Vec::new(),
+                    page_title: None,
                 })
             }
         }
@@ -5980,6 +6104,24 @@ fn repl_add_accepts_rubric_and_min_score() {
     assert_eq!(local.rubric.as_deref(), Some("Personal notes"));
     assert_eq!(local.min_score, Some(0.2));
     assert!(local.yes);
+
+    let multi = glas::repl::parse_add_command(
+        "https://example.com/a https://example.com/b --depth 0",
+    )
+    .unwrap();
+    assert_eq!(multi.target, "https://example.com/a");
+    assert_eq!(multi.extra_targets, vec!["https://example.com/b"]);
+    assert_eq!(multi.depth, Some(0));
+
+    let from_file = glas::repl::parse_add_command(
+        "--from-file urls.txt --depth 1 --no-jev",
+    )
+    .unwrap();
+    assert_eq!(from_file.target, "");
+    assert!(from_file.extra_targets.is_empty());
+    assert_eq!(from_file.from_file.as_deref(), Some("urls.txt"));
+    assert_eq!(from_file.depth, Some(1));
+    assert!(from_file.no_jev);
 
     assert!(glas::repl::parse_add_command("https://example.com -q").is_err());
     assert!(glas::repl::parse_add_command("https://example.com -v").is_err());
@@ -6859,7 +7001,7 @@ fn repl_links_preview_and_crawl_from_witness_expression() {
         );
 
         let crawl_lines = session
-            .handle_line(":crawl #1 --max-pages 2 -y by me", false)
+            .handle_line(":crawl #1 --depth 1 --max-pages 2 -y by me", false)
             .unwrap()
             .join("\n");
         assert!(crawl_lines.contains("Alpha Child"), "got: {}", crawl_lines);
@@ -8625,6 +8767,7 @@ impl crawl::PageFetcher for PdfFetcher {
             body: String::from_utf8_lossy(&self.bytes).into_owned(),
             body_bytes: Some(self.bytes.clone()),
             extra_anchors: Vec::new(),
+            page_title: None,
         })
     }
 }

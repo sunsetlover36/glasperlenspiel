@@ -205,6 +205,7 @@ fn fetch_wikipedia_extract(
             body: String::new(),
             body_bytes: None,
             extra_anchors: Vec::new(),
+            page_title: None,
         });
     }
     let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -212,11 +213,17 @@ fn fetch_wikipedia_extract(
     let mut extract = String::new();
     let mut resolved_url = original_url.to_string();
     let mut extra_anchors = Vec::new();
+    let mut page_title = None;
     if let Some(obj) = pages {
         if let Some(page) = obj.values().next() {
             if let Some(e) = page.get("extract").and_then(|v| v.as_str()) {
                 extract = e.replace("\r\n", "\n");
             }
+            page_title = page
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             if let Some(u) = page.get("fullurl").and_then(|v| v.as_str()) {
                 if !u.trim().is_empty() {
                     resolved_url = u.to_string();
@@ -251,6 +258,7 @@ fn fetch_wikipedia_extract(
         body: extract,
         body_bytes: None,
         extra_anchors,
+        page_title,
     })
 }
 
@@ -418,6 +426,7 @@ pub struct FetchedPage {
     pub body: String,
     pub body_bytes: Option<Vec<u8>>,
     pub extra_anchors: Vec<AnchorCandidate>,
+    pub page_title: Option<String>,
 }
 
 impl FetchedPage {
@@ -471,6 +480,7 @@ impl PageFetcher for ReqwestFetcher {
             body,
             body_bytes: Some(bytes),
             extra_anchors: Vec::new(),
+            page_title: None,
         })
     }
 }
@@ -527,7 +537,8 @@ impl CrawlCache {
                 body TEXT NOT NULL,
                 body_blob BLOB,
                 fetched_at INTEGER NOT NULL,
-                extra_anchors TEXT NOT NULL DEFAULT '[]'
+                extra_anchors TEXT NOT NULL DEFAULT '[]',
+                page_title TEXT
             );
             CREATE TABLE IF NOT EXISTS jev_cache (
                 model TEXT NOT NULL,
@@ -543,18 +554,20 @@ impl CrawlCache {
             [],
         );
         let _ = conn.execute("ALTER TABLE http_cache ADD COLUMN body_blob BLOB", []);
+        let _ = conn.execute("ALTER TABLE http_cache ADD COLUMN page_title TEXT", []);
         Ok(Self { conn })
     }
 
     fn get_http(&self, url: &str) -> Result<Option<FetchedPage>> {
         let mut stmt = self.conn.prepare(
-            "SELECT status, content_type, final_url, body, extra_anchors, body_blob FROM http_cache WHERE url = ?1",
+            "SELECT status, content_type, final_url, body, extra_anchors, body_blob, page_title FROM http_cache WHERE url = ?1",
         )?;
         let mut rows = stmt.query(params![url])?;
         if let Some(row) = rows.next()? {
             let raw_anchors: String = row.get(4).unwrap_or_else(|_| "[]".to_string());
             let extra_anchors = serde_json::from_str(&raw_anchors).unwrap_or_default();
             let body_bytes: Option<Vec<u8>> = row.get(5).ok().flatten();
+            let page_title: Option<String> = row.get(6).ok().flatten();
             Ok(Some(FetchedPage {
                 status: row.get::<_, i64>(0)? as u16,
                 content_type: row.get(1)?,
@@ -562,6 +575,7 @@ impl CrawlCache {
                 body: row.get(3)?,
                 body_bytes,
                 extra_anchors,
+                page_title,
             }))
         } else {
             Ok(None)
@@ -576,8 +590,8 @@ impl CrawlCache {
         let extra_anchors = serde_json::to_string(&page.extra_anchors)
             .unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
-            "INSERT OR REPLACE INTO http_cache (url, status, content_type, final_url, body, fetched_at, extra_anchors, body_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO http_cache (url, status, content_type, final_url, body, fetched_at, extra_anchors, body_blob, page_title)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 url,
                 page.status as i64,
@@ -586,7 +600,8 @@ impl CrawlCache {
                 page.body,
                 now,
                 extra_anchors,
-                page.body_bytes.as_deref()
+                page.body_bytes.as_deref(),
+                page.page_title.as_deref()
             ],
         )?;
         Ok(())
@@ -665,6 +680,45 @@ impl ExistingIndex {
         }
         Ok(idx)
     }
+}
+
+pub fn read_url_list_file(path: &Path) -> Result<Vec<String>> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        GlasError::msg(format!(
+            "--from-file: failed to read {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    let mut urls = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let mut t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(pos) = t.find(" #") {
+            t = t[..pos].trim();
+        }
+        for part in t.split_whitespace() {
+            let u = part.trim_matches(|c| c == '"' || c == '\'');
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return Err(GlasError::msg(format!(
+                    "--from-file {} line {}: expected http(s) URL, got '{}'",
+                    path.display(),
+                    idx + 1,
+                    part
+                )));
+            }
+            urls.push(u.to_string());
+        }
+    }
+    if urls.is_empty() {
+        return Err(GlasError::msg(format!(
+            "--from-file {}: no URLs found",
+            path.display()
+        )));
+    }
+    Ok(urls)
 }
 
 fn validate_crawl_opts(opts: &CrawlOptions, jev: Option<&dyn JevScorer>) -> Result<()> {
@@ -999,7 +1053,7 @@ pub fn crawl_urls_with_fetcher(
                 }
             }
         } else if mime == "text/plain" {
-            extract_plain_text(&page.body, &page.final_url)
+            extract_plain_text(&page.body, &page.final_url, page.page_title.as_deref())
         } else if mime == "text/html" {
             extract_html_article(&page.body, &page.final_url)
         } else {
@@ -1474,7 +1528,7 @@ pub fn discover_links(
             continue;
         }
         let mut extracted = if mime == "text/plain" {
-            extract_plain_text(&page.body, &page.final_url)
+            extract_plain_text(&page.body, &page.final_url, page.page_title.as_deref())
         } else {
             extract_html_article(&page.body, &page.final_url)
         };
@@ -1605,7 +1659,7 @@ fn effective_content_type(raw_content_type: &str, final_url: &str, body: &str) -
     mime
 }
 
-fn extract_plain_text(body: &str, final_url: &str) -> ExtractedArticle {
+fn extract_plain_text(body: &str, final_url: &str, page_title: Option<&str>) -> ExtractedArticle {
     let paragraphs: Vec<String> = body
         .split("\n\n")
         .map(|p| normalize_inline_ws(p))
@@ -1616,7 +1670,11 @@ fn extract_plain_text(body: &str, final_url: &str) -> ExtractedArticle {
     } else {
         paragraphs.join("\n\n")
     };
-    let title = plain_text_title(body).unwrap_or_else(|| title_from_url_str(final_url));
+    let title = page_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| plain_text_title(body).unwrap_or_else(|| title_from_url_str(final_url)));
     let year = ingest::extract_year(&full_text).or_else(|| year_from_url(final_url));
     ExtractedArticle {
         title,
@@ -2181,4 +2239,20 @@ pub fn group_kept_rows(rows: &[Value]) -> Vec<(String, String, usize)> {
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wikipedia_page_title_overrides_truncated_plain_text_lead() {
+        let body = "Lý Thái Tổ (\nLý Thái Tổ (Hán tự: 李太祖; 974–1028) was the founder of the Lý dynasty.\n\nHe moved the capital to Thăng Long.";
+        let article = extract_plain_text(
+            body,
+            "https://vi.wikipedia.org/wiki/L%C3%BD_Th%C3%A1i_T%E1%BB%95",
+            Some("Lý Thái Tổ"),
+        );
+        assert_eq!(article.title, "Lý Thái Tổ");
+    }
 }

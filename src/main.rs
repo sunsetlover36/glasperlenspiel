@@ -72,22 +72,26 @@ enum Commands {
         #[arg(long, default_value_t = 0.35)]
         min_score: f32,
     },
-    /// Crawl a web seed (no LLM) and emit clean .jsonl ready for `glas ingest`
+    /// Crawl one or more web seeds (no LLM) and emit clean .jsonl ready for `glas ingest`
     Crawl {
-        /// Starting URL (e.g. https://yesterweb.org/no-to-web3/)
-        url: String,
+        /// Starting URL(s) (e.g. https://yesterweb.org/no-to-web3/)
+        #[arg(value_name = "URL")]
+        urls: Vec<String>,
+        /// Read additional seed URLs from a file (one URL per line; # comments allowed)
+        #[arg(long = "from-file")]
+        from_file: Option<PathBuf>,
         /// Clean .jsonl output ready for `glas ingest`
         #[arg(long)]
         out: PathBuf,
         /// Rejected records JSONL (defaults to <out>.rejected.jsonl)
         #[arg(long)]
         rejected_out: Option<PathBuf>,
-        /// Following depth (1 = seed page + 1 hop of its content links)
-        #[arg(long, default_value_t = 1)]
-        depth: usize,
-        /// Maximum total pages fetched including the seed
-        #[arg(long, default_value_t = 30)]
-        max_pages: usize,
+        /// Following depth (0 = seed pages only; 1 = seed page + 1 hop of its content links)
+        #[arg(long)]
+        depth: Option<usize>,
+        /// Maximum total pages fetched across all seeds
+        #[arg(long)]
+        max_pages: Option<usize>,
         /// Stay on the seed host instead of following cross-domain essay links
         #[arg(long, default_value_t = false)]
         same_domain: bool,
@@ -211,7 +215,8 @@ fn main() {
             })
         }
         Some(Commands::Crawl {
-            url,
+            urls,
+            from_file,
             out,
             rejected_out,
             depth,
@@ -248,55 +253,86 @@ fn main() {
                     "use either --focus or --by/--steer, not both",
                 ))
             } else {
-                let steer_res: glas::Result<Option<crawl::SteerTarget>> =
-                    if let Some(expr) = steer_expr.as_deref() {
-                        Engine::open(&cartridge).and_then(|mut engine| {
-                            let crystal = engine.eval_steer_crystal(expr)?;
-                            Ok(Some(crawl::SteerTarget {
-                                crystal,
-                                data: engine.cartridge.data.clone(),
-                                mode: engine.law,
-                                cartridge_dir: cartridge.clone(),
-                            }))
-                        })
-                    } else {
-                        Ok(None)
-                    };
-                steer_res.and_then(|steer| {
-                    let opts = crawl::CrawlOptions {
-                        out: out.clone(),
-                        rejected_out,
-                        cartridge: Some(cartridge.clone()),
-                        depth,
-                        max_pages,
-                        same_domain,
-                        skip_existing,
-                        jev_gate: !no_jev_gate && jev_client.is_some(),
-                        rubric,
-                        min_score,
-                        focus,
-                        steer,
-                        cache_dir: None,
-                    };
-                    let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
-                    crawl::crawl_url(&url, &opts, scorer).and_then(|_| {
-                        if ingest {
-                            ingest::ingest_path_with_options(&out, &cartridge, None, false)
-                                .map(|n| {
-                                    eprintln!(
-                                        "ingested {} bead(s) into {}",
-                                        n,
-                                        cartridge.display()
-                                    );
-                                })
-                        } else {
-                            eprintln!(
-                                "[crawl] ready to ingest: glas ingest {} --cartridge {}",
-                                out.display(),
-                                cartridge.display()
-                            );
-                            Ok(())
+                let seed_res: glas::Result<(Vec<String>, usize, usize)> = (|| {
+                    let mut seeds = urls;
+                    if let Some(file) = from_file.as_deref() {
+                        seeds.extend(crawl::read_url_list_file(file)?);
+                    }
+                    if seeds.is_empty() {
+                        return Err(glas::GlasError::msg(
+                            "glas crawl: provide at least one URL or --from-file <path>",
+                        ));
+                    }
+                    let depth = depth.unwrap_or(0);
+                    if let Some(m) = max_pages {
+                        if m < seeds.len() {
+                            return Err(glas::GlasError::msg(format!(
+                                "--max-pages {} is smaller than {} seed URL(s)",
+                                m,
+                                seeds.len()
+                            )));
                         }
+                    }
+                    let max_pages = max_pages.unwrap_or_else(|| {
+                        if depth == 0 {
+                            seeds.len()
+                        } else {
+                            seeds.len().max(30)
+                        }
+                    });
+                    Ok((seeds, depth, max_pages))
+                })();
+                seed_res.and_then(|(seeds, depth, max_pages)| {
+                    let steer_res: glas::Result<Option<crawl::SteerTarget>> =
+                        if let Some(expr) = steer_expr.as_deref() {
+                            Engine::open(&cartridge).and_then(|mut engine| {
+                                let crystal = engine.eval_steer_crystal(expr)?;
+                                Ok(Some(crawl::SteerTarget {
+                                    crystal,
+                                    data: engine.cartridge.data.clone(),
+                                    mode: engine.law,
+                                    cartridge_dir: cartridge.clone(),
+                                }))
+                            })
+                        } else {
+                            Ok(None)
+                        };
+                    steer_res.and_then(|steer| {
+                        let opts = crawl::CrawlOptions {
+                            out: out.clone(),
+                            rejected_out,
+                            cartridge: Some(cartridge.clone()),
+                            depth,
+                            max_pages,
+                            same_domain,
+                            skip_existing,
+                            jev_gate: !no_jev_gate && jev_client.is_some(),
+                            rubric,
+                            min_score,
+                            focus,
+                            steer,
+                            cache_dir: None,
+                        };
+                        let scorer = jev_client.as_ref().map(|c| c as &dyn prepare::JevScorer);
+                        crawl::crawl_urls(&seeds, &opts, scorer).and_then(|_| {
+                            if ingest {
+                                ingest::ingest_path_with_options(&out, &cartridge, None, false)
+                                    .map(|n| {
+                                        eprintln!(
+                                            "ingested {} bead(s) into {}",
+                                            n,
+                                            cartridge.display()
+                                        );
+                                    })
+                            } else {
+                                eprintln!(
+                                    "[crawl] ready to ingest: glas ingest {} --cartridge {}",
+                                    out.display(),
+                                    cartridge.display()
+                                );
+                                Ok(())
+                            }
+                        })
                     })
                 })
             }

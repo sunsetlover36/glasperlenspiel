@@ -2334,7 +2334,7 @@ impl Engine {
     }
 
     /// Replace ephemeral cluster operands together with lightweight summaries
-    /// used by `:ask` to explain `^N` references.
+    /// used by map cluster summaries.
     pub fn set_map_clusters_with_summaries(
         &mut self,
         clusters: Vec<Crystal>,

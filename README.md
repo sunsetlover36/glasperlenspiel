@@ -11,11 +11,11 @@ Instead of chatting with an LLM or scrolling a feed, you load a local library of
 - **Cultivate personal taste** (`let me`, `me += ...`, `me -= ...`), inspect your taste map (`:map me`), and steer a web crawler with it (`:crawl <url> by me`; use `pick K1 K3` in the staging preview to ingest only chosen documents, or `exclude K3 K7` to ingest everything except them)
 - **Solve equations & test universal claims** (`solve`, `every`)
 
-Once a cartridge is embedded on disk, **all play is 100% offline with zero generative LLM calls** (except optional `:ask`, `:prepare`, and Jev `:lens` commands).
+Once a cartridge is embedded on disk, **all play is 100% offline with zero generative LLM calls** (only the CLI `prepare` command and optional Jev `:lens` scoring call external services).
 
 ```text
 01> @"Francis Bacon" : @"New Atlantis" :: @"Douglas Engelbart" : ?
-● The Mother of All Demos  [fit 0.77 · coh 0.66 · glas]
+● The Mother of All Demos  [fit 0.77 · coh 0.66]
   #1  The Mother of All Demos (1960)   0.77  "Engelbart had assembled a team of computer engineers and progra…"
   #2  NLS (computer system) (1959)   0.70  "Douglas Engelbart developed his concepts while supported by the…"
   #3  Augmentation Research Center (1960)   0.70  "SRI International's Augmentation Research Center (ARC) was foun…"
@@ -81,7 +81,7 @@ First moves to try inside the REPL:
 bridge(@"Solaris (novel)", @"TempleOS")
 ```
 
-Use `:open 1` to read the full passage and links of witness `#1`, `:help` for commands, and `Tab` to autocomplete `:meta` commands plus your `let` symbols and lenses (including inside `:delete`, `:unfold`, `:map`, `:ask`, `:links`, `:crawl ... by`, `:solve crawl`, and `:lens ... @ ...`). ANSI styling is automatic on terminals; set `NO_COLOR=1` or use `:color off` to disable it.
+Use `:open 1` to read the full passage and links of witness `#1`, `:help` for commands, and `Tab` to autocomplete `:meta` commands plus your `let` symbols and lenses (including inside `:delete`, `:unfold`, `:map`, `:links`, `:crawl ... by`, `:solve crawl`, and `:lens ... @ ...`). ANSI styling is automatic on terminals; set `NO_COLOR=1` or use `:color off` to disable it.
 
 ---
 
@@ -202,8 +202,7 @@ Meta-commands do not increment the move counter.
 | `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl`/`.pdf` (file or dir), preview kept/rejected, ingest & hot-reload. Text-layer PDFs keep page sections `p. N` and `#page=N` URLs; scanned/empty PDFs reject as `scanned_or_unreadable_pdf`. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
 | `:crawl <url\|expr> [flags]` | Web only: crawl a URL or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression; optional `by <expr>` steering, `--depth`, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`exclude`/`show`, hot-reload. Explicit `.pdf` seeds are extracted page-by-page; `.pdf` links found inside HTML stay skipped by default |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
-| `:ask "question"` / `:ask [<expr>] ["question"]` / `:ask [#3, #4] ["question"]` | Optional OpenRouter query: `:ask "question"` is general chat; `:ask <expr>` explains its witnesses; `:ask <expr> "question"` answers from those passages; `:ask [#3, #4]` selects exact witnesses from the last card |
-| `:help` / `:help "question"` | Static syntax reference, or ask the glas syntax tutor (LLM) how to express something |
+| `:help` | Static syntax and command reference |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |
 | `:solve full` / `:solve default` | Scan all candidates instead of the coarse top-400 |
@@ -338,6 +337,6 @@ Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0` and is 
 cargo test
 ```
 
-Runs deterministic offline tests over synthetic fixtures (no network or API keys required), covering bit-identical determinism, `doc_key` deduplication, orthogonal rejection, honest `∅`, non-commutativity and non-starvation of `>>`, live vs frozen bindings, execution-based `solve` / `every`, `3CosMul` rotor analogies, time-slice re-anchoring, `:map`/`^N`, `:ask`, PDF page extraction/rejection, `crawl`, and `prepare`.
+Runs deterministic offline tests over synthetic fixtures (no network or API keys required), covering bit-identical determinism, `doc_key` deduplication, orthogonal rejection, honest `∅`, non-commutativity and non-starvation of `>>`, live vs frozen bindings, execution-based `solve` / `every`, `3CosMul` rotor analogies, time-slice re-anchoring, `:map`/`^N`, PDF page extraction/rejection, `crawl`, and `prepare`.
 
 </details>

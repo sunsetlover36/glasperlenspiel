@@ -448,7 +448,7 @@ pub struct ReqwestFetcher {
 impl ReqwestFetcher {
     pub fn new() -> Result<Self> {
         let client = Client::builder()
-            .user_agent("glas/0.1 (Glasperlenspiel deterministic web crawler)")
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         Ok(Self { client })

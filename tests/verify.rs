@@ -9419,8 +9419,9 @@ fn browser_buffers_jump_list_and_sandbox_undo_are_independent() {
     let cand_bead = engine.data().doc_bead_ids("cand_zero")[0];
 
     let mut app = BrowserApp::open(&mut engine, 110).unwrap();
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Frontier);
-    assert!(!app.active_buffer().unwrap().frontier_hits.is_empty());
+    assert!(app.start_address);
+    assert!(app.buffers.is_empty(), "launch must not auto-run ?me");
+    assert!(app.active_buffer().is_none());
     assert!(app.jump_back.is_empty());
 
     app.open_document(&mut engine, "reading_doc", Some(first), true)
@@ -9546,16 +9547,55 @@ fn browser_expedition_roundtrip_and_commit_persists_sandbox_symbols() {
 }
 
 #[test]
-fn browser_without_symbols_opens_document_picker_mode() {
+fn browser_opens_on_empty_address_screen() {
     let (_tmp, dir) = build_general();
     let mut engine = Engine::open(&dir).unwrap();
     let mut app = BrowserApp::open(&mut engine, 100).unwrap();
-    assert!(app.start_picker);
-    assert!(app.buffers.is_empty());
+    assert!(app.start_address);
+    assert!(app.buffers.is_empty(), "empty start screen must show no frontier dump");
     let doc_key = engine.data().centroid_order[0].clone();
     app.open_document(&mut engine, &doc_key, None, true).unwrap();
     assert!(!app.active_lens_expr.is_empty());
     assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
+    assert!(!app.start_address);
+}
+
+#[test]
+fn browser_address_bar_results_select_witness_and_open_reader() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = open_reader_engine(&dir);
+    let mut app = BrowserApp::open(&mut engine, 110).unwrap();
+    assert!(app.buffers.is_empty());
+    let lines = app.execute_address(&mut engine, "?me").unwrap();
+    assert!(!lines.is_empty());
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Card);
+    let witnesses = app.active_buffer().unwrap().card_witnesses.clone();
+    assert!(witnesses.len() >= 2, "?me should yield selectable witnesses: {:?}", witnesses);
+    assert_eq!(app.active_buffer().unwrap().selection, 0);
+
+    app.scroll_by(&mut engine, 1).unwrap();
+    assert_eq!(app.active_buffer().unwrap().selection, 1);
+    let target = witnesses[1].clone();
+
+    app.open_witness_selection(&mut engine).unwrap();
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
+    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some(target.doc_key.as_str()));
+    assert_eq!(app.active_bead_id(), Some(target.bead_id));
+
+    app.navigate_back(&mut engine).unwrap();
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Card);
+    assert_eq!(app.active_buffer().unwrap().selection, 1);
+
+    app.execute_address(&mut engine, "@\"Candidate Zero\"").unwrap();
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
+    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("cand_zero"));
+
+    let bead = engine.data().doc_bead_ids("reading_doc")[1];
+    app.execute_address(&mut engine, &format!("${}", bead))
+        .unwrap();
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
+    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("reading_doc"));
+    assert_eq!(app.active_bead_id(), Some(bead));
 }
 
 #[test]

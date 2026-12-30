@@ -13,10 +13,12 @@ use ratatui::{Frame, Terminal};
 use serde::{Deserialize, Serialize};
 
 use crate::algebra::{Crystal, CrystalCore, ScoredBead, Value};
+use crate::ast::Expr;
 use crate::engine::{Engine, EngineStateSnapshot, RunResult, SymbolStateExport};
 use crate::frontier::{
     self, FrontierDelta, FrontierHit, LensDocIndex, PeripheryHit, PeripheryMode, PoleMatch,
 };
+use crate::parser;
 use crate::reader::{
     self, fallback_crystal_from_core, list_expeditions, state_diff_counts, DocumentLayout,
     TerminalGuard,
@@ -177,7 +179,7 @@ pub struct BrowserApp {
     pub last_result_lines: Vec<String>,
     pub last_witnesses: Vec<ScoredBead>,
     pub request_exit: Option<BrowserExitRequest>,
-    pub start_picker: bool,
+    pub start_address: bool,
     pub staging_path: Option<PathBuf>,
     pre_browser: Option<EngineStateSnapshot>,
     undo_stack: Vec<EngineStateSnapshot>,
@@ -401,10 +403,11 @@ impl BrowserApp {
             None => None,
         };
         engine.begin_sandbox_in_place()?;
-        let mut app = BrowserApp {
+        let has_me = engine.symbol("me").is_some();
+        Ok(BrowserApp {
             width,
-            active_lens_expr: String::new(),
-            active_sym: String::new(),
+            active_lens_expr: if has_me { "me".to_string() } else { String::new() },
+            active_sym: if has_me { "me".to_string() } else { String::new() },
             active_lens: fallback_crystal_from_core(CrystalCore::default()),
             mode: PeripheryMode::Horizon,
             buffers: Vec::new(),
@@ -419,7 +422,7 @@ impl BrowserApp {
             last_result_lines: Vec::new(),
             last_witnesses: Vec::new(),
             request_exit: None,
-            start_picker: false,
+            start_address: true,
             staging_path: None,
             pre_browser: Some(pre_browser),
             undo_stack: Vec::new(),
@@ -427,16 +430,7 @@ impl BrowserApp {
             fallback_lens,
             lens_index: None,
             lens_dirty: true,
-        };
-        if engine.symbol("me").is_some() {
-            app.active_lens_expr = "me".to_string();
-            app.active_sym = "me".to_string();
-            app.ensure_lens(engine)?;
-            app.push_frontier_buffer(engine, 60)?;
-        } else {
-            app.start_picker = true;
-        }
-        Ok(app)
+        })
     }
 
     pub fn ensure_lens(&mut self, engine: &mut Engine) -> crate::Result<()> {
@@ -470,23 +464,6 @@ impl BrowserApp {
         Ok(())
     }
 
-    fn push_frontier_buffer(&mut self, engine: &mut Engine, limit: usize) -> crate::Result<()> {
-        self.ensure_lens(engine)?;
-        let hits = if self.active_lens_expr.is_empty() {
-            Vec::new()
-        } else {
-            frontier::sharp_frontier(engine.data(), &self.active_lens, limit).hits
-        };
-        let title = if self.active_lens_expr.is_empty() {
-            "frontier".to_string()
-        } else {
-            format!("?{}", self.active_lens_expr)
-        };
-        self.buffers.push(Buffer::frontier(title, hits));
-        self.active_buffer = self.buffers.len() - 1;
-        Ok(())
-    }
-
     pub fn active_buffer(&self) -> Option<&Buffer> {
         self.buffers.get(self.active_buffer)
     }
@@ -514,6 +491,8 @@ impl BrowserApp {
     fn current_location(&self) -> Option<Location> {
         let b = self.buffers.get(self.active_buffer)?;
         let scroll_line = if b.kind == BufferKind::Frontier {
+            b.selection
+        } else if b.kind == BufferKind::Card && !b.card_witnesses.is_empty() {
             b.selection
         } else {
             b.scroll_line
@@ -567,7 +546,14 @@ impl BrowserApp {
                     b.scroll_line = b.selection;
                 }
                 BufferKind::Card => {
-                    b.scroll_line = loc.scroll_line.min(b.card_lines.len().saturating_sub(1));
+                    if !b.card_witnesses.is_empty() {
+                        b.selection = loc
+                            .scroll_line
+                            .min(b.card_witnesses.len().saturating_sub(1));
+                        b.scroll_line = b.selection;
+                    } else {
+                        b.scroll_line = loc.scroll_line.min(b.card_lines.len().saturating_sub(1));
+                    }
                 }
             }
         }
@@ -633,6 +619,7 @@ impl BrowserApp {
             self.lens_dirty = true;
             self.lens_index = None;
         }
+        self.start_address = false;
         self.what_if = None;
         self.recompute_active(engine)
     }
@@ -749,6 +736,16 @@ impl BrowserApp {
                 Ok(())
             }
             BufferKind::Card => {
+                if !b.card_witnesses.is_empty() {
+                    let len = b.card_witnesses.len();
+                    let max = len - 1;
+                    let next =
+                        (b.selection as isize + delta).clamp(0, max as isize) as usize;
+                    let b = &mut self.buffers[self.active_buffer];
+                    b.selection = next;
+                    b.scroll_line = next;
+                    return Ok(());
+                }
                 let len = b.card_lines.len();
                 if len == 0 {
                     return Ok(());
@@ -854,6 +851,17 @@ impl BrowserApp {
         }
         let idx = b.selection + 1;
         self.open_frontier_index(engine, idx)
+    }
+
+    pub fn open_witness_selection(&mut self, engine: &mut Engine) -> crate::Result<()> {
+        let Some(b) = self.buffers.get(self.active_buffer) else {
+            return Ok(());
+        };
+        if b.kind != BufferKind::Card || b.card_witnesses.is_empty() {
+            return Ok(());
+        }
+        let idx = b.selection + 1;
+        self.open_witness(engine, idx)
     }
 
     pub fn open_witness(&mut self, engine: &mut Engine, index_one_based: usize) -> crate::Result<()> {
@@ -993,6 +1001,46 @@ impl BrowserApp {
         self.lens_index = None;
         self.what_if = None;
         self.recompute_active(engine)
+    }
+
+    /// Evaluate an expression from the empty start-screen address bar.
+    /// Direct document references (`@"Title"`) and bead refs (`$id`) open
+    /// the continuous reader immediately; all other expressions show a minimal
+    /// result/witness buffer.
+    pub fn execute_address(
+        &mut self,
+        engine: &mut Engine,
+        raw: &str,
+    ) -> crate::Result<Vec<String>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Ok(ast) = parser::parse_expr_str(trimmed) {
+            match ast {
+                Expr::Doc(title) => {
+                    let dk = engine.data().resolve_doc_title(&title).ok_or_else(|| {
+                        crate::GlasError::msg(format!("no document matches '{}'", title))
+                    })?;
+                    self.open_document(engine, &dk, None, true)?;
+                    return Ok(Vec::new());
+                }
+                Expr::BeadRef(id) => {
+                    if id >= engine.data().len() {
+                        return Err(crate::GlasError::msg(format!(
+                            "bead ${} does not exist (cartridge has {})",
+                            id,
+                            engine.data().len()
+                        )));
+                    }
+                    let dk = engine.data().bead(id).doc_key.clone();
+                    self.open_document(engine, &dk, Some(id), true)?;
+                    return Ok(Vec::new());
+                }
+                _ => {}
+            }
+        }
+        self.execute_inline(engine, trimmed)
     }
 
     pub fn execute_inline(&mut self, engine: &mut Engine, raw: &str) -> crate::Result<Vec<String>> {
@@ -1492,7 +1540,7 @@ impl BrowserApp {
             last_result_lines: Vec::new(),
             last_witnesses: Vec::new(),
             request_exit: None,
-            start_picker: false,
+            start_address: false,
             staging_path: None,
             pre_browser: Some(pre_browser),
             undo_stack: Vec::new(),
@@ -1502,13 +1550,10 @@ impl BrowserApp {
             lens_dirty: exp.counterfactual,
         };
         if app.buffers.is_empty() {
+            app.start_address = true;
             if engine.symbol("me").is_some() {
                 app.active_lens_expr = "me".to_string();
                 app.active_sym = "me".to_string();
-                app.lens_dirty = true;
-                app.push_frontier_buffer(engine, 60)?;
-            } else {
-                app.start_picker = true;
             }
         } else {
             app.recompute_active(engine)?;
@@ -1638,6 +1683,7 @@ fn ingest_selected_staged(path: &Path, selected: &BTreeSet<String>) -> crate::Re
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum UiMode {
+    Address,
     Normal,
     Space,
     Picker,
@@ -1669,10 +1715,10 @@ struct UiState {
 }
 
 impl UiState {
-    fn new(start_picker: bool) -> Self {
+    fn new(start_address: bool) -> Self {
         UiState {
-            mode: if start_picker {
-                UiMode::Picker
+            mode: if start_address {
+                UiMode::Address
             } else {
                 UiMode::Normal
             },
@@ -1979,7 +2025,59 @@ fn render_frontier_pane(frame: &mut Frame<'_>, area: Rect, buf: &Buffer, active:
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_card_pane(frame: &mut Frame<'_>, area: Rect, buf: &Buffer) {
+fn strip_score_token(text: &str) -> String {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() > 1
+        && parts
+            .last()
+            .and_then(|s| s.parse::<f32>().ok())
+            .is_some()
+    {
+        parts[..parts.len() - 1].join(" ")
+    } else {
+        text.to_string()
+    }
+}
+
+fn render_card_pane(frame: &mut Frame<'_>, area: Rect, buf: &Buffer, active: bool) {
+    let inner = Rect {
+        x: area.x + 2.min(area.width.saturating_sub(1)),
+        width: area.width.saturating_sub(4),
+        ..area
+    };
+    if !buf.card_witnesses.is_empty() {
+        let mut lines = Vec::new();
+        let max_w = inner.width as usize;
+        for (idx, w) in buf.card_witnesses.iter().take(4).enumerate() {
+            let selected = active && idx == buf.selection;
+            let poles = w
+                .provenance
+                .iter()
+                .map(|p| strip_score_token(p))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let title = truncate_chars(&w.title, max_w.saturating_sub(18));
+            let text = if poles.is_empty() {
+                format!("{}  {}", idx + 1, title)
+            } else {
+                format!("{}  {}    {}", idx + 1, title, truncate_chars(&poles, 34))
+            };
+            let style = if selected {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            lines.push(TuiLine::from(Span::styled(text, style)));
+        }
+        let pad = (area.height.saturating_sub(lines.len() as u16)) / 5;
+        let list_area = Rect {
+            y: inner.y + pad,
+            height: inner.height.saturating_sub(pad),
+            ..inner
+        };
+        frame.render_widget(Paragraph::new(lines), list_area);
+        return;
+    }
     let start = buf.scroll_line.min(buf.card_lines.len().saturating_sub(1));
     let lines: Vec<TuiLine> = buf
         .card_lines
@@ -1988,11 +2086,6 @@ fn render_card_pane(frame: &mut Frame<'_>, area: Rect, buf: &Buffer) {
         .take(area.height as usize)
         .map(|l| TuiLine::from(l.clone()))
         .collect();
-    let inner = Rect {
-        x: area.x + 2.min(area.width.saturating_sub(1)),
-        width: area.width.saturating_sub(4),
-        ..area
-    };
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
@@ -2094,6 +2187,26 @@ fn render_picker_modal(
 
 fn draw_browser(frame: &mut Frame<'_>, app: &BrowserApp, ui: &UiState, engine: &Engine) {
     let area = frame.area();
+    if ui.mode == UiMode::Address && app.buffers.is_empty() {
+        frame.render_widget(Clear, area);
+        let max_w = area.width.saturating_sub(8).min(76).max(20);
+        let x = area.x + (area.width.saturating_sub(max_w)) / 2;
+        let y = area.y + area.height / 2;
+        let line_area = Rect {
+            x,
+            y,
+            width: max_w,
+            height: 1,
+        };
+        let input = format!("> {}", ui.composer.replace('\n', " "));
+        frame.render_widget(Paragraph::new(input), line_area);
+        let cursor_x = x
+            .saturating_add(2)
+            .saturating_add(ui.composer.chars().count() as u16)
+            .min(x.saturating_add(max_w.saturating_sub(1)));
+        frame.set_cursor_position((cursor_x, y));
+        return;
+    }
     let composer_lines = if ui.mode == UiMode::Composer {
         (ui.composer.lines().count().max(1).min(6)) as u16
     } else {
@@ -2441,7 +2554,7 @@ fn render_buffer_area(
         match buf.kind {
             BufferKind::Document => render_document_pane(frame, area, app, buf, active, no_color),
             BufferKind::Frontier => render_frontier_pane(frame, area, buf, active),
-            BufferKind::Card => render_card_pane(frame, area, buf),
+            BufferKind::Card => render_card_pane(frame, area, buf, active),
         }
     }
 }
@@ -2696,6 +2809,76 @@ fn handle_normal_key(
             }
             return Ok(None);
         }
+        UiMode::Address => {
+            match code {
+                KeyCode::Esc => {
+                    ui.mode = UiMode::Normal;
+                    ui.composer.clear();
+                    ui.composer_hist_idx = None;
+                }
+                KeyCode::Char(c) => {
+                    ui.composer.push(c);
+                    ui.composer_hist_idx = None;
+                }
+                KeyCode::Backspace => {
+                    ui.composer.pop();
+                }
+                KeyCode::Up => {
+                    if !ui.composer_history.is_empty() {
+                        let next = match ui.composer_hist_idx {
+                            None => ui.composer_history.len() - 1,
+                            Some(0) => 0,
+                            Some(i) => i - 1,
+                        };
+                        ui.composer_hist_idx = Some(next);
+                        ui.composer = ui.composer_history[next].clone();
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(i) = ui.composer_hist_idx {
+                        if i + 1 < ui.composer_history.len() {
+                            ui.composer_hist_idx = Some(i + 1);
+                            ui.composer = ui.composer_history[i + 1].clone();
+                        } else {
+                            ui.composer_hist_idx = None;
+                            ui.composer.clear();
+                        }
+                    }
+                }
+                KeyCode::Tab => {
+                    ui.composer = complete_composer(engine, &ui.composer);
+                }
+                KeyCode::Enter => {
+                    let line = ui.composer.trim().to_string();
+                    if line.is_empty() {
+                        return Ok(None);
+                    }
+                    ui.composer.clear();
+                    ui.composer_hist_idx = None;
+                    ui.mode = UiMode::Normal;
+                    ui.composer_history.push(line.clone());
+                    let before_len = app.buffers.len();
+                    let before_active = app.active_buffer;
+                    match app.execute_address(engine, &line) {
+                        Ok(lines) => {
+                            if app.buffers.len() == before_len
+                                && app.active_buffer == before_active
+                                && !lines.is_empty()
+                            {
+                                ui.drawer = Some(lines);
+                            } else {
+                                ui.drawer = None;
+                            }
+                        }
+                        Err(e) => {
+                            ui.drawer = Some(vec![format!("! {}", e)]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Ok(None);
+        }
         UiMode::Composer => {
             match code {
                 KeyCode::Esc => {
@@ -2749,10 +2932,14 @@ fn handle_normal_key(
                             return Ok(None);
                         }
                         ui.composer_history.push(line.clone());
+                        let before_len = app.buffers.len();
                         let before_active = app.active_buffer;
                         match app.execute_inline(engine, &line) {
                             Ok(lines) => {
-                                if app.active_buffer == before_active && !lines.is_empty() {
+                                if app.buffers.len() == before_len
+                                    && app.active_buffer == before_active
+                                    && !lines.is_empty()
+                                {
                                     ui.drawer = Some(lines);
                                 } else {
                                     ui.drawer = None;
@@ -2832,8 +3019,12 @@ fn handle_normal_key(
         KeyCode::Char('[') | KeyCode::Char('N') => app.jump_bead(engine, -1)?,
         KeyCode::Enter => {
             if let Some(b) = app.active_buffer() {
-                if b.kind == BufferKind::Frontier {
-                    app.open_frontier_selection(engine)?;
+                match b.kind {
+                    BufferKind::Frontier => app.open_frontier_selection(engine)?,
+                    BufferKind::Card if !b.card_witnesses.is_empty() => {
+                        app.open_witness_selection(engine)?
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2904,8 +3095,14 @@ fn handle_normal_key(
             }
         }
         KeyCode::Char(':') | KeyCode::Char('i') => {
-            ui.mode = UiMode::Composer;
-            ui.composer.clear();
+            ui.mode = if app.buffers.is_empty() {
+                UiMode::Address
+            } else {
+                UiMode::Composer
+            };
+            if app.buffers.is_empty() {
+                ui.composer.clear();
+            }
             ui.composer_hist_idx = None;
             ui.drawer = None;
         }
@@ -2989,11 +3186,7 @@ pub fn run_browser(engine: &mut Engine) -> crate::Result<BrowserOutcome> {
         .unwrap_or(120)
         .max(20);
     let mut app = BrowserApp::open(engine, width)?;
-    let mut ui = UiState::new(app.start_picker);
-    if app.start_picker {
-        ui.picker = None;
-        ui.mode = UiMode::Picker;
-    }
+    let mut ui = UiState::new(app.start_address);
     run_browser_loop(engine, &mut app, &mut ui)
 }
 
@@ -3005,10 +3198,7 @@ pub fn run_resume_browser(engine: &mut Engine, name: &str) -> crate::Result<Brow
         .max(20);
     let dir = engine.cartridge.dir.clone();
     let mut app = BrowserApp::load_expedition(engine, &dir, name, width)?;
-    let mut ui = UiState::new(app.start_picker);
-    if app.start_picker && ui.mode == UiMode::Picker {
-        ui.picker = None;
-    }
+    let mut ui = UiState::new(app.start_address);
     run_browser_loop(engine, &mut app, &mut ui)
 }
 
@@ -3051,7 +3241,7 @@ fn run_browser_loop(
                     last_result_lines: Vec::new(),
                     last_witnesses: Vec::new(),
                     request_exit: None,
-                    start_picker: false,
+                    start_address: false,
                     staging_path: None,
                     pre_browser: None,
                     undo_stack: Vec::new(),
@@ -3091,7 +3281,7 @@ fn run_browser_loop(
                     last_result_lines: Vec::new(),
                     last_witnesses: Vec::new(),
                     request_exit: None,
-                    start_picker: false,
+                    start_address: false,
                     staging_path: None,
                     pre_browser: None,
                     undo_stack: Vec::new(),
@@ -3128,7 +3318,7 @@ fn run_browser_loop(
                     last_result_lines: Vec::new(),
                     last_witnesses: Vec::new(),
                     request_exit: None,
-                    start_picker: false,
+                    start_address: false,
                     staging_path: None,
                     pre_browser: None,
                     undo_stack: Vec::new(),
@@ -3165,7 +3355,7 @@ fn run_browser_loop(
                     last_result_lines: Vec::new(),
                     last_witnesses: Vec::new(),
                     request_exit: None,
-                    start_picker: false,
+                    start_address: false,
                     staging_path: None,
                     pre_browser: None,
                     undo_stack: Vec::new(),

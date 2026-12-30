@@ -2633,6 +2633,25 @@ impl Engine {
         eval_expr(&ctx, expr)
     }
 
+    /// Evaluate a reading-lens expression without materializing the full
+    /// 114k-bead witness scan when it is a simple poles/snapshot symbol.
+    /// Frontier and periphery only need the lens core, so this cuts cold-open
+    /// latency on large personal symbols from seconds to milliseconds.
+    pub fn eval_lens_fast(&mut self, expr: &str) -> Result<Crystal> {
+        let ast = parser::parse_expr_str(expr)?;
+        if let Expr::Ident(name) = &ast {
+            if let Some(sym) = self.symbols.get(name) {
+                if let Some(core) = build_symbol_core(self.data(), &self.poles, sym) {
+                    return Ok(lens_stub_crystal(core));
+                }
+            }
+        }
+        match self.eval_ast(&ast)? {
+            Value::Crystal(c) => Ok(c),
+            Value::Rotor(r) => Ok(r.to),
+        }
+    }
+
     fn set_last_value(&mut self, value: Value) {
         self.last_witnesses = value.witnesses().to_vec();
         self.last = Some(value);
@@ -5811,8 +5830,19 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
         )),
         Expr::Call { name, args } => eval_call(ctx, name, args),
         Expr::Probe(inner) => {
-            let v = eval_expr(ctx, inner)?;
-            let c = expect_crystal(v, "probe")?;
+            let c = if let Expr::Ident(name) = inner.as_ref() {
+                if let Some(sym) = ctx.symbols.get(name) {
+                    if let Some(core) = build_symbol_core(ctx.data, ctx.poles, sym) {
+                        lens_stub_crystal(core)
+                    } else {
+                        expect_crystal(eval_expr(ctx, inner)?, "probe")?
+                    }
+                } else {
+                    expect_crystal(eval_expr(ctx, inner)?, "probe")?
+                }
+            } else {
+                expect_crystal(eval_expr(ctx, inner)?, "probe")?
+            };
             let report = frontier::sharp_frontier(ctx.data, &c, 4);
             if report.multi_pole {
                 if let Some(frontier_crystal) =
@@ -5960,19 +5990,39 @@ pub fn lens_crystal(data: &CartridgeData, lens: &LensDef, mode: LawMode) -> Crys
     crystal
 }
 
-fn eval_symbol(ctx: &EvalCtx<'_>, sym: &SymbolDef) -> Result<Value> {
+fn lens_stub_crystal(core: CrystalCore) -> Crystal {
+    Crystal {
+        core,
+        witnesses: Vec::new(),
+        outcome: Outcome::Unnamed {
+            fit: 0.0,
+            coherence: 0.0,
+        },
+        max_score: 0.0,
+        override_scores: None,
+        peek: Vec::new(),
+        is_probe: false,
+        from_lens: false,
+    }
+}
+
+fn build_symbol_core(
+    data: &CartridgeData,
+    poles: &HashMap<String, Vec<PoleRow>>,
+    sym: &SymbolDef,
+) -> Option<CrystalCore> {
     match &sym.kind {
         SymbolKind::PolesOnly | SymbolKind::Snapshot(_) => {
             let mut core = match &sym.kind {
                 SymbolKind::Snapshot(c) => c.clone(),
                 _ => CrystalCore::default(),
             };
-            if let Some(ps) = ctx.poles.get(&sym.name) {
+            if let Some(ps) = poles.get(&sym.name) {
                 for p in ps {
-                    if p.bead_id < ctx.data.len() {
-                        let b = ctx.data.bead(p.bead_id);
+                    if p.bead_id < data.len() {
+                        let b = data.bead(p.bead_id);
                         let w = WeightedVec {
-                            vec: ctx.data.raw_vector(p.bead_id).into_owned(),
+                            vec: data.raw_vector(p.bead_id).into_owned(),
                             weight: p.weight,
                             doc_key: Some(b.doc_key.clone()),
                         };
@@ -5984,6 +6034,17 @@ fn eval_symbol(ctx: &EvalCtx<'_>, sym: &SymbolDef) -> Result<Value> {
                     }
                 }
             }
+            Some(core)
+        }
+        SymbolKind::Function { .. } => None,
+    }
+}
+
+fn eval_symbol(ctx: &EvalCtx<'_>, sym: &SymbolDef) -> Result<Value> {
+    match &sym.kind {
+        SymbolKind::PolesOnly | SymbolKind::Snapshot(_) => {
+            let core = build_symbol_core(ctx.data, ctx.poles, sym)
+                .unwrap_or_default();
             Ok(Value::Crystal(algebra::materialize_core(
                 ctx.data, &core, ctx.law,
             )))

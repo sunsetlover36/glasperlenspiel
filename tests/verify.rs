@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use glas::app::{self, BrowserApp, BufferKind, PickerKind, PickerState};
 use glas::algebra::{
     self, dot, materialize_core, normalize, Crystal, CrystalCore, LawMode, Outcome, Value,
     WeightedVec, TAU_FLOOR,
@@ -9372,4 +9373,262 @@ fn what_if_delta_previews_new_frontier_and_unlocked_wall_docs() {
         delta
     );
     assert_eq!(engine.export_symbol_state(), engine.persistent_symbol_state().unwrap());
+}
+
+#[test]
+fn browser_fuzzy_picker_filters_case_insensitively_and_toggles_staging_marks() {
+    let titles = vec![
+        "The Total Library".to_string(),
+        "Foucault's Pendulum".to_string(),
+        "New Atlantis".to_string(),
+    ];
+    let hits = app::fuzzy_filter_indices("tot lib", &titles);
+    assert_eq!(hits, vec![0]);
+    let hits = app::fuzzy_filter_indices("FOUCAULT", &titles);
+    assert_eq!(hits, vec![1]);
+    assert!(app::fuzzy_match("ntl", "New Atlantis"));
+    assert!(!app::fuzzy_match("zzz", "New Atlantis"));
+    let items = titles
+        .iter()
+        .map(|t| app::PickerItem::new(t.clone(), t.clone()))
+        .collect();
+    let mut picker = PickerState::new(PickerKind::Documents, items);
+    picker.push_char('a');
+    assert!(!picker.filtered.is_empty());
+    picker.pop_char();
+    assert_eq!(picker.filtered.len(), 3);
+    let mut staging = PickerState::new(
+        PickerKind::Staging,
+        vec![
+            app::PickerItem::new("One", "one"),
+            app::PickerItem::new("Two", "two"),
+        ],
+    );
+    assert_eq!(staging.marked.len(), 2);
+    staging.toggle_marked();
+    assert_eq!(staging.marked.len(), 1);
+}
+
+#[test]
+fn browser_buffers_jump_list_and_sandbox_undo_are_independent() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = open_reader_engine(&dir);
+    let ids = engine.data().doc_bead_ids("reading_doc");
+    let first = ids[0];
+    let second = ids[1];
+    let cand_bead = engine.data().doc_bead_ids("cand_zero")[0];
+
+    let mut app = BrowserApp::open(&mut engine, 110).unwrap();
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Frontier);
+    assert!(!app.active_buffer().unwrap().frontier_hits.is_empty());
+    assert!(app.jump_back.is_empty());
+
+    app.open_document(&mut engine, "reading_doc", Some(first), true)
+        .unwrap();
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
+    assert_eq!(app.active_bead_id(), Some(first));
+    let reading_scroll = app.active_buffer().unwrap().scroll_line;
+
+    app.open_document(&mut engine, "cand_zero", None, true)
+        .unwrap();
+    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("cand_zero"));
+    app.navigate_back(&mut engine).unwrap();
+    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("reading_doc"));
+    assert_eq!(app.active_bead_id(), Some(first));
+    assert_eq!(app.active_buffer().unwrap().scroll_line, reading_scroll);
+    app.navigate_forward(&mut engine).unwrap();
+    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("cand_zero"));
+    app.navigate_back(&mut engine).unwrap();
+
+    let second_line = app
+        .active_buffer()
+        .unwrap()
+        .layout
+        .as_ref()
+        .unwrap()
+        .bead_start_line(second)
+        .unwrap();
+    let delta = second_line as isize - reading_scroll as isize;
+    app.scroll_by(&mut engine, delta).unwrap();
+    assert_eq!(app.active_bead_id(), Some(second));
+    let pos_after_scroll = browser_position_tuple(&app);
+
+    app.execute_inline(&mut engine, &format!("me += ${}", cand_bead))
+        .unwrap();
+    assert!(engine
+        .poles_for("me")
+        .iter()
+        .any(|p| p.bead_id == cand_bead));
+    let pos_after_edit = browser_position_tuple(&app);
+    app.undo(&mut engine).unwrap();
+    assert_eq!(browser_position_tuple(&app), pos_after_edit);
+    assert!(!engine
+        .poles_for("me")
+        .iter()
+        .any(|p| p.bead_id == cand_bead));
+    app.redo(&mut engine).unwrap();
+    assert_eq!(browser_position_tuple(&app), pos_after_edit);
+    assert!(engine
+        .poles_for("me")
+        .iter()
+        .any(|p| p.bead_id == cand_bead));
+
+    app.open_document(&mut engine, "cand_one", None, true)
+        .unwrap();
+    app.navigate_back(&mut engine).unwrap();
+    assert_eq!(browser_position_tuple(&app), pos_after_edit);
+    assert!(
+        engine
+            .poles_for("me")
+            .iter()
+            .any(|p| p.bead_id == cand_bead),
+        "jump navigation must preserve sandbox edits"
+    );
+    assert_eq!(browser_position_tuple(&app), pos_after_edit);
+    let _ = pos_after_scroll;
+
+    app.reset_to_baseline(&mut engine).unwrap();
+    assert_eq!(browser_position_tuple(&app), pos_after_edit);
+    assert!(!engine
+        .poles_for("me")
+        .iter()
+        .any(|p| p.bead_id == cand_bead));
+    assert!(app.buffer_titles().len() >= 2);
+}
+
+fn browser_position_tuple(app: &BrowserApp) -> (String, usize, usize) {
+    let b = app.active_buffer().expect("active buffer");
+    (
+        b.doc_key.clone().unwrap_or_else(|| b.title.clone()),
+        b.bead_id.unwrap_or(0),
+        b.scroll_line,
+    )
+}
+
+#[test]
+fn browser_expedition_roundtrip_and_commit_persists_sandbox_symbols() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = open_reader_engine(&dir);
+    let ids = engine.data().doc_bead_ids("reading_doc");
+    let second = ids[1];
+    let cand_bead = engine.data().doc_bead_ids("cand_zero")[0];
+    let mut app = BrowserApp::open(&mut engine, 110).unwrap();
+    app.open_document(&mut engine, "reading_doc", Some(second), true)
+        .unwrap();
+    app.execute_inline(&mut engine, &format!("me += ${}", cand_bead))
+        .unwrap();
+    app.toggle_mode(&mut engine).unwrap();
+    let expected_state = engine.export_symbol_state();
+    let expected_pos = browser_position_tuple(&app);
+    app.save_expedition(&engine, "trip").unwrap();
+    app.discard(&mut engine);
+
+    let fresh = Cartridge::open(&dir).unwrap();
+    let fresh_poles = fresh.load_poles().unwrap();
+    assert!(!fresh_poles
+        .get("me")
+        .map(|ps| ps.iter().any(|p| p.bead_id == cand_bead))
+        .unwrap_or(false));
+
+    let resumed = BrowserApp::load_expedition(&mut engine, &dir, "trip", 110).unwrap();
+    assert_eq!(browser_position_tuple(&resumed), expected_pos);
+    assert_eq!(engine.export_symbol_state(), expected_state);
+    assert_eq!(resumed.mode, PeripheryMode::Bridge);
+    assert!(!resumed.buffers.is_empty());
+    resumed.commit(&mut engine).unwrap();
+
+    let fresh2 = Cartridge::open(&dir).unwrap();
+    let fresh2_poles = fresh2.load_poles().unwrap();
+    assert!(fresh2_poles
+        .get("me")
+        .map(|ps| ps.iter().any(|p| p.bead_id == cand_bead))
+        .unwrap_or(false));
+}
+
+#[test]
+fn browser_without_symbols_opens_document_picker_mode() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let mut app = BrowserApp::open(&mut engine, 100).unwrap();
+    assert!(app.start_picker);
+    assert!(app.buffers.is_empty());
+    let doc_key = engine.data().centroid_order[0].clone();
+    app.open_document(&mut engine, &doc_key, None, true).unwrap();
+    assert!(!app.active_lens_expr.is_empty());
+    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
+}
+
+#[test]
+fn browser_fast_lens_eval_and_probe_me_keep_frontier_provenance() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = open_reader_engine(&dir);
+    let fast = engine.eval_lens_fast("me").unwrap();
+    assert!(fast.witnesses.is_empty(), "fast lens must skip 114k materialization");
+    assert!(!fast.core.pos.is_empty());
+    let res = engine.execute("?me").unwrap();
+    let crystal = match res {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected ?me probe crystal, got {:?}", other),
+    };
+    assert!(crystal.is_probe);
+    assert!(
+        crystal
+            .witnesses
+            .iter()
+            .any(|w| w.doc_key == "cand_zero" && !w.provenance.is_empty()),
+        "fast ?me path lost frontier provenance: {:?}",
+        crystal.witnesses
+    );
+}
+
+#[test]
+fn cli_repl_plain_and_non_tty_fallback_use_line_repl() {
+    let (_tmp, dir) = build_general();
+    let exe = env!("CARGO_BIN_EXE_glas");
+    for args in [
+        vec![
+            "--cartridge".to_string(),
+            dir.to_string_lossy().to_string(),
+            "repl".to_string(),
+            "--plain".to_string(),
+        ],
+        vec![
+            "--cartridge".to_string(),
+            dir.to_string_lossy().to_string(),
+            "repl".to_string(),
+        ],
+        vec![
+            "--cartridge".to_string(),
+            dir.to_string_lossy().to_string(),
+        ],
+    ] {
+        let mut child = std::process::Command::new(exe)
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn glas");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b":quit\n")
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "cli failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Glasperlenspiel"), "{}", stdout);
+        assert!(
+            !stdout.contains("\x1b[?1049h"),
+            "piped/non-tty or --plain must not enter alternate screen"
+        );
+    }
 }

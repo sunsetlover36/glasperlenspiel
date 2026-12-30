@@ -164,6 +164,71 @@ impl DocumentLayout {
         })
     }
 
+    /// Quiet reading layout for the primary browser shell: continuous text
+    /// with no per-bead header banners or `$id` chrome; only paragraph blank
+    /// lines separate chunks and each line retains its bead_id for scrolling.
+    pub fn build_minimal(
+        engine: &Engine,
+        doc_key: &str,
+        width: usize,
+    ) -> crate::Result<Self> {
+        let data = engine.data();
+        let ids = data.doc_bead_ids(doc_key);
+        if ids.is_empty() {
+            return Err(crate::GlasError::msg(format!(
+                "document '{}' has no beads",
+                doc_key
+            )));
+        }
+        let first = data.bead(ids[0]);
+        let title = first.title.clone();
+        let year = first.year;
+        let inner_width = width.max(20);
+        let mut lines: Vec<DocLine> = Vec::new();
+        let total = ids.len();
+        for (idx, &id) in ids.iter().enumerate() {
+            let b = data.bead(id);
+            let full = engine
+                .bead_full_text(id)
+                .unwrap_or_else(|_| b.snippet.clone());
+            let mut wrote_any = false;
+            for paragraph in full.lines() {
+                if paragraph.trim().is_empty() {
+                    if wrote_any {
+                        lines.push(DocLine {
+                            text: String::new(),
+                            bead_id: Some(id),
+                            bead_header: false,
+                        });
+                    }
+                } else {
+                    for wrapped in wrap_paragraph(paragraph, inner_width) {
+                        lines.push(DocLine {
+                            text: wrapped,
+                            bead_id: Some(id),
+                            bead_header: false,
+                        });
+                        wrote_any = true;
+                    }
+                }
+            }
+            if idx + 1 < total && wrote_any {
+                lines.push(DocLine {
+                    text: String::new(),
+                    bead_id: Some(id),
+                    bead_header: false,
+                });
+            }
+        }
+        Ok(DocumentLayout {
+            doc_key: doc_key.to_string(),
+            title,
+            year,
+            bead_ids: ids,
+            lines,
+        })
+    }
+
     pub fn bead_at_line(&self, line: usize) -> Option<usize> {
         if self.lines.is_empty() {
             return self.bead_ids.first().copied();
@@ -255,7 +320,7 @@ pub struct ReaderState {
     lens_index_dirty: bool,
 }
 
-fn eval_lens_expr(
+pub(crate) fn eval_lens_expr(
     engine: &mut Engine,
     expr: &str,
     fallback: &Option<Crystal>,
@@ -266,14 +331,10 @@ fn eval_lens_expr(
             .clone()
             .ok_or_else(|| crate::GlasError::msg("no last crystal available as reading lens"));
     }
-    let ast = parser::parse_expr_str(expr)?;
-    match engine.eval_ast(&ast)? {
-        Value::Crystal(c) => Ok(c),
-        Value::Rotor(r) => Ok(r.to),
-    }
+    engine.eval_lens_fast(expr)
 }
 
-fn render_run_result(engine: &Engine, res: &RunResult) -> Vec<String> {
+pub(crate) fn render_run_result(engine: &Engine, res: &RunResult) -> Vec<String> {
     match res {
         RunResult::Value(v) => crate::repl::render_value_lines(v, engine.data(), engine.law, false),
         RunResult::Solved(r) => crate::repl::render_solve_lines(r, engine.data(), engine.law, false),
@@ -289,7 +350,7 @@ fn export_pole_key(p: &crate::cartridge::PoleRow) -> (String, usize) {
     (p.symbol.clone(), p.bead_id)
 }
 
-fn state_diff_counts(current: &SymbolStateExport, baseline: &SymbolStateExport) -> (usize, usize) {
+pub(crate) fn state_diff_counts(current: &SymbolStateExport, baseline: &SymbolStateExport) -> (usize, usize) {
     let mut added = 0usize;
     let mut removed = 0usize;
     let cur_sym: BTreeMap<&str, &Option<String>> = current
@@ -345,7 +406,7 @@ fn state_diff_counts(current: &SymbolStateExport, baseline: &SymbolStateExport) 
     (added, removed)
 }
 
-fn safe_expedition_name(name: &str) -> crate::Result<String> {
+pub(crate) fn safe_expedition_name(name: &str) -> crate::Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(crate::GlasError::msg("expedition name cannot be empty"));
@@ -365,7 +426,7 @@ fn expedition_dir(cartridge_dir: &Path) -> PathBuf {
     cartridge_dir.join("expeditions")
 }
 
-fn expedition_path(cartridge_dir: &Path, name: &str) -> crate::Result<PathBuf> {
+pub(crate) fn expedition_path(cartridge_dir: &Path, name: &str) -> crate::Result<PathBuf> {
     let safe = safe_expedition_name(name)?;
     Ok(expedition_dir(cartridge_dir).join(format!("{}.json", safe)))
 }
@@ -389,7 +450,7 @@ pub fn list_expeditions(cartridge_dir: &Path) -> crate::Result<Vec<String>> {
     Ok(names)
 }
 
-fn fallback_crystal_from_core(core: CrystalCore) -> Crystal {
+pub(crate) fn fallback_crystal_from_core(core: CrystalCore) -> Crystal {
     Crystal {
         core,
         witnesses: Vec::new(),
@@ -1042,12 +1103,12 @@ impl ReaderState {
 // TUI ("submarine")
 // ---------------------------------------------------------------------------
 
-struct TerminalGuard {
+pub(crate) struct TerminalGuard {
     active: bool,
 }
 
 impl TerminalGuard {
-    fn enter() -> crate::Result<Self> {
+    pub(crate) fn enter() -> crate::Result<Self> {
         enable_raw_mode()?;
         execute!(stdout(), EnterAlternateScreen, cursor::Hide)?;
         Ok(Self { active: true })

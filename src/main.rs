@@ -1,8 +1,10 @@
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
 use glas::algebra::Value;
+use glas::app;
 use glas::config;
 use glas::crawl;
 use glas::engine::Engine;
@@ -35,8 +37,12 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         show: bool,
     },
-    /// Open the interactive blackboard console
-    Repl,
+    /// Open the interactive browser / blackboard console
+    Repl {
+        /// Force the classic line-oriented REPL instead of the TUI browser
+        #[arg(long, default_value_t = false)]
+        plain: bool,
+    },
     /// Seed a cartridge from Wikipedia + embed with OpenRouter (OpenAI fallback)
     Seed {
         /// Output cartridge directory
@@ -392,8 +398,22 @@ fn main() {
                 Ok(())
             })
         }
-        Some(Commands::Repl) => Engine::open(&cartridge).and_then(repl::run_repl),
-        None => Engine::open(&cartridge).and_then(repl::run_repl),
+        Some(Commands::Repl { plain }) => Engine::open(&cartridge).and_then(|mut engine| {
+            let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+            if plain || !tty {
+                repl::run_repl(engine)
+            } else {
+                app::run_browser(&mut engine).map(|_| ())
+            }
+        }),
+        None => Engine::open(&cartridge).and_then(|mut engine| {
+            let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+            if tty {
+                app::run_browser(&mut engine).map(|_| ())
+            } else {
+                repl::run_repl(engine)
+            }
+        }),
     };
     if let Err(e) = result {
         eprintln!("glas: {}", e);

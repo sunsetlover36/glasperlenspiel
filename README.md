@@ -61,8 +61,16 @@ Seed ~1,800 Wikipedia chunks around ~65 foundational articles (science, computin
 ### 4. Play
 
 ```sh
-./target/release/glas repl --cartridge ./cartridges/canon
+./target/release/glas --cartridge ./cartridges/canon
 ```
+
+`glas` (or `glas repl`) launches the minimalist TUI browser when stdin/stdout are a TTY. Force the classic line REPL anywhere with:
+
+```sh
+./target/release/glas repl --plain --cartridge ./cartridges/canon
+```
+
+Piped/non-TTY invocations automatically use the plain line REPL.
 
 Or replay the bundled example game:
 
@@ -327,11 +335,16 @@ Scores are cached in `meta.sqlite` (`jev_scores`) and work offline thereafter. U
 
 On startup vectors expand once into a contiguous `f32` matrix in RAM with per-`doc_key` centroids and the global corpus mean precomputed. Witnesses are deduplicated by `doc_key` and diversified with MMR ($\lambda = 0.78$); coherence is computed only across distinct-source witnesses.
 
-### Playable Internet Reader & Sharp Frontier
+### Primary Browser Shell & Sharp Frontier
 
-`?L` computes a deterministic Sharp Frontier when `L` decomposes into at least two distant constituent sources: corpus-centered document centroids in the accessible open-periphery band (`0.24 <= s1 < 0.45`) that resonate with a second independent pole (`s2 >= 0.20`, pairwise pole similarity `< 0.22`), with a `3 poles` boost for a third mutually independent pole. `?L` cards keep `#1..#4` and `_` intact and show pole provenance (`Pole A 0.34 · Pole B 0.32`); single-pole or same-cluster lenses fall back to the ordinary boundary probe.
+`glas` opens directly into the minimalist **Playable Internet** browser. With a `me` symbol it lands on the quiet `?me` Sharp Frontier list (`Enter` or `1..9` opens a document); with no symbols it opens the fuzzy document picker. The main pane is a continuous multi-bead reading buffer, with a narrow right rail only when there is room: Lens, Behind (2-3 pole names), and Ahead (`1..5` living periphery links with quiet `+`/`-` diff markers). The single-line statusline carries only `NOR`/`ALG`/`PICK`, active lens, dirty sandbox count or `[baseline]`, active bead position, and non-default `bridge` mode.
 
-`:read` opens the continuous TUI reader ("submarine"): the document is one scrollable multi-bead stream, active bead follows scroll, and the bottom deck shows Behind (provenance on the active bead) and Ahead (living periphery through the active lens) in two modes: `horizon` (frontier band ranked by relevance to the active bead) and `bridge` (cross-pole harmonic coupling with a distant constituent pole). The reader embeds a full sandboxed `glas` session over cloned symbols/poles/functions (embedding buffers are shared, `meta.sqlite` is untouched until commit). Keybindings: `j/k/Up/Down/PgUp/PgDn` scroll · `]/[` or `n/N` jump bead · `1..5` periphery jump · `Backspace` navigation back · `u` / `Ctrl+R` sandbox undo/redo · `Tab` counterfactual baseline toggle · `m` horizon/bridge · `v`/`V` what-if delta (bead/doc) · `p` provenance overlay · `+`/`-` quick `active_sym +=/-= $bead` · `l` set lens expression · `:` full inline sandbox `glas` prompt (`:commit`, `:reset`, `:save <sym>`, `:suspend <name>`, `:source`) · `z` Zen mode · `q`/`Esc` close overlay or exit (dirty sandbox prompts `[c]ommit / [s]uspend / [d]iscard / [Esc] stay`). Navigation history, sandbox undo history, and persistent baseline reset are independent; suspended expeditions round-trip position, back-stack, lens, mode, and sandbox symbols without altering persistent symbols.
+- **Sharp Frontier `?L`**: multi-pole lenses surface corpus-centered document intersections in the accessible open-periphery band (`0.24 <= s1 < 0.45`) satisfying a distant second pole (`s2 >= 0.20`, pairwise pole similarity `< 0.22`), with a third-pole boost; single-pole or same-cluster lenses fall back to the ordinary boundary probe. Fast lens evaluation scores the symbol core directly without materializing all 114k bead witnesses.
+- **Living Periphery**: `horizon` ranks accessible-band documents by similarity to the active bead; `bridge` uses harmonic coupling with a distant constituent pole. A cached per-lens document/pole index keeps scroll/bead updates in milliseconds.
+- **Buffers & Picker**: `Space f` frontier · `Space o` open document · `Space s` symbols · `Space b` buffers · `Space e` expeditions · `Space c` crawl staging · `Space d` delta · `Space p` behind · `Space z` zen · `Space w` split. Pickers are one fuzzy overlay with live preview; `Space c` toggles staged documents and `Enter` ingests selected rows. `Ctrl-w v/w/q` controls a vertical split. Buffer switcher appears only with more than one buffer.
+- **omp-style Composer**: press `:` (commands like `:commit`, `:reset`, `:save me`, `:suspend trip`) or `i` (algebra) to open the bottom composer. Supports full sandboxed algebra, multiline `{ ... }`/`Shift+Enter`, Up/Down history, and Tab completion for symbols, `@"Titles"`, and commands. Query results open as a card buffer; pressing `1..4` opens that witness as a document buffer (distinct from document `1..5` periphery jumps).
+- **Independent histories**: `Backspace` / `Ctrl-o` and `Ctrl-i` navigate the jump list; `u` / `Ctrl-r` undo/redo sandbox algebra without moving reading position; `:reset` restores the persistent SQLite baseline; `Tab` toggles the counterfactual baseline world; `m` switches `horizon`/`bridge`; `v` shows What-If Delta; `p` shows Behind provenance; `+`/`-` quickly cultivate the active bead into the active symbol.
+- **Sandbox & expeditions**: symbols/poles/functions are cloned in memory while embedding buffers remain shared; `meta.sqlite` is untouched until commit. `q` exits immediately when clean, otherwise prompts `[c]ommit / [s]uspend / [d]iscard / [Esc] stay`. Suspended expeditions (`<cartridge>/expeditions/<name>.json`) round-trip buffers, positions, jump stacks, lens, mode, and sandbox symbols. The earlier `:read` / `:resume` line-REPL reader remains available for scripts.
 
 ### Cultivation Weights & Idempotence
 

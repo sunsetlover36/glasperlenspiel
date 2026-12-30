@@ -1,4 +1,5 @@
 pub mod algebra;
+pub mod app;
 pub mod ast;
 pub mod cartridge;
 pub mod config;

@@ -202,6 +202,8 @@ Meta-commands do not increment the move counter.
 | `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl`/`.pdf` (file or dir), preview kept/rejected, ingest & hot-reload. Text-layer PDFs keep page sections `p. N` and `#page=N` URLs; scanned/empty PDFs reject as `scanned_or_unreadable_pdf`. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
 | `:crawl <url...\|expr> [flags]` | Web only: crawl one or more URLs (`:crawl url1 url2 ...`, or `--from-file urls.txt`) or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression. `--depth` defaults to `0` (seed pages only); optional `by <expr>` steering, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`exclude`/`show`, hot-reload. Explicit `.pdf` seeds are extracted page-by-page; `.pdf` links found inside HTML stay skipped by default |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
+| `:read [target] [through <expr>]` | Open the turn-based continuous reader over one document (`#1..#4`, `$bead_id`, `@"Title"`, or expression; default lens = last `?probe` expression, else `me`) in an isolated sandbox |
+| `:resume <expedition>` / `:expedition list\|load <name>` | Reopen or list suspended reading expeditions (`<cartridge>/expeditions/<name>.json`) |
 | `:help` | Static syntax and command reference |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |
@@ -324,6 +326,12 @@ Scores are cached in `meta.sqlite` (`jev_scores`) and work offline thereafter. U
 ```
 
 On startup vectors expand once into a contiguous `f32` matrix in RAM with per-`doc_key` centroids and the global corpus mean precomputed. Witnesses are deduplicated by `doc_key` and diversified with MMR ($\lambda = 0.78$); coherence is computed only across distinct-source witnesses.
+
+### Playable Internet Reader & Sharp Frontier
+
+`?L` computes a deterministic Sharp Frontier when `L` decomposes into at least two distant constituent sources: corpus-centered document centroids in the accessible open-periphery band (`0.24 <= s1 < 0.45`) that resonate with a second independent pole (`s2 >= 0.20`, pairwise pole similarity `< 0.22`), with a `3 poles` boost for a third mutually independent pole. `?L` cards keep `#1..#4` and `_` intact and show pole provenance (`Pole A 0.34 · Pole B 0.32`); single-pole or same-cluster lenses fall back to the ordinary boundary probe.
+
+`:read` opens the continuous TUI reader ("submarine"): the document is one scrollable multi-bead stream, active bead follows scroll, and the bottom deck shows Behind (provenance on the active bead) and Ahead (living periphery through the active lens) in two modes: `horizon` (frontier band ranked by relevance to the active bead) and `bridge` (cross-pole harmonic coupling with a distant constituent pole). The reader embeds a full sandboxed `glas` session over cloned symbols/poles/functions (embedding buffers are shared, `meta.sqlite` is untouched until commit). Keybindings: `j/k/Up/Down/PgUp/PgDn` scroll · `]/[` or `n/N` jump bead · `1..5` periphery jump · `Backspace` navigation back · `u` / `Ctrl+R` sandbox undo/redo · `Tab` counterfactual baseline toggle · `m` horizon/bridge · `v`/`V` what-if delta (bead/doc) · `p` provenance overlay · `+`/`-` quick `active_sym +=/-= $bead` · `l` set lens expression · `:` full inline sandbox `glas` prompt (`:commit`, `:reset`, `:save <sym>`, `:suspend <name>`, `:source`) · `z` Zen mode · `q`/`Esc` close overlay or exit (dirty sandbox prompts `[c]ommit / [s]uspend / [d]iscard / [Esc] stay`). Navigation history, sandbox undo history, and persistent baseline reset are independent; suspended expeditions round-trip position, back-stack, lens, mode, and sandbox symbols without altering persistent symbols.
 
 ### Cultivation Weights & Idempotence
 

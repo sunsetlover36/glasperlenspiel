@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use half::f16;
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 use crate::algebra::{dot, normalize};
 use crate::{GlasError, Result};
@@ -532,7 +533,7 @@ pub struct SymbolRow {
     pub expr_source: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PoleRow {
     pub symbol: String,
     pub bead_id: usize,

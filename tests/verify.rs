@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -11,10 +11,12 @@ use glas::cartridge::{Cartridge, NewBead, NewLink};
 use glas::config;
 use glas::crawl;
 use glas::engine::{Engine, RunResult};
+use glas::frontier::{self, PeripheryMode};
 use glas::ingest;
 use glas::jev;
 use glas::parser::parse_expr_str;
 use glas::prepare::{self, ChatCompleter, JevScorer, PrepareOptions};
+use glas::reader;
 use glas::repl::{run_play, Session};
 
 fn dim() -> usize {
@@ -7841,6 +7843,7 @@ fn solve_web_seeds_round_robins_solutions_and_ignores_negated_symbols() {
                 section: "Lead".to_string(),
                 score: 0.9,
                 snippet: String::new(),
+                provenance: Vec::new(),
             })
             .collect();
         Value::Crystal(Crystal {
@@ -8830,4 +8833,543 @@ fn crawl_explicit_pdf_seed_splits_pages_and_reskips_existing() {
         "expected existing_source_url skip, got: {}",
         rejected
     );
+}
+
+fn add_signed_pair(
+    items: &mut Vec<NewBead>,
+    doc_key: &str,
+    title: &str,
+    year: i32,
+    vector: Vec<f32>,
+) {
+    let mut neg = vector.clone();
+    for x in &mut neg {
+        *x = -*x;
+    }
+    add_doc(items, doc_key, title, Some(year), vec![vector]);
+    add_doc(
+        items,
+        &format!("neg_{}", doc_key),
+        &format!("Neg {}", title),
+        Some(year),
+        vec![neg],
+    );
+}
+
+fn build_frontier_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("frontier_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_signed_pair(&mut items, "pole_a", "Pole A", 2000, unit(0));
+    add_signed_pair(&mut items, "pole_b", "Pole B", 2001, unit(1));
+    add_signed_pair(&mut items, "pole_c", "Pole C", 2002, unit(2));
+    add_signed_pair(
+        &mut items,
+        "multi3",
+        "Multi Three",
+        2003,
+        vec![0.32, 0.30, 0.26, 0.0, 0.0, 0.0, 0.0, 0.85],
+    );
+    add_signed_pair(
+        &mut items,
+        "multi2",
+        "Multi Two",
+        2004,
+        vec![0.30, 0.28, 0.0, 0.0, 0.0, 0.0, 0.0, 0.91],
+    );
+    add_signed_pair(&mut items, "clone_a", "Clone A", 2005, unit(0));
+    add_signed_pair(
+        &mut items,
+        "same_cluster",
+        "Same Cluster",
+        2006,
+        mixture(&[(0, 0.5), (3, 0.5)]),
+    );
+    add_signed_pair(&mut items, "wall_doc", "Wall Doc", 2007, unit(7));
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+#[test]
+fn sharp_frontier_surfaces_multi_pole_intersections_with_provenance() {
+    let (_tmp, dir) = build_frontier_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data();
+    let lens = frontier::crystal_from_docs(
+        data,
+        &[("pole_a", 1.0), ("pole_b", 1.0), ("pole_c", 1.0)],
+    )
+    .unwrap();
+    let report = frontier::sharp_frontier(data, &lens, 20);
+    assert!(!report.fallback, "distant pole lens must not fall back");
+    assert!(report.multi_pole);
+    let m3 = report
+        .hits
+        .iter()
+        .find(|h| h.doc_key == "multi3")
+        .expect("three-pole intersection missing");
+    assert_eq!(m3.independent_poles, 3);
+    assert_eq!(m3.poles.len(), 3);
+    let labels: BTreeSet<&str> = m3.poles.iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(labels, BTreeSet::from(["Pole A", "Pole B", "Pole C"]));
+    for p in &m3.poles {
+        assert!(p.bead_id.is_some(), "provenance must carry constituent bead");
+        assert!(p.score > 0.20 && p.score < 0.45);
+    }
+    let m2 = report
+        .hits
+        .iter()
+        .find(|h| h.doc_key == "multi2")
+        .expect("two-pole intersection missing");
+    assert_eq!(m2.independent_poles, 2);
+    assert_eq!(m2.poles.len(), 2);
+    assert!(m2.poles.iter().all(|p| p.label != "Pole C"));
+    for rejected in ["clone_a", "same_cluster", "wall_doc", "pole_a", "neg_multi3"] {
+        assert!(
+            !report.hits.iter().any(|h| h.doc_key == rejected),
+            "{} must not surface on sharp frontier",
+            rejected
+        );
+    }
+
+    let mut engine = Engine::open(&dir).unwrap();
+    let res = engine
+        .execute("?(@\"Pole A\" + @\"Pole B\" + @\"Pole C\")")
+        .unwrap();
+    let crystal = match res {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected probe crystal, got {:?}", other),
+    };
+    assert!(crystal.is_probe);
+    assert!(
+        crystal.witnesses.iter().any(|w| w.doc_key == "multi3"
+            && w.provenance.iter().any(|p| p.contains("Pole A"))),
+        "frontier crystal must carry provenance witnesses: {:?}",
+        crystal.witnesses
+    );
+    let card = glas::repl::render_value_lines(
+        &Value::Crystal(crystal),
+        engine.data(),
+        engine.law,
+        false,
+    )
+    .join("\n");
+    assert!(card.contains("sharp frontier"), "{}", card);
+    assert!(card.contains("Pole A"), "{}", card);
+}
+
+#[test]
+fn sharp_frontier_falls_back_for_single_or_same_cluster_poles() {
+    let (_tmp, dir) = build_frontier_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+    let data = engine.data();
+    let single = frontier::crystal_from_docs(data, &[("pole_a", 1.0)]).unwrap();
+    let report = frontier::sharp_frontier(data, &single, 10);
+    assert!(report.fallback);
+    assert!(!report.multi_pole);
+    assert!(report.hits.is_empty());
+
+    let same_cluster =
+        frontier::crystal_from_docs(data, &[("pole_a", 1.0), ("same_cluster", 1.0)])
+            .unwrap();
+    let report2 = frontier::sharp_frontier(data, &same_cluster, 10);
+    assert!(report2.fallback, "same-cluster poles must fall back");
+    assert!(report2.hits.is_empty());
+
+    let res = engine.execute("?@\"Pole A\"").unwrap();
+    let c = match res {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected fallback probe, got {:?}", other),
+    };
+    assert!(c.is_probe);
+    assert!(
+        c.witnesses.iter().all(|w| w.provenance.is_empty()),
+        "single-pole fallback should keep ordinary boundary probe"
+    );
+}
+
+fn build_reader_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("reader_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_doc(
+        &mut items,
+        "reading_doc",
+        "Reading Doc",
+        Some(2000),
+        vec![unit(0)],
+    );
+    add_signed_pair(&mut items, "interleaved", "Interleaved", 2001, unit(7));
+    items.push(NewBead {
+        doc_key: "reading_doc".to_string(),
+        title: "Reading Doc".to_string(),
+        section: "Section 2".to_string(),
+        year: Some(2000),
+        source_url: "test://reading_doc/1".to_string(),
+        snippet: "Reading Doc excerpt 2".to_string(),
+        full_text: "Reading Doc passage 2 with enough words to look like a real bead."
+            .to_string(),
+        model: "test".to_string(),
+        vector: unit(1),
+    });
+    add_doc(
+        &mut items,
+        "neg_e0",
+        "Neg E0",
+        Some(2002),
+        vec![unit(0).iter().map(|x| -*x).collect()],
+    );
+    add_doc(
+        &mut items,
+        "neg_e1",
+        "Neg E1",
+        Some(2003),
+        vec![unit(1).iter().map(|x| -*x).collect()],
+    );
+    add_signed_pair(&mut items, "p1", "Pole One", 2004, unit(2));
+    add_signed_pair(&mut items, "p2", "Pole Two", 2005, unit(3));
+    add_signed_pair(
+        &mut items,
+        "cand_zero",
+        "Candidate Zero",
+        2006,
+        vec![0.935, 0.0, 0.25, 0.25, 0.0, 0.0, 0.0, 0.0],
+    );
+    add_signed_pair(
+        &mut items,
+        "cand_one",
+        "Candidate One",
+        2007,
+        vec![0.0, 0.935, 0.25, 0.25, 0.0, 0.0, 0.0, 0.0],
+    );
+    add_signed_pair(
+        &mut items,
+        "bridge_doc",
+        "Bridge Doc",
+        2008,
+        vec![0.44, 0.0, 0.44, 0.0, 0.0, 0.0, 0.0, 0.78],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+fn open_reader_engine(dir: &Path) -> Engine {
+    let mut engine = Engine::open(dir).unwrap();
+    engine.execute("let me").unwrap();
+    engine.execute("me += @\"Pole One\"").unwrap();
+    engine.execute("me += @\"Pole Two\"").unwrap();
+    engine
+}
+
+#[test]
+fn living_periphery_tracks_nonconsecutive_beads_modes_and_diffs() {
+    let (_tmp, dir) = build_reader_fixture();
+    let engine = open_reader_engine(&dir);
+    let data = engine.data();
+    let active_ids = data.doc_bead_ids("reading_doc");
+    assert_eq!(active_ids.len(), 2);
+    assert_ne!(
+        active_ids[0] + 1,
+        active_ids[1],
+        "fixture must have non-consecutive bead ids: {:?}",
+        active_ids
+    );
+    let lens = frontier::crystal_from_docs(data, &[("p1", 1.0), ("p2", 1.0)]).unwrap();
+    let h0 = frontier::living_periphery(data, &lens, active_ids[0], PeripheryMode::Horizon, 5);
+    assert_eq!(
+        h0.hits.first().map(|h| h.doc_key.as_str()),
+        Some("cand_zero"),
+        "horizon at bead 0: {:?}",
+        h0.hits
+    );
+    let h1 = frontier::living_periphery(data, &lens, active_ids[1], PeripheryMode::Horizon, 5);
+    assert_eq!(
+        h1.hits.first().map(|h| h.doc_key.as_str()),
+        Some("cand_one"),
+        "horizon at bead 1: {:?}",
+        h1.hits
+    );
+    assert_ne!(
+        h0.hits[0].best_bead_id, h1.hits[0].best_bead_id,
+        "periphery target bead must follow active bead"
+    );
+    let bridge =
+        frontier::living_periphery(data, &lens, active_ids[0], PeripheryMode::Bridge, 5);
+    assert_eq!(
+        bridge.hits.first().map(|h| h.doc_key.as_str()),
+        Some("bridge_doc"),
+        "bridge mode should prefer cross-pole jump: {:?}",
+        bridge.hits
+    );
+    assert_ne!(
+        h0.hits[0].doc_key, bridge.hits[0].doc_key,
+        "horizon and bridge modes must differ meaningfully"
+    );
+    assert!(bridge.hits[0]
+        .poles
+        .iter()
+        .any(|p| p.label == "Pole One" || p.label == "Pole Two"));
+
+    let mut next = h0.hits.clone();
+    next.clear();
+    let mut new_hit = bridge.hits[0].clone();
+    new_hit.doc_key = "brand_new".to_string();
+    next.push(new_hit);
+    let dropped = frontier::diff_periphery(&h0.hits, &mut next);
+    assert!(next[0].diff_added, "new link must carry + marker");
+    assert!(
+        dropped.iter().any(|h| h.doc_key == "cand_zero"),
+        "dropped link must be reported: {:?}",
+        dropped
+    );
+}
+
+#[test]
+fn reader_scroll_navigation_undo_reset_and_sandbox_isolation() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = open_reader_engine(&dir);
+    let data_ids = engine.data().doc_bead_ids("reading_doc");
+    let first = data_ids[0];
+    let second = data_ids[1];
+    let baseline = engine.persistent_symbol_state().unwrap();
+    let cand_zero_bead = engine.data().doc_bead_ids("cand_zero")[0];
+
+    let mut state = reader::ReaderState::open(
+        &mut engine,
+        "reading_doc",
+        Some(first),
+        Some("me"),
+        Some("me"),
+        80,
+    )
+    .unwrap();
+    assert_eq!(state.active_bead_id(), first);
+    assert_eq!(
+        state.periphery.first().map(|h| h.doc_key.as_str()),
+        Some("cand_zero")
+    );
+    let start_line = state.position.scroll_line;
+    let second_line = state.layout.bead_start_line(second).unwrap();
+    state.scroll_to_line(&mut engine, second_line).unwrap();
+    assert_eq!(state.active_bead_id(), second);
+    assert_eq!(
+        state.periphery.first().map(|h| h.doc_key.as_str()),
+        Some("cand_one")
+    );
+    state.scroll_to_line(&mut engine, start_line).unwrap();
+    assert_eq!(state.active_bead_id(), first);
+
+    let before_jump = state.position.clone();
+    state.jump_periphery(&mut engine, 1).unwrap();
+    assert_eq!(state.position.doc_key, "cand_zero");
+    assert_eq!(state.active_bead_id(), cand_zero_bead);
+    state.quick_cultivate(&mut engine, 1).unwrap();
+    let after_cultivate = engine.export_symbol_state();
+    assert!(
+        after_cultivate
+            .poles
+            .iter()
+            .any(|p| p.symbol == "me" && p.bead_id == cand_zero_bead),
+        "quick cultivate must add current bead to sandbox me"
+    );
+    state.navigate_back(&mut engine).unwrap();
+    assert_eq!(state.position, before_jump);
+    assert_eq!(
+        engine.export_symbol_state(),
+        after_cultivate,
+        "navigation back must preserve sandbox edits"
+    );
+
+    // Counterfactual baseline preview flips worlds without committing or
+    // losing current sandbox state, then restores the modified state.
+    let pos_preview = state.position.clone();
+    state.toggle_counterfactual(&mut engine).unwrap();
+    assert!(state.counterfactual_baseline);
+    assert_eq!(
+        engine.export_symbol_state(),
+        after_cultivate,
+        "baseline preview must not mutate sandbox symbols"
+    );
+    assert_eq!(
+        state.periphery.first().map(|h| h.doc_key.as_str()),
+        Some("cand_zero"),
+        "baseline preview should see the pre-edit periphery"
+    );
+    state.toggle_counterfactual(&mut engine).unwrap();
+    assert!(!state.counterfactual_baseline);
+    assert_eq!(state.position, pos_preview);
+    assert_eq!(engine.export_symbol_state(), after_cultivate);
+
+    // Changing the sandbox lens recalculates the periphery and reports
+    // dropped links relative to the previous displayed set.
+    state.set_lens(&mut engine, "@\"Pole Two\"").unwrap();
+    assert_eq!(state.position, pos_preview);
+    assert!(
+        !state.dropped.is_empty() || state.periphery.iter().any(|h| h.diff_added),
+        "lens change must produce counterfactual + or - diff markers"
+    );
+    state.set_lens(&mut engine, "me").unwrap();
+    assert_eq!(state.position, pos_preview);
+
+    let pos_before_undo = state.position.clone();
+    state.undo(&mut engine).unwrap();
+    assert_eq!(state.position, pos_before_undo);
+    assert!(
+        !engine
+            .poles_for("me")
+            .iter()
+            .any(|p| p.bead_id == cand_zero_bead),
+        "undo must revert sandbox pole"
+    );
+    state.redo(&mut engine).unwrap();
+    assert_eq!(state.position, pos_before_undo);
+    assert!(engine
+        .poles_for("me")
+        .iter()
+        .any(|p| p.bead_id == cand_zero_bead));
+
+    let pos_before_reset = state.position.clone();
+    state.reset_to_baseline(&mut engine).unwrap();
+    assert_eq!(state.position, pos_before_reset);
+    assert_eq!(engine.export_symbol_state().symbols, baseline.symbols);
+    assert_eq!(engine.export_symbol_state().poles, baseline.poles);
+
+    state
+        .execute_inline(&mut engine, &format!("me += ${}", cand_zero_bead))
+        .unwrap();
+    let fresh = Cartridge::open(&dir).unwrap();
+    let fresh_poles = fresh.load_poles().unwrap();
+    assert!(
+        !fresh_poles
+            .get("me")
+            .map(|ps| ps.iter().any(|p| p.bead_id == cand_zero_bead))
+            .unwrap_or(false),
+        "sandbox mutation leaked into meta.sqlite"
+    );
+    assert!(state.dirty(&engine));
+    state.discard(&mut engine);
+    assert_eq!(engine.export_symbol_state(), baseline);
+}
+
+#[test]
+fn reader_expedition_suspend_resume_and_commit_roundtrip() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = open_reader_engine(&dir);
+    let baseline = engine.persistent_symbol_state().unwrap();
+    let first = engine.data().doc_bead_ids("reading_doc")[0];
+    let editable_bead = engine.data().doc_bead_ids("cand_one")[0];
+    let mut state = reader::ReaderState::open(
+        &mut engine,
+        "reading_doc",
+        Some(first),
+        Some("me"),
+        Some("me"),
+        80,
+    )
+    .unwrap();
+    state.jump_periphery(&mut engine, 1).unwrap();
+    state.toggle_mode(&mut engine).unwrap();
+    state
+        .execute_inline(&mut engine, &format!("me += ${}", editable_bead))
+        .unwrap();
+    let saved_position = state.position.clone();
+    let saved_nav = state.nav_stack.clone();
+    let saved_state = engine.export_symbol_state();
+    let path = state.save_expedition(&engine, "night_trip").unwrap();
+    assert!(path.exists());
+    state.discard(&mut engine);
+    let fresh = Cartridge::open(&dir).unwrap();
+    assert_eq!(
+        fresh
+            .load_poles()
+            .unwrap()
+            .get("me")
+            .cloned()
+            .unwrap_or_default(),
+        baseline
+            .poles
+            .iter()
+            .filter(|p| p.symbol == "me")
+            .cloned()
+            .collect::<Vec<_>>(),
+        "suspend/discard must leave meta.sqlite untouched"
+    );
+    let names = reader::list_expeditions(&dir).unwrap();
+    assert!(names.contains(&"night_trip".to_string()));
+
+    let resumed =
+        reader::ReaderState::load_expedition(&mut engine, &dir, "night_trip", 80).unwrap();
+    assert_eq!(resumed.position, saved_position);
+    assert_eq!(resumed.nav_stack, saved_nav);
+    assert_eq!(resumed.mode, PeripheryMode::Bridge);
+    assert_eq!(resumed.active_lens_expr, "me");
+    assert_eq!(engine.export_symbol_state(), saved_state);
+    assert_eq!(resumed.active_sym, "me");
+    assert_eq!(
+        engine.persistent_symbol_state().unwrap(),
+        baseline,
+        "resumed sandbox must not write SQLite before commit"
+    );
+    resumed.commit(&mut engine).unwrap();
+    let reopened = Engine::open(&dir).unwrap();
+    assert!(
+        reopened
+            .poles_for("me")
+            .iter()
+            .any(|p| p.bead_id == editable_bead),
+        "commit must persist sandbox poles to meta.sqlite"
+    );
+    assert_eq!(reopened.export_symbol_state(), saved_state);
+}
+
+fn build_delta_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("delta_canon");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_signed_pair(&mut items, "pa", "Pole A", 2000, unit(0));
+    add_signed_pair(&mut items, "pb", "Pole B", 2001, unit(1));
+    add_signed_pair(&mut items, "beacon", "Beacon Wall", 2002, unit(2));
+    add_signed_pair(
+        &mut items,
+        "unlocked",
+        "Unlocked Frontier",
+        2003,
+        vec![0.30, 0.0, 0.28, 0.90, 0.0, 0.0, 0.0, 0.0],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    (tmp, dir)
+}
+
+#[test]
+fn what_if_delta_previews_new_frontier_and_unlocked_wall_docs() {
+    let (_tmp, dir) = build_delta_fixture();
+    let engine = Engine::open(&dir).unwrap();
+    let data = engine.data();
+    let lens = frontier::crystal_from_docs(data, &[("pa", 1.0), ("pb", 1.0)]).unwrap();
+    let base = frontier::sharp_frontier(data, &lens, 20);
+    assert!(
+        !base.hits.iter().any(|h| h.doc_key == "unlocked"),
+        "unlocked doc should not be frontier before adding beacon"
+    );
+    let beacon_id = data.doc_bead_ids("beacon")[0];
+    let delta = frontier::what_if_delta(data, &lens, &[beacon_id]);
+    assert!(
+        delta.new_frontier_count >= 1,
+        "what-if should surface a new frontier intersection: {:?}",
+        delta
+    );
+    assert!(
+        delta
+            .new_frontier
+            .iter()
+            .any(|h| h.doc_key == "unlocked"),
+        "unlocked doc missing from preview: {:?}",
+        delta.new_frontier
+    );
+    assert!(
+        delta.wall_unlocked_count >= 1,
+        "wall unlock preview missing: {:?}",
+        delta
+    );
+    assert_eq!(engine.export_symbol_state(), engine.persistent_symbol_state().unwrap());
 }

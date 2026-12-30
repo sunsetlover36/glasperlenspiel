@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::algebra::{
     self, Crystal, CrystalCore, LawMode, Outcome, Rotor, ScoredBead, Value, WeightedVec,
@@ -14,6 +15,7 @@ use crate::ast::{self, BinOp, EverySystem, Expr, SolveConstraint, SolveKind, Sol
 use crate::cartridge::{Cartridge, CartridgeData, NewBead, PoleRow};
 use crate::ingest::{self, LiteralEmbedding};
 use crate::jev;
+use crate::frontier;
 use crate::parser;
 use crate::{GlasError, Result};
 
@@ -283,6 +285,14 @@ pub(crate) struct EngineStateSnapshot {
     peek_available: bool,
     overlay_active: bool,
     overlay_data: Option<CartridgeData>,
+    sandbox_active: bool,
+    move_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SymbolStateExport {
+    pub symbols: Vec<(String, Option<String>)>,
+    pub poles: Vec<PoleRow>,
 }
 
 pub struct Engine {
@@ -302,6 +312,7 @@ pub struct Engine {
     interrupt: Arc<AtomicBool>,
     overlay_active: bool,
     overlay_data: Option<CartridgeData>,
+    sandbox_active: bool,
     pub move_count: usize,
 }
 
@@ -391,6 +402,7 @@ fn lightweight_doc_crystal(
                 section: b.section.clone(),
                 score: s,
                 snippet: b.snippet.clone(),
+                provenance: Vec::new(),
             });
             if witnesses.len() >= algebra::WITNESS_LIMIT {
                 break;
@@ -1577,6 +1589,7 @@ fn every_lead_bead(data: &CartridgeData, item: &EveryItem) -> Option<ScoredBead>
         section: b.section.clone(),
         score: item.score,
         snippet: b.snippet.clone(),
+        provenance: Vec::new(),
     })
 }
 
@@ -2094,6 +2107,39 @@ impl Engine {
         Ok(new_len)
     }
 
+    fn parse_symbol_def(name: String, expr_source: Option<String>) -> Result<SymbolDef> {
+        let kind = match expr_source.as_deref() {
+            None => SymbolKind::PolesOnly,
+            Some(s) if s.starts_with("snap:") => {
+                let core: CrystalCore = serde_json::from_str(&s[5..]).map_err(|e| {
+                    GlasError::msg(format!("corrupt snapshot for symbol {}: {}", name, e))
+                })?;
+                SymbolKind::Snapshot(core)
+            }
+            Some(s) if s.starts_with("fn:") => {
+                let rest = &s[3..];
+                let (params_str, body_str) = rest.split_once(" = ").ok_or_else(|| {
+                    GlasError::msg(format!("corrupt function source for {}", name))
+                })?;
+                let params: Vec<String> = params_str
+                    .split(',')
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.to_string())
+                    .collect();
+                let body = parser::parse_expr_str(body_str)?;
+                let live = params.is_empty();
+                SymbolKind::Function { params, body, live }
+            }
+            Some(_) => SymbolKind::PolesOnly,
+        };
+        Ok(SymbolDef {
+            name,
+            kind,
+            source: expr_source,
+        })
+    }
+
     fn load_persistent_state(
         cartridge: &Cartridge,
     ) -> Result<(
@@ -2103,38 +2149,9 @@ impl Engine {
     )> {
         let mut symbols = HashMap::new();
         for row in cartridge.load_symbols()? {
-            let kind = match row.expr_source.as_deref() {
-                None => SymbolKind::PolesOnly,
-                Some(s) if s.starts_with("snap:") => {
-                    let core: CrystalCore = serde_json::from_str(&s[5..]).map_err(|e| {
-                        GlasError::msg(format!("corrupt snapshot for symbol {}: {}", row.name, e))
-                    })?;
-                    SymbolKind::Snapshot(core)
-                }
-                Some(s) if s.starts_with("fn:") => {
-                    let rest = &s[3..];
-                    let (params_str, body_str) = rest.split_once(" = ").ok_or_else(|| {
-                        GlasError::msg(format!("corrupt function source for {}", row.name))
-                    })?;
-                    let params: Vec<String> = params_str
-                        .split(',')
-                        .map(|p| p.trim())
-                        .filter(|p| !p.is_empty())
-                        .map(|p| p.to_string())
-                        .collect();
-                    let body = parser::parse_expr_str(body_str)?;
-                    let live = params.is_empty();
-                    SymbolKind::Function { params, body, live }
-                }
-                Some(_) => SymbolKind::PolesOnly,
-            };
             symbols.insert(
                 row.name.clone(),
-                SymbolDef {
-                    name: row.name,
-                    kind,
-                    source: row.expr_source,
-                },
+                Self::parse_symbol_def(row.name, row.expr_source)?,
             );
         }
         let poles = cartridge.load_poles()?;
@@ -2180,6 +2197,7 @@ impl Engine {
             interrupt: Arc::new(AtomicBool::new(false)),
             overlay_active: false,
             overlay_data: None,
+            sandbox_active: false,
             move_count: 0,
         })
     }
@@ -2237,6 +2255,8 @@ impl Engine {
             peek_available: self.peek_available,
             overlay_active: self.overlay_active,
             overlay_data: self.overlay_data.clone(),
+            sandbox_active: self.sandbox_active,
+            move_count: self.move_count,
         }
     }
 
@@ -2253,6 +2273,16 @@ impl Engine {
         self.peek_available = snapshot.peek_available;
         self.overlay_active = snapshot.overlay_active;
         self.overlay_data = snapshot.overlay_data;
+        self.sandbox_active = snapshot.sandbox_active;
+        self.move_count = snapshot.move_count;
+    }
+
+    fn memory_only(&self) -> bool {
+        self.overlay_active || self.sandbox_active
+    }
+
+    pub fn is_sandbox_active(&self) -> bool {
+        self.sandbox_active
     }
 
     /// Start a fresh session-only replay scope from the persistent cartridge
@@ -2271,6 +2301,196 @@ impl Engine {
         self.map_clusters.clear();
         self.map_cluster_meta.clear();
         self.peek_available = false;
+        Ok(())
+    }
+
+    /// Enter sandbox mode without reloading symbols: used by the reader to
+    /// clone the current in-memory symbol/pole/function state while keeping
+    /// the cartridge's shared embedding buffers untouched.
+    pub fn begin_sandbox_in_place(&mut self) -> Result<()> {
+        self.overlay_active = false;
+        self.overlay_data = None;
+        self.sandbox_active = true;
+        self.peek_available = false;
+        Ok(())
+    }
+
+    /// Export the persistent SQLite symbol/pole baseline without touching the
+    /// current in-memory sandbox.
+    pub fn persistent_symbol_state(&self) -> Result<SymbolStateExport> {
+        let mut rows = self.cartridge.load_symbols()?;
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        let symbols = rows
+            .into_iter()
+            .map(|r| (r.name, r.expr_source))
+            .collect();
+        let mut poles: Vec<PoleRow> = self
+            .cartridge
+            .load_poles()?
+            .into_values()
+            .flatten()
+            .collect();
+        poles.sort_by(|a, b| {
+            a.symbol
+                .cmp(&b.symbol)
+                .then_with(|| a.bead_id.cmp(&b.bead_id))
+        });
+        Ok(SymbolStateExport { symbols, poles })
+    }
+
+    /// Reload persistent symbols/poles/lenses into memory while leaving the
+    /// rest of the REPL runtime (move tree, `_`, witnesses) intact.
+    pub fn reload_persistent_symbols(&mut self) -> Result<()> {
+        let (symbols, poles, lenses) = Self::load_persistent_state(&self.cartridge)?;
+        self.symbols = symbols;
+        self.poles = poles;
+        self.lenses = lenses;
+        self.overlay_active = false;
+        self.overlay_data = None;
+        self.sandbox_active = false;
+        Ok(())
+    }
+
+    /// Start an isolated reader sandbox from the persistent SQLite baseline.
+    /// The sandbox clones symbols/poles/functions in memory, never duplicates
+    /// the embedding matrix, and writes nothing to `meta.sqlite`.
+    pub fn begin_sandbox_scope(&mut self) -> Result<()> {
+        let (symbols, poles, lenses) = Self::load_persistent_state(&self.cartridge)?;
+        self.symbols = symbols;
+        self.poles = poles;
+        self.lenses = lenses;
+        self.overlay_active = false;
+        self.overlay_data = None;
+        self.sandbox_active = true;
+        self.last = None;
+        self.last_witnesses.clear();
+        self.move_history.clear();
+        self.map_clusters.clear();
+        self.map_cluster_meta.clear();
+        self.peek_available = false;
+        self.move_count = 0;
+        Ok(())
+    }
+
+    pub fn export_symbol_state(&self) -> SymbolStateExport {
+        let mut names: Vec<&String> = self.symbols.keys().collect();
+        names.sort();
+        let symbols: Vec<(String, Option<String>)> = names
+            .into_iter()
+            .map(|name| {
+                let sym = &self.symbols[name];
+                let source = match &sym.kind {
+                    SymbolKind::PolesOnly => None,
+                    SymbolKind::Snapshot(core) => Some(format!(
+                        "snap:{}",
+                        serde_json::to_string(core).unwrap_or_default()
+                    )),
+                    SymbolKind::Function { params, body, .. } => {
+                        Some(format!("fn:{} = {}", params.join(", "), body))
+                    }
+                };
+                (name.clone(), source)
+            })
+            .collect();
+        let mut poles: Vec<PoleRow> = self.poles.values().flatten().cloned().collect();
+        poles.sort_by(|a, b| {
+            a.symbol
+                .cmp(&b.symbol)
+                .then_with(|| a.bead_id.cmp(&b.bead_id))
+        });
+        SymbolStateExport { symbols, poles }
+    }
+
+    /// Replace the sandbox's in-memory symbols/poles with an exported state.
+    pub fn import_symbol_state(&mut self, state: &SymbolStateExport) -> Result<()> {
+        let mut symbols = HashMap::new();
+        for (name, source) in &state.symbols {
+            symbols.insert(
+                name.clone(),
+                Self::parse_symbol_def(name.clone(), source.clone())?,
+            );
+        }
+        let mut poles: HashMap<String, Vec<PoleRow>> = HashMap::new();
+        for pole in &state.poles {
+            poles
+                .entry(pole.symbol.clone())
+                .or_default()
+                .push(pole.clone());
+        }
+        for ps in poles.values_mut() {
+            ps.sort_by_key(|p| p.bead_id);
+        }
+        self.symbols = symbols;
+        self.poles = poles;
+        self.overlay_active = false;
+        self.overlay_data = None;
+        self.sandbox_active = true;
+        self.last = None;
+        self.last_witnesses.clear();
+        self.move_history.clear();
+        self.map_clusters.clear();
+        self.map_cluster_meta.clear();
+        self.peek_available = false;
+        self.move_count = 0;
+        Ok(())
+    }
+
+    /// Persist the current in-memory symbol table and poles to `meta.sqlite`.
+    /// Used by explicit sandbox commit only; ordinary sandbox edits never call
+    /// this.
+    pub fn persist_symbol_state(&self) -> Result<()> {
+        if self.overlay_active {
+            return Err(GlasError::msg(
+                "cannot persist symbols during a :load replay overlay",
+            ));
+        }
+        let persistent = self.cartridge.load_symbols()?;
+        for row in persistent {
+            if !self.symbols.contains_key(&row.name) {
+                self.cartridge.delete_symbol(&row.name)?;
+            }
+        }
+        let now = now_secs();
+        for name in self.symbol_names() {
+            let sym = &self.symbols[&name];
+            let source = match &sym.kind {
+                SymbolKind::PolesOnly => None,
+                SymbolKind::Snapshot(core) => {
+                    Some(format!("snap:{}", serde_json::to_string(core)?))
+                }
+                SymbolKind::Function { params, body, .. } => {
+                    Some(format!("fn:{} = {}", params.join(", "), body))
+                }
+            };
+            self.cartridge
+                .upsert_symbol(&name, source.as_deref(), now)?;
+            self.cartridge.clear_poles(&name)?;
+            if let Some(ps) = self.poles.get(&name) {
+                for p in ps {
+                    self.cartridge
+                        .set_pole(&name, p.bead_id, p.polarity, p.weight, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exit sandbox mode and reload the persistent SQLite symbol baseline.
+    pub fn leave_sandbox(&mut self) -> Result<()> {
+        let (symbols, poles, lenses) = Self::load_persistent_state(&self.cartridge)?;
+        self.symbols = symbols;
+        self.poles = poles;
+        self.lenses = lenses;
+        self.overlay_active = false;
+        self.overlay_data = None;
+        self.sandbox_active = false;
+        self.last = None;
+        self.last_witnesses.clear();
+        self.move_history.clear();
+        self.map_clusters.clear();
+        self.map_cluster_meta.clear();
+        self.peek_available = false;
+        self.move_count = 0;
         Ok(())
     }
 
@@ -2630,7 +2850,7 @@ impl Engine {
                     )));
                 }
                 let source = format!("fn:{} = {}", params.join(", "), body);
-                if !self.overlay_active {
+                if !self.memory_only() {
                     let now = now_secs();
                     self.cartridge.upsert_symbol(&name, Some(&source), now)?;
                     self.cartridge.clear_poles(&name)?;
@@ -2663,7 +2883,7 @@ impl Engine {
                     .map_err(|e| GlasError::msg(format!("let {}: {}", name, e)))?;
                 let core = crystal.core.clone();
                 let src = format!("snap:{}", serde_json::to_string(&core)?);
-                if !self.overlay_active {
+                if !self.memory_only() {
                     let now = now_secs();
                     self.cartridge.upsert_symbol(&name, Some(&src), now)?;
                     self.cartridge.clear_poles(&name)?;
@@ -2684,7 +2904,7 @@ impl Engine {
             }
             Stmt::LetEmpty { name } => {
                 if !self.symbols.contains_key(&name) {
-                    if !self.overlay_active {
+                    if !self.memory_only() {
                         let now = now_secs();
                         self.cartridge.ensure_symbol(&name, now)?;
                     }
@@ -2776,7 +2996,7 @@ impl Engine {
             ))),
             Some(_) => Ok(()),
             None => {
-                if !self.overlay_active {
+                if !self.memory_only() {
                     let now = now_secs();
                     self.cartridge.ensure_symbol(name, now)?;
                 }
@@ -2794,7 +3014,7 @@ impl Engine {
     }
 
     fn remove_pole_row(&mut self, name: &str, bead_id: usize) -> Result<()> {
-        if !self.overlay_active {
+        if !self.memory_only() {
             self.cartridge.delete_pole(name, bead_id)?;
         }
         if let Some(ps) = self.poles.get_mut(name) {
@@ -2858,7 +3078,7 @@ impl Engine {
             (_, Some(w)) => w,
             _ => 1.0,
         };
-        if !self.overlay_active {
+        if !self.memory_only() {
             let now = now_secs();
             self.cartridge
                 .set_pole(name, bead_id, sign, weight, now)?;
@@ -2930,6 +3150,11 @@ impl Engine {
                 }
             }
             return Ok(id);
+        }
+        if self.sandbox_active {
+            return Err(GlasError::msg(
+                "new note beads cannot be appended inside the reading sandbox; use existing cartridge beads",
+            ));
         }
         self.cartridge.append_beads(&[bead], &[])?;
         self.cartridge = Cartridge::open(&self.cartridge.dir)?;
@@ -3433,7 +3658,9 @@ impl Engine {
         }
         let removed_poles = if has_symbol {
             let n = self.poles.get(name).map(|v| v.len()).unwrap_or(0);
-            self.cartridge.delete_symbol(name)?;
+            if !self.sandbox_active {
+                self.cartridge.delete_symbol(name)?;
+            }
             self.symbols.remove(name);
             self.poles.remove(name);
             n
@@ -3441,7 +3668,9 @@ impl Engine {
             0
         };
         if has_lens {
-            self.cartridge.delete_jev_lens(name)?;
+            if !self.sandbox_active {
+                self.cartridge.delete_jev_lens(name)?;
+            }
             self.lenses.remove(name);
         }
         Ok(DeleteReport {
@@ -3666,12 +3895,12 @@ impl Engine {
             .unwrap_or(false);
 
         let mut score_map: HashMap<usize, f32> = if invalidate {
-            if !self.overlay_active {
+            if !self.memory_only() {
                 self.cartridge.delete_jev_scores(name)?;
             }
             self.lenses.remove(name);
             HashMap::new()
-        } else if self.overlay_active {
+        } else if self.memory_only() {
             self.lenses
                 .get(name)
                 .map(|l| {
@@ -3765,7 +3994,7 @@ impl Engine {
             fetched = fetched_rows.len();
         }
 
-        if !self.overlay_active {
+        if !self.memory_only() {
             let now = now_secs();
             if invalidate {
                 let rows: Vec<(usize, f32)> = score_map
@@ -5584,6 +5813,14 @@ fn eval_expr(ctx: &EvalCtx<'_>, expr: &Expr) -> Result<Value> {
         Expr::Probe(inner) => {
             let v = eval_expr(ctx, inner)?;
             let c = expect_crystal(v, "probe")?;
+            let report = frontier::sharp_frontier(ctx.data, &c, 4);
+            if report.multi_pole {
+                if let Some(frontier_crystal) =
+                    frontier::frontier_to_crystal(ctx.data, &report, &c)
+                {
+                    return Ok(Value::Crystal(frontier_crystal));
+                }
+            }
             Ok(Value::Crystal(algebra::probe(ctx.data, &c, ctx.law)))
         }
         Expr::TimeFilter { target, lo, hi } => {

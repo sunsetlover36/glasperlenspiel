@@ -146,6 +146,8 @@ pub struct ScoredBead {
     pub section: String,
     pub score: f32,
     pub snippet: String,
+    /// Optional provenance labels (e.g. `Borges 0.34 · New Atlantis 0.32`).
+    pub provenance: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1772,6 +1774,7 @@ fn materialize_with_floor_inner(
                 section: b.section.clone(),
                 score: s,
                 snippet: b.snippet.clone(),
+                provenance: Vec::new(),
             }
         })
         .collect();
@@ -1824,6 +1827,7 @@ fn materialize_with_floor_inner(
                 section: b.section.clone(),
                 score: *s,
                 snippet: b.snippet.clone(),
+                provenance: Vec::new(),
             }
         })
         .collect();
@@ -3072,6 +3076,7 @@ pub fn probe(data: &CartridgeData, a: &Crystal, mode: LawMode) -> Crystal {
         section: b.section.clone(),
         score: s,
         snippet: b.snippet.clone(),
+        provenance: Vec::new(),
     };
     Crystal {
         core,

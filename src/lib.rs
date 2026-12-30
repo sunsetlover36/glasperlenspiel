@@ -4,12 +4,14 @@ pub mod cartridge;
 pub mod config;
 pub mod crawl;
 pub mod engine;
+pub mod frontier;
 pub mod ingest;
 pub mod interrupt;
 pub mod jev;
 pub mod parser;
 pub mod pdf;
 pub mod prepare;
+pub mod reader;
 pub mod repl;
 
 use std::fmt;

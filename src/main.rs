@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use glas::algebra::Value;
-use glas::app;
 use glas::config;
 use glas::crawl;
 use glas::engine::Engine;
@@ -408,18 +407,13 @@ fn main() {
                 glas::grid::run_grid(&mut engine, board_name.as_deref())
             })
         }
-        Some(Commands::Repl { plain }) => Engine::open(&cartridge).and_then(|mut engine| {
-            let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-            if plain || !tty {
-                repl::run_repl(engine)
-            } else {
-                app::run_browser(&mut engine).map(|_| ())
-            }
-        }),
+        Some(Commands::Repl { plain: _ }) => {
+            Engine::open(&cartridge).and_then(repl::run_repl)
+        }
         None => Engine::open(&cartridge).and_then(|mut engine| {
             let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
             if tty {
-                app::run_browser(&mut engine).map(|_| ())
+                glas::grid::run_grid(&mut engine, None)
             } else {
                 repl::run_repl(engine)
             }

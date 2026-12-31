@@ -64,10 +64,11 @@ Seed ~1,800 Wikipedia chunks around ~65 foundational articles (science, computin
 ./target/release/glas --cartridge ./cartridges/canon
 ```
 
-`glas` (or `glas repl`) launches the minimalist TUI browser when stdin/stdout are a TTY. Force the classic line REPL anywhere with:
+`glas` launches the minimalist **Orca Grid** directly when stdin/stdout are a TTY. `glas grid [board_name]` opens a named board directly; `glas repl` always runs the classic plain line REPL (the old `--plain` flag is accepted as a no-op for compatibility):
 
 ```sh
-./target/release/glas repl --plain --cartridge ./cartridges/canon
+./target/release/glas --cartridge ./cartridges/canon
+./target/release/glas repl --cartridge ./cartridges/canon
 ```
 
 Piped/non-TTY invocations automatically use the plain line REPL.
@@ -210,8 +211,6 @@ Meta-commands do not increment the move counter.
 | `:add <local-path> [-y]` | Local files only: stage `.md`/`.txt`/`.jsonl`/`.pdf` (file or dir), preview kept/rejected, ingest & hot-reload. Text-layer PDFs keep page sections `p. N` and `#page=N` URLs; scanned/empty PDFs reject as `scanned_or_unreadable_pdf`. Supports `--rubric`, `--min-score`, `--no-jev`, `-y` |
 | `:crawl <url...\|expr> [flags]` | Web only: crawl one or more URLs (`:crawl url1 url2 ...`, or `--from-file urls.txt`) or resolve `http(s)` source URLs from `#1`, `_`, `%4#2`, `^1`, `@"Title"`, or any symbol/expression. `--depth` defaults to `0` (seed pages only); optional `by <expr>` steering, `--max-pages`, `--focus`, `--rubric`, `--min-score`, `--no-jev`, `-y`, staging `pick`/`exclude`/`show`, hot-reload. Explicit `.pdf` seeds are extracted page-by-page; `.pdf` links found inside HTML stay skipped by default |
 | `:links <expr> [by <steer_expr>]` | Preview uncrawled outbound links from a crystal's stored `source_url`s (read-only; top 15, ranked by `by` if given) |
-| `:read [target] [through <expr>]` | Open the turn-based continuous reader over one document (`#1..#4`, `$bead_id`, `@"Title"`, or expression; default lens = last `?probe` expression, else `me`) in an isolated sandbox |
-| `:resume <expedition>` / `:expedition list\|load <name>` | Reopen or list suspended reading expeditions (`<cartridge>/expeditions/<name>.json`) |
 | `:help` | Static syntax and command reference |
 | `:setup [show]` | Configure API keys / default cartridge or inspect masked config |
 | `:save <file.glas>`, `:load <file.glas>` | Save/replay a script (replay runs in an isolated session overlay) |
@@ -335,29 +334,23 @@ Scores are cached in `meta.sqlite` (`jev_scores`) and work offline thereafter. U
 
 On startup vectors expand once into a contiguous `f32` matrix in RAM with per-`doc_key` centroids and the global corpus mean precomputed. Witnesses are deduplicated by `doc_key` and diversified with MMR ($\lambda = 0.78$); coherence is computed only across distinct-source witnesses.
 
-### Primary Browser Shell & Sharp Frontier
+### Sharp Frontier (`?L`)
 
-`glas` opens directly into a calm empty **address bar**: a single centered `> ` expression input with Tab completion for symbols, `@"Titles"`, and `:commands`. Enter evaluates any sandboxed `glas` expression (`?me`, `me >> @"Hermeticism"`, `solve ...`, `"Borges"`) into a clean selectable witness/frontier list; direct `@"Title"` or `$bead_id` inputs open immediately into the continuous reader. In a result list, `Up`/`Down` or `j`/`k` highlights a witness and `Enter`/`1..4` dives into that exact bead. `Esc` leaves the input in `NOR` mode so `<Space>` pickers are immediately reachable; `:` or `i` focuses the address input again when the browser is empty (or opens the bottom algebra composer while reading). The main pane is a continuous multi-bead reading buffer, with a narrow right rail only when there is room: Lens, Behind (2-3 pole names), and Ahead (`1..5` living periphery links with quiet `+`/`-` diff markers). The single-line statusline carries only `NOR`/`ALG`/`PICK`, active lens, dirty sandbox count or `[baseline]`, active bead position, and non-default `bridge` mode.
+`?L` computes a deterministic Sharp Frontier when `L` decomposes into at least two distant constituent sources: corpus-centered document centroids in the accessible open-periphery band (`0.24 <= s1 < 0.45`) that resonate with a second independent pole (`s2 >= 0.20`, pairwise pole similarity `< 0.22`), with a third-pole boost. `?L` cards keep `#1..#4` and `_` intact and show pole provenance; single-pole or same-cluster lenses fall back to the ordinary boundary probe. Fast lens evaluation scores the symbol core directly without materializing all 114k bead witnesses.
 
-- **Sharp Frontier `?L`**: multi-pole lenses surface corpus-centered document intersections in the accessible open-periphery band (`0.24 <= s1 < 0.45`) satisfying a distant second pole (`s2 >= 0.20`, pairwise pole similarity `< 0.22`), with a third-pole boost; single-pole or same-cluster lenses fall back to the ordinary boundary probe. Fast lens evaluation scores the symbol core directly without materializing all 114k bead witnesses.
-- **Living Periphery**: `horizon` ranks accessible-band documents by similarity to the active bead; `bridge` uses harmonic coupling with a distant constituent pole. A cached per-lens document/pole index keeps scroll/bead updates in milliseconds.
-- **Buffers & Picker**: `Space f` frontier · `Space o` open document · `Space s` symbols · `Space b` buffers · `Space e` expeditions · `Space c` crawl staging · `Space d` delta · `Space p` behind · `Space z` zen · `Space w` split. Pickers are one fuzzy overlay with live preview; `Space c` toggles staged documents and `Enter` ingests selected rows. `Ctrl-w v/w/q` controls a vertical split. Buffer switcher appears only with more than one buffer.
-- **omp-style Composer**: press `:` (commands like `:commit`, `:reset`, `:save me`, `:suspend trip`) or `i` (algebra) to open the bottom composer. Supports full sandboxed algebra, multiline `{ ... }`/`Shift+Enter`, Up/Down history, and Tab completion for symbols, `@"Titles"`, and commands. Query results open as a card buffer; pressing `1..4` opens that witness as a document buffer (distinct from document `1..5` periphery jumps).
-- **Independent histories**: `Backspace` / `Ctrl-o` and `Ctrl-i` navigate the jump list; `u` / `Ctrl-r` undo/redo sandbox algebra without moving reading position; `:reset` restores the persistent SQLite baseline; `Tab` toggles the counterfactual baseline world; `m` switches `horizon`/`bridge`; `v` shows What-If Delta; `p` shows Behind provenance; `+`/`-` quickly cultivate the active bead into the active symbol.
-- **Sandbox & expeditions**: symbols/poles/functions are cloned in memory while embedding buffers remain shared; `meta.sqlite` is untouched until commit. `q` exits immediately when clean, otherwise prompts `[c]ommit / [s]uspend / [d]iscard / [Esc] stay`. Suspended expeditions (`<cartridge>/expeditions/<name>.json`) round-trip buffers, positions, jump stacks, lens, mode, and sandbox symbols. The earlier `:read` / `:resume` line-REPL reader remains available for scripts.
-
-### Spatial Grid (`glas grid`)
+### Spatial Grid (`glas grid`) — default interactive shell
 
 ```sh
 ./glas --cartridge ./cartridges/canon grid [board_name]
 ```
 
-An alternative minimalist Orca-style 2D spatial shell over the same sandboxed `Engine` and existing glas semantics (no new algebra, zero LLM calls). Five cell types: Source `S` (symbol, `@"Title"`, `$bead`, text literal, or inline expression), Operator (`+ - & > a ? b` for `+ - & >> : ? bridge`), Wire (`─ │ ┌ ┐ └ ┘ ┼`, auto-glyphed), Stepper `»`, and Sink `◉`.
+The default minimalist Orca-style 2D spatial shell over the same sandboxed `Engine` and existing glas semantics (no new algebra, zero LLM calls). Five cell types: Source `S` (symbol, `@"Title"`, `$bead`, text literal, or inline expression), Operator (`+ - & > a ? b` for `+ - & >> : ? bridge`), Wire (`─ │ ┌ ┐ └ ┘ ┼`, auto-glyphed), Stepper `»`, and Sink `◉`.
 
 - **Port convention:** operators consume Left from West and Right from North; default output exits East (and South if wired), rotated with `r`. Wires route the same crystal without copying vectors; ambiguous multi-driver wires and cycles are marked `!` safely.
 - **Stepper modes (`m`):** `witnesses` (crystal witnesses / Sharp Frontier hits), `poles` (constituent pole docs of a symbol), `neighbors` (corpus-centered nearest documents), `beads` (sequential beads of a document). `Space` steps the cursor/most recent stepper; `[`/`]`/`Backspace` step back/forward; `Shift+Space` or `t` ticks all steppers.
 - **Controls:** `h/j/k/l`/arrows move (`H/J/K/L` by 5) · `p` fuzzy picker (symbols/documents/beads) · `:` edit source or run `save <name>`, `load <name>`, `boards`, `commit`, `reset`, `help` · `+ - & > a ? b` place operators · `s` stepper · `o` sink · `w` wire · `W` wire-draw mode · `r` rotate · `m` stepper mode · `x/y/v` delete/yank/paste · `u`/`Ctrl-r` undo/redo · `i` inspect cell (compiled expression + top witnesses, `1..4` jump) · `F1` help · `q` exit.
-- **Reader integration:** `Enter` on any evaluated Source/Operator/Stepper/Sink opens its top witness/bead directly in the existing continuous reader, sharing the sandbox; returning restores the exact grid cursor.
+- **Inline read view:** `Enter` on any evaluated Source/Operator/Stepper/Sink opens the exact top witness/bead in a minimal centered book view inside the same TUI loop (no separate terminal screen, no horizon/behind/ahead/provenance clutter): wrapped to `<= 78` columns, one quiet title line, quiet bead position line, keys `j/k/Up/Down/PgUp/PgDn/g/G` scroll, `]`/`[` jump beads, `:` inline `glas` command, `q`/`Esc` returns instantly to the same grid cursor.
+- **Inline `: ` prompt:** in Grid `:` sets the cursor's Source expression for plain expressions, or executes sandboxed statements (`let`, `+=`, `-=`, `solve`, `every`, `?expr`) and shows compact results / a dismissible result overlay; commands `save/load/boards/commit/reset/help` remain available.
 - **Persistence:** boards are clean JSON at `<cartridge>/boards/<name>.json`; `meta.sqlite` symbols are untouched until explicit `:commit`. The terminal is restored on exit or panic.
 
 ### Cultivation Weights & Idempotence

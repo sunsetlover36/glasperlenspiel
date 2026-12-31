@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use glas::app::{self, BrowserApp, BufferKind, PickerKind, PickerState};
 use glas::algebra::{
     self, dot, materialize_core, normalize, Crystal, CrystalCore, LawMode, Outcome, Value,
     WeightedVec, TAU_FLOOR,
@@ -18,7 +17,6 @@ use glas::ingest;
 use glas::jev;
 use glas::parser::parse_expr_str;
 use glas::prepare::{self, ChatCompleter, JevScorer, PrepareOptions};
-use glas::reader;
 use glas::repl::{run_play, Session};
 
 fn dim() -> usize {
@@ -9126,204 +9124,6 @@ fn living_periphery_tracks_nonconsecutive_beads_modes_and_diffs() {
     );
 }
 
-#[test]
-fn reader_scroll_navigation_undo_reset_and_sandbox_isolation() {
-    let (_tmp, dir) = build_reader_fixture();
-    let mut engine = open_reader_engine(&dir);
-    let data_ids = engine.data().doc_bead_ids("reading_doc");
-    let first = data_ids[0];
-    let second = data_ids[1];
-    let baseline = engine.persistent_symbol_state().unwrap();
-    let cand_zero_bead = engine.data().doc_bead_ids("cand_zero")[0];
-
-    let mut state = reader::ReaderState::open(
-        &mut engine,
-        "reading_doc",
-        Some(first),
-        Some("me"),
-        Some("me"),
-        80,
-    )
-    .unwrap();
-    assert_eq!(state.active_bead_id(), first);
-    assert_eq!(
-        state.periphery.first().map(|h| h.doc_key.as_str()),
-        Some("cand_zero")
-    );
-    let start_line = state.position.scroll_line;
-    let second_line = state.layout.bead_start_line(second).unwrap();
-    state.scroll_to_line(&mut engine, second_line).unwrap();
-    assert_eq!(state.active_bead_id(), second);
-    assert_eq!(
-        state.periphery.first().map(|h| h.doc_key.as_str()),
-        Some("cand_one")
-    );
-    state.scroll_to_line(&mut engine, start_line).unwrap();
-    assert_eq!(state.active_bead_id(), first);
-
-    let before_jump = state.position.clone();
-    state.jump_periphery(&mut engine, 1).unwrap();
-    assert_eq!(state.position.doc_key, "cand_zero");
-    assert_eq!(state.active_bead_id(), cand_zero_bead);
-    state.quick_cultivate(&mut engine, 1).unwrap();
-    let after_cultivate = engine.export_symbol_state();
-    assert!(
-        after_cultivate
-            .poles
-            .iter()
-            .any(|p| p.symbol == "me" && p.bead_id == cand_zero_bead),
-        "quick cultivate must add current bead to sandbox me"
-    );
-    state.navigate_back(&mut engine).unwrap();
-    assert_eq!(state.position, before_jump);
-    assert_eq!(
-        engine.export_symbol_state(),
-        after_cultivate,
-        "navigation back must preserve sandbox edits"
-    );
-
-    // Counterfactual baseline preview flips worlds without committing or
-    // losing current sandbox state, then restores the modified state.
-    let pos_preview = state.position.clone();
-    state.toggle_counterfactual(&mut engine).unwrap();
-    assert!(state.counterfactual_baseline);
-    assert_eq!(
-        engine.export_symbol_state(),
-        after_cultivate,
-        "baseline preview must not mutate sandbox symbols"
-    );
-    assert_eq!(
-        state.periphery.first().map(|h| h.doc_key.as_str()),
-        Some("cand_zero"),
-        "baseline preview should see the pre-edit periphery"
-    );
-    state.toggle_counterfactual(&mut engine).unwrap();
-    assert!(!state.counterfactual_baseline);
-    assert_eq!(state.position, pos_preview);
-    assert_eq!(engine.export_symbol_state(), after_cultivate);
-
-    // Changing the sandbox lens recalculates the periphery and reports
-    // dropped links relative to the previous displayed set.
-    state.set_lens(&mut engine, "@\"Pole Two\"").unwrap();
-    assert_eq!(state.position, pos_preview);
-    assert!(
-        !state.dropped.is_empty() || state.periphery.iter().any(|h| h.diff_added),
-        "lens change must produce counterfactual + or - diff markers"
-    );
-    state.set_lens(&mut engine, "me").unwrap();
-    assert_eq!(state.position, pos_preview);
-
-    let pos_before_undo = state.position.clone();
-    state.undo(&mut engine).unwrap();
-    assert_eq!(state.position, pos_before_undo);
-    assert!(
-        !engine
-            .poles_for("me")
-            .iter()
-            .any(|p| p.bead_id == cand_zero_bead),
-        "undo must revert sandbox pole"
-    );
-    state.redo(&mut engine).unwrap();
-    assert_eq!(state.position, pos_before_undo);
-    assert!(engine
-        .poles_for("me")
-        .iter()
-        .any(|p| p.bead_id == cand_zero_bead));
-
-    let pos_before_reset = state.position.clone();
-    state.reset_to_baseline(&mut engine).unwrap();
-    assert_eq!(state.position, pos_before_reset);
-    assert_eq!(engine.export_symbol_state().symbols, baseline.symbols);
-    assert_eq!(engine.export_symbol_state().poles, baseline.poles);
-
-    state
-        .execute_inline(&mut engine, &format!("me += ${}", cand_zero_bead))
-        .unwrap();
-    let fresh = Cartridge::open(&dir).unwrap();
-    let fresh_poles = fresh.load_poles().unwrap();
-    assert!(
-        !fresh_poles
-            .get("me")
-            .map(|ps| ps.iter().any(|p| p.bead_id == cand_zero_bead))
-            .unwrap_or(false),
-        "sandbox mutation leaked into meta.sqlite"
-    );
-    assert!(state.dirty(&engine));
-    state.discard(&mut engine);
-    assert_eq!(engine.export_symbol_state(), baseline);
-}
-
-#[test]
-fn reader_expedition_suspend_resume_and_commit_roundtrip() {
-    let (_tmp, dir) = build_reader_fixture();
-    let mut engine = open_reader_engine(&dir);
-    let baseline = engine.persistent_symbol_state().unwrap();
-    let first = engine.data().doc_bead_ids("reading_doc")[0];
-    let editable_bead = engine.data().doc_bead_ids("cand_one")[0];
-    let mut state = reader::ReaderState::open(
-        &mut engine,
-        "reading_doc",
-        Some(first),
-        Some("me"),
-        Some("me"),
-        80,
-    )
-    .unwrap();
-    state.jump_periphery(&mut engine, 1).unwrap();
-    state.toggle_mode(&mut engine).unwrap();
-    state
-        .execute_inline(&mut engine, &format!("me += ${}", editable_bead))
-        .unwrap();
-    let saved_position = state.position.clone();
-    let saved_nav = state.nav_stack.clone();
-    let saved_state = engine.export_symbol_state();
-    let path = state.save_expedition(&engine, "night_trip").unwrap();
-    assert!(path.exists());
-    state.discard(&mut engine);
-    let fresh = Cartridge::open(&dir).unwrap();
-    assert_eq!(
-        fresh
-            .load_poles()
-            .unwrap()
-            .get("me")
-            .cloned()
-            .unwrap_or_default(),
-        baseline
-            .poles
-            .iter()
-            .filter(|p| p.symbol == "me")
-            .cloned()
-            .collect::<Vec<_>>(),
-        "suspend/discard must leave meta.sqlite untouched"
-    );
-    let names = reader::list_expeditions(&dir).unwrap();
-    assert!(names.contains(&"night_trip".to_string()));
-
-    let resumed =
-        reader::ReaderState::load_expedition(&mut engine, &dir, "night_trip", 80).unwrap();
-    assert_eq!(resumed.position, saved_position);
-    assert_eq!(resumed.nav_stack, saved_nav);
-    assert_eq!(resumed.mode, PeripheryMode::Bridge);
-    assert_eq!(resumed.active_lens_expr, "me");
-    assert_eq!(engine.export_symbol_state(), saved_state);
-    assert_eq!(resumed.active_sym, "me");
-    assert_eq!(
-        engine.persistent_symbol_state().unwrap(),
-        baseline,
-        "resumed sandbox must not write SQLite before commit"
-    );
-    resumed.commit(&mut engine).unwrap();
-    let reopened = Engine::open(&dir).unwrap();
-    assert!(
-        reopened
-            .poles_for("me")
-            .iter()
-            .any(|p| p.bead_id == editable_bead),
-        "commit must persist sandbox poles to meta.sqlite"
-    );
-    assert_eq!(reopened.export_symbol_state(), saved_state);
-}
-
 fn build_delta_fixture() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("delta_canon");
@@ -9377,249 +9177,30 @@ fn what_if_delta_previews_new_frontier_and_unlocked_wall_docs() {
 }
 
 #[test]
-fn browser_fuzzy_picker_filters_case_insensitively_and_toggles_staging_marks() {
-    let titles = vec![
-        "The Total Library".to_string(),
-        "Foucault's Pendulum".to_string(),
-        "New Atlantis".to_string(),
-    ];
-    let hits = app::fuzzy_filter_indices("tot lib", &titles);
-    assert_eq!(hits, vec![0]);
-    let hits = app::fuzzy_filter_indices("FOUCAULT", &titles);
-    assert_eq!(hits, vec![1]);
-    assert!(app::fuzzy_match("ntl", "New Atlantis"));
-    assert!(!app::fuzzy_match("zzz", "New Atlantis"));
-    let items = titles
-        .iter()
-        .map(|t| app::PickerItem::new(t.clone(), t.clone()))
-        .collect();
-    let mut picker = PickerState::new(PickerKind::Documents, items);
-    picker.push_char('a');
-    assert!(!picker.filtered.is_empty());
-    picker.pop_char();
-    assert_eq!(picker.filtered.len(), 3);
-    let mut staging = PickerState::new(
-        PickerKind::Staging,
-        vec![
-            app::PickerItem::new("One", "one"),
-            app::PickerItem::new("Two", "two"),
-        ],
-    );
-    assert_eq!(staging.marked.len(), 2);
-    staging.toggle_marked();
-    assert_eq!(staging.marked.len(), 1);
-}
-
-#[test]
-fn browser_buffers_jump_list_and_sandbox_undo_are_independent() {
+fn grid_read_buffer_wraps_to_78_columns_and_tracks_bead_jumps() {
     let (_tmp, dir) = build_reader_fixture();
-    let mut engine = open_reader_engine(&dir);
+    let engine = open_reader_engine(&dir);
     let ids = engine.data().doc_bead_ids("reading_doc");
     let first = ids[0];
     let second = ids[1];
-    let cand_bead = engine.data().doc_bead_ids("cand_zero")[0];
-
-    let mut app = BrowserApp::open(&mut engine, 110).unwrap();
-    assert!(app.start_address);
-    assert!(app.buffers.is_empty(), "launch must not auto-run ?me");
-    assert!(app.active_buffer().is_none());
-    assert!(app.jump_back.is_empty());
-
-    app.open_document(&mut engine, "reading_doc", Some(first), true)
-        .unwrap();
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
-    assert_eq!(app.active_bead_id(), Some(first));
-    let reading_scroll = app.active_buffer().unwrap().scroll_line;
-
-    app.open_document(&mut engine, "cand_zero", None, true)
-        .unwrap();
-    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("cand_zero"));
-    app.navigate_back(&mut engine).unwrap();
-    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("reading_doc"));
-    assert_eq!(app.active_bead_id(), Some(first));
-    assert_eq!(app.active_buffer().unwrap().scroll_line, reading_scroll);
-    app.navigate_forward(&mut engine).unwrap();
-    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("cand_zero"));
-    app.navigate_back(&mut engine).unwrap();
-
-    let second_line = app
-        .active_buffer()
-        .unwrap()
-        .layout
-        .as_ref()
-        .unwrap()
-        .bead_start_line(second)
-        .unwrap();
-    let delta = second_line as isize - reading_scroll as isize;
-    app.scroll_by(&mut engine, delta).unwrap();
-    assert_eq!(app.active_bead_id(), Some(second));
-    let pos_after_scroll = browser_position_tuple(&app);
-
-    app.execute_inline(&mut engine, &format!("me += ${}", cand_bead))
-        .unwrap();
-    assert!(engine
-        .poles_for("me")
-        .iter()
-        .any(|p| p.bead_id == cand_bead));
-    let pos_after_edit = browser_position_tuple(&app);
-    app.undo(&mut engine).unwrap();
-    assert_eq!(browser_position_tuple(&app), pos_after_edit);
-    assert!(!engine
-        .poles_for("me")
-        .iter()
-        .any(|p| p.bead_id == cand_bead));
-    app.redo(&mut engine).unwrap();
-    assert_eq!(browser_position_tuple(&app), pos_after_edit);
-    assert!(engine
-        .poles_for("me")
-        .iter()
-        .any(|p| p.bead_id == cand_bead));
-
-    app.open_document(&mut engine, "cand_one", None, true)
-        .unwrap();
-    app.navigate_back(&mut engine).unwrap();
-    assert_eq!(browser_position_tuple(&app), pos_after_edit);
+    let mut read = grid::ReadBuffer::build(&engine, "reading_doc", first, 160).unwrap();
+    assert_eq!(read.target_bead, first);
+    assert_eq!(read.scroll_line, *read.bead_starts.get(&first).unwrap());
     assert!(
-        engine
-            .poles_for("me")
+        read.lines
             .iter()
-            .any(|p| p.bead_id == cand_bead),
-        "jump navigation must preserve sandbox edits"
+            .all(|line| line.text.chars().count() <= 78),
+        "read view must wrap text to <= 78 columns"
     );
-    assert_eq!(browser_position_tuple(&app), pos_after_edit);
-    let _ = pos_after_scroll;
-
-    app.reset_to_baseline(&mut engine).unwrap();
-    assert_eq!(browser_position_tuple(&app), pos_after_edit);
-    assert!(!engine
-        .poles_for("me")
+    assert_eq!(grid::read_wrap_width(160), 78);
+    assert_eq!(grid::read_wrap_width(40), 34);
+    read.jump_bead(1, 1);
+    assert_eq!(read.target_bead, second);
+    assert_eq!(read.scroll_line, *read.bead_starts.get(&second).unwrap());
+    let long = "word ".repeat(60);
+    assert!(grid::wrap_read_paragraph(&long, 78)
         .iter()
-        .any(|p| p.bead_id == cand_bead));
-    assert!(app.buffer_titles().len() >= 2);
-}
-
-fn browser_position_tuple(app: &BrowserApp) -> (String, usize, usize) {
-    let b = app.active_buffer().expect("active buffer");
-    (
-        b.doc_key.clone().unwrap_or_else(|| b.title.clone()),
-        b.bead_id.unwrap_or(0),
-        b.scroll_line,
-    )
-}
-
-#[test]
-fn browser_expedition_roundtrip_and_commit_persists_sandbox_symbols() {
-    let (_tmp, dir) = build_reader_fixture();
-    let mut engine = open_reader_engine(&dir);
-    let ids = engine.data().doc_bead_ids("reading_doc");
-    let second = ids[1];
-    let cand_bead = engine.data().doc_bead_ids("cand_zero")[0];
-    let mut app = BrowserApp::open(&mut engine, 110).unwrap();
-    app.open_document(&mut engine, "reading_doc", Some(second), true)
-        .unwrap();
-    app.execute_inline(&mut engine, &format!("me += ${}", cand_bead))
-        .unwrap();
-    app.toggle_mode(&mut engine).unwrap();
-    let expected_state = engine.export_symbol_state();
-    let expected_pos = browser_position_tuple(&app);
-    app.save_expedition(&engine, "trip").unwrap();
-    app.discard(&mut engine);
-
-    let fresh = Cartridge::open(&dir).unwrap();
-    let fresh_poles = fresh.load_poles().unwrap();
-    assert!(!fresh_poles
-        .get("me")
-        .map(|ps| ps.iter().any(|p| p.bead_id == cand_bead))
-        .unwrap_or(false));
-
-    let resumed = BrowserApp::load_expedition(&mut engine, &dir, "trip", 110).unwrap();
-    assert_eq!(browser_position_tuple(&resumed), expected_pos);
-    assert_eq!(engine.export_symbol_state(), expected_state);
-    assert_eq!(resumed.mode, PeripheryMode::Bridge);
-    assert!(!resumed.buffers.is_empty());
-    resumed.commit(&mut engine).unwrap();
-
-    let fresh2 = Cartridge::open(&dir).unwrap();
-    let fresh2_poles = fresh2.load_poles().unwrap();
-    assert!(fresh2_poles
-        .get("me")
-        .map(|ps| ps.iter().any(|p| p.bead_id == cand_bead))
-        .unwrap_or(false));
-}
-
-#[test]
-fn browser_opens_on_empty_address_screen() {
-    let (_tmp, dir) = build_general();
-    let mut engine = Engine::open(&dir).unwrap();
-    let mut app = BrowserApp::open(&mut engine, 100).unwrap();
-    assert!(app.start_address);
-    assert!(app.buffers.is_empty(), "empty start screen must show no frontier dump");
-    let doc_key = engine.data().centroid_order[0].clone();
-    app.open_document(&mut engine, &doc_key, None, true).unwrap();
-    assert!(!app.active_lens_expr.is_empty());
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
-    assert!(!app.start_address);
-}
-
-#[test]
-fn browser_address_bar_results_select_witness_and_open_reader() {
-    let (_tmp, dir) = build_reader_fixture();
-    let mut engine = open_reader_engine(&dir);
-    let mut app = BrowserApp::open(&mut engine, 110).unwrap();
-    assert!(app.buffers.is_empty());
-    let lines = app.execute_address(&mut engine, "?me").unwrap();
-    assert!(!lines.is_empty());
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Card);
-    let witnesses = app.active_buffer().unwrap().card_witnesses.clone();
-    assert!(witnesses.len() >= 2, "?me should yield selectable witnesses: {:?}", witnesses);
-    assert_eq!(app.active_buffer().unwrap().selection, 0);
-
-    app.scroll_by(&mut engine, 1).unwrap();
-    assert_eq!(app.active_buffer().unwrap().selection, 1);
-    let target = witnesses[1].clone();
-
-    app.open_witness_selection(&mut engine).unwrap();
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
-    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some(target.doc_key.as_str()));
-    assert_eq!(app.active_bead_id(), Some(target.bead_id));
-
-    app.navigate_back(&mut engine).unwrap();
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Card);
-    assert_eq!(app.active_buffer().unwrap().selection, 1);
-
-    app.execute_address(&mut engine, "@\"Candidate Zero\"").unwrap();
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
-    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("cand_zero"));
-
-    let bead = engine.data().doc_bead_ids("reading_doc")[1];
-    app.execute_address(&mut engine, &format!("${}", bead))
-        .unwrap();
-    assert_eq!(app.active_buffer().unwrap().kind, BufferKind::Document);
-    assert_eq!(app.active_buffer().unwrap().doc_key.as_deref(), Some("reading_doc"));
-    assert_eq!(app.active_bead_id(), Some(bead));
-}
-
-#[test]
-fn browser_fast_lens_eval_and_probe_me_keep_frontier_provenance() {
-    let (_tmp, dir) = build_reader_fixture();
-    let mut engine = open_reader_engine(&dir);
-    let fast = engine.eval_lens_fast("me").unwrap();
-    assert!(fast.witnesses.is_empty(), "fast lens must skip 114k materialization");
-    assert!(!fast.core.pos.is_empty());
-    let res = engine.execute("?me").unwrap();
-    let crystal = match res {
-        RunResult::Value(Value::Crystal(c)) => c,
-        other => panic!("expected ?me probe crystal, got {:?}", other),
-    };
-    assert!(crystal.is_probe);
-    assert!(
-        crystal
-            .witnesses
-            .iter()
-            .any(|w| w.doc_key == "cand_zero" && !w.provenance.is_empty()),
-        "fast ?me path lost frontier provenance: {:?}",
-        crystal.witnesses
-    );
+        .all(|l| l.chars().count() <= 78));
 }
 
 #[test]

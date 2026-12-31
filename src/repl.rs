@@ -31,47 +31,7 @@ use crate::ingest;
 use crate::jev::JevClient;
 use crate::parser::{self, Token};
 use crate::prepare::{self, ChatCompleter, PrepareOptions};
-use crate::reader;
 use crate::{GlasError, Result};
-
-fn split_read_through(arg: &str) -> (String, Option<String>) {
-    let trimmed = arg.trim();
-    if let Some(rest) = trimmed.strip_prefix("through ") {
-        return (String::new(), Some(rest.trim().to_string()));
-    }
-    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
-    let mut quote: Option<char> = None;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let (byte_idx, c) = chars[i];
-        if let Some(q) = quote {
-            if c == '\\' && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' || c == '\'' {
-            quote = Some(c);
-            i += 1;
-            continue;
-        }
-        if trimmed[byte_idx..].starts_with("through")
-            && (i == 0 || chars[i - 1].1.is_whitespace())
-            && (i + 7 >= chars.len() || chars[i + 7].1.is_whitespace())
-        {
-            let target = trimmed[..byte_idx].trim().to_string();
-            let after = trimmed[byte_idx + "through".len()..].trim().to_string();
-            return (target, if after.is_empty() { None } else { Some(after) });
-        }
-        i += 1;
-    }
-    (trimmed.to_string(), None)
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedLensCommand {
@@ -882,9 +842,6 @@ const META_COMMANDS: &[&str] = &[
     ":add",
     ":solve",
     ":setup",
-    ":read",
-    ":resume",
-    ":expedition",
 ];
 
 /// Like `cursor_in_code` but for meta-command arguments (URLs may contain
@@ -1084,8 +1041,6 @@ fn complete_command_prefix(line: &str, pos: usize) -> (usize, Vec<String>) {
 fn meta_args_allow_symbols(cmd: &str, args_before: &str) -> bool {
     match cmd {
         ":delete" | ":del" | ":forget" | ":rm" | ":unfold" | ":map" | ":links" => true,
-        ":read" => true,
-        ":resume" | ":expedition" => false,
         ":lens" => meta_tokens(args_before)
             .iter()
             .any(|(_, _, tok)| tok == "@"),
@@ -2419,9 +2374,6 @@ pub struct Session {
     pub nodes: Vec<Node>,
     pub current: usize,
     pub quit: bool,
-    /// Expression from the most recent `?sym`/`?expr` probe move, used as
-    /// the default lens when entering the reader.
-    pub last_probe_lens: Option<String>,
 }
 
 impl Session {
@@ -2441,7 +2393,6 @@ impl Session {
             nodes: vec![root],
             current: 0,
             quit: false,
-            last_probe_lens: None,
         }
     }
 
@@ -2551,14 +2502,6 @@ impl Session {
             return self.handle_command(trimmed, color);
         }
         let res = self.engine.execute(trimmed)?;
-        if let Some(rest) = trimmed.strip_prefix('?') {
-            if matches!(&res, RunResult::Value(Value::Crystal(c)) if c.is_probe) {
-                let lens = rest.trim();
-                if !lens.is_empty() {
-                    self.last_probe_lens = Some(lens.to_string());
-                }
-            }
-        }
         let witnesses = self.engine.last_witnesses().to_vec();
         let law = self.engine.law;
         match &res {
@@ -2616,176 +2559,6 @@ impl Session {
         }
     }
 
-    fn resolve_read_target(&mut self, target: &str) -> Result<(String, usize)> {
-        let target = target.trim();
-        if target.is_empty() {
-            if let Some(w) = self.engine.last_witnesses().first() {
-                return Ok((w.doc_key.clone(), w.bead_id));
-            }
-            if let Some(value) = self.engine.last_value() {
-                if let Some(w) = value.witnesses().first() {
-                    return Ok((w.doc_key.clone(), w.bead_id));
-                }
-            }
-            return Err(GlasError::msg(
-                ":read needs a target (no current card witness available)",
-            ));
-        }
-        if let Some(rest) = target.strip_prefix('#') {
-            let n: usize = rest.trim().parse().map_err(|_| {
-                GlasError::msg("usage: :read [#1..#4 | $bead_id | @\"Title\" | expression] [through <expr>]")
-            })?;
-            let witnesses = self.engine.last_witnesses();
-            if n == 0 || n > witnesses.len() {
-                return Err(GlasError::msg(format!(
-                    ":read #{}: current card has {} witness(es)",
-                    n,
-                    witnesses.len()
-                )));
-            }
-            let w = &witnesses[n - 1];
-            return Ok((w.doc_key.clone(), w.bead_id));
-        }
-        if let Some(rest) = target.strip_prefix('$') {
-            let id: usize = rest
-                .trim()
-                .parse()
-                .map_err(|_| GlasError::msg("usage: :read $<bead_id>"))?;
-            if id >= self.engine.data().len() {
-                return Err(GlasError::msg(format!(
-                    "bead ${} does not exist (cartridge has {})",
-                    id,
-                    self.engine.data().len()
-                )));
-            }
-            let doc_key = self.engine.data().bead(id).doc_key.clone();
-            return Ok((doc_key, id));
-        }
-        let title_query = if let Some(rest) = target.strip_prefix("@\"") {
-            rest.strip_suffix('"').unwrap_or(rest).to_string()
-        } else if target.starts_with('"') && target.ends_with('"') && target.len() >= 2 {
-            target[1..target.len() - 1].to_string()
-        } else {
-            target.to_string()
-        };
-        if let Some(dk) = self.engine.data().resolve_doc_title(&title_query) {
-            let ids = self.engine.data().doc_bead_ids(&dk);
-            if let Some(id) = ids.first().copied() {
-                return Ok((dk, id));
-            }
-        }
-        let expr = parser::parse_expr_str(target)?;
-        match self.engine.eval_ast(&expr)? {
-            Value::Crystal(c) => {
-                if let Some(w) = c.witnesses.first() {
-                    Ok((w.doc_key.clone(), w.bead_id))
-                } else {
-                    Err(GlasError::msg(
-                        ":read target expression produced no witnesses",
-                    ))
-                }
-            }
-            Value::Rotor(r) => {
-                if let Some(w) = r.to.witnesses.first() {
-                    Ok((w.doc_key.clone(), w.bead_id))
-                } else {
-                    Err(GlasError::msg(":read target rotor produced no witnesses"))
-                }
-            }
-        }
-    }
-
-    fn reader_width() -> usize {
-        crossterm::terminal::size()
-            .map(|(w, _)| w as usize)
-            .unwrap_or(100)
-            .max(20)
-    }
-
-    fn reader_outcome_line(outcome: reader::ReaderOutcome) -> String {
-        match outcome {
-            reader::ReaderOutcome::Committed => {
-                "reader closed · sandbox committed to meta.sqlite".to_string()
-            }
-            reader::ReaderOutcome::Discarded => {
-                "reader closed · sandbox discarded".to_string()
-            }
-            reader::ReaderOutcome::Suspended { path } => {
-                format!("reader suspended · {}", path.display())
-            }
-        }
-    }
-
-    fn handle_read(&mut self, arg: &str) -> Result<Vec<String>> {
-        if !io::stdout().is_terminal() {
-            return Err(GlasError::msg(
-                ":read requires an interactive terminal (PTY)",
-            ));
-        }
-        let (target, through) = split_read_through(arg);
-        let (doc_key, bead_id) = self.resolve_read_target(&target)?;
-        let lens = through.or_else(|| self.last_probe_lens.clone());
-        let active_sym = lens
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| self.engine.symbol(s).is_some())
-            .map(str::to_string);
-        let width = Self::reader_width();
-        let state = reader::ReaderState::open(
-            &mut self.engine,
-            &doc_key,
-            Some(bead_id),
-            lens.as_deref(),
-            active_sym.as_deref(),
-            width,
-        )?;
-        let outcome = reader::run_tui(&mut self.engine, state)?;
-        Ok(vec![Self::reader_outcome_line(outcome)])
-    }
-
-    fn handle_resume(&mut self, arg: &str) -> Result<Vec<String>> {
-        if !io::stdout().is_terminal() {
-            return Err(GlasError::msg(
-                ":resume requires an interactive terminal (PTY)",
-            ));
-        }
-        let name = arg.trim();
-        if name.is_empty() {
-            return Err(GlasError::msg("usage: :resume <expedition>"));
-        }
-        let dir = self.engine.cartridge.dir.clone();
-        let width = Self::reader_width();
-        let outcome = reader::run_expedition_tui(&mut self.engine, &dir, name, width)?;
-        Ok(vec![Self::reader_outcome_line(outcome)])
-    }
-
-    fn handle_expedition(&mut self, arg: &str) -> Result<Vec<String>> {
-        let mut parts = arg.splitn(2, char::is_whitespace);
-        let sub = parts.next().unwrap_or("").trim();
-        let rest = parts.next().unwrap_or("").trim();
-        match sub {
-            "" | "list" => {
-                let names = reader::list_expeditions(&self.engine.cartridge.dir)?;
-                if names.is_empty() {
-                    Ok(vec!["(no suspended expeditions)".to_string()])
-                } else {
-                    Ok(names
-                        .into_iter()
-                        .map(|name| format!("expedition {}", name))
-                        .collect())
-                }
-            }
-            "load" | "resume" => self.handle_resume(rest),
-            "save" | "suspend" => Err(GlasError::msg(
-                "save expeditions from inside the reader with `:suspend <name>` or q → s",
-            )),
-            other => Err(GlasError::msg(format!(
-                "unknown :expedition subcommand '{}' (use list|load <name>)",
-                other
-            ))),
-        }
-    }
-
     fn handle_command(&mut self, line: &str, color: bool) -> Result<Vec<String>> {
         let p = Paint { color };
         let mut parts = line.splitn(2, char::is_whitespace);
@@ -2817,9 +2590,6 @@ impl Session {
             ":add" => self.handle_add(":add", arg, color),
             ":crawl" => self.handle_add(":crawl", arg, color),
             ":links" => self.handle_links(arg, color),
-            ":read" => self.handle_read(arg),
-            ":resume" => self.handle_resume(arg),
-            ":expedition" => self.handle_expedition(arg),
             ":map" => self.handle_map(arg, color),
             ":open" => {
                 let n: usize = arg.parse().map_err(|_| {
@@ -3057,8 +2827,6 @@ impl Session {
                     "       bridge(A, B) midpoint between two crystals; composable in any expression".into(),
                     "     :links <expr> [by <steer_expr>] preview uncrawled outbound links from a crystal's source_urls".into(),
                     "     :clear (clear the terminal screen; alias :cls) · :color [auto|on|off] · :map [<expr>] [thr] · :help".into(),
-                    "     :read [target] [through <expr>] open turn-based reader (target: #1..#4, $id, @\"Title\", expression; default lens = last ?probe, else me)".into(),
-                    "     :resume <expedition> · :expedition list|load <name> reopen or list suspended reading expeditions".into(),
                     "     :solve crawl [--max-pages N] [--depth D] [--no-jev] [--rubric \"...\"] [--min-score F] [-y|--yes] [-n|--no-ingest] <solve-body>".into(),
                     "       offline solve first, then steered crawl from its seed URLs, re-solve with [web] candidates + ingest".into(),
                 ];

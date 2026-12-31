@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -14,9 +16,6 @@ use ratatui::{Frame, Terminal};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::app::fuzzy_match;
-use crate::reader::{self, TerminalGuard};
-
 use crate::algebra::{
     self, Crystal, CrystalCore, LawMode, Outcome, Rotor, Value,
 };
@@ -24,8 +23,225 @@ use crate::ast::Expr;
 use crate::cartridge::CartridgeData;
 use crate::engine::{Engine, EngineStateSnapshot, SymbolStateExport};
 use crate::frontier::{self, FrontierHit};
+use crate::engine::RunResult;
 use crate::parser;
 use crate::GlasError;
+
+pub fn fuzzy_match(query: &str, text: &str) -> bool {
+    let q: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if q.is_empty() {
+        return true;
+    }
+    let mut qi = 0usize;
+    for ch in text.to_lowercase().chars() {
+        if ch == q[qi] {
+            qi += 1;
+            if qi == q.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> crate::Result<Self> {
+        enable_raw_mode()?;
+        execute!(stdout(), EnterAlternateScreen, cursor::Hide)?;
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = execute!(stdout(), LeaveAlternateScreen, cursor::Show);
+            let _ = disable_raw_mode();
+            self.active = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Grid,
+    Read,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadLine {
+    pub text: String,
+    pub bead_id: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReadBuffer {
+    pub doc_key: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub lines: Vec<ReadLine>,
+    pub bead_order: Vec<usize>,
+    pub bead_starts: BTreeMap<usize, usize>,
+    pub target_bead: usize,
+    pub scroll_line: usize,
+}
+
+pub fn read_wrap_width(terminal_width: usize) -> usize {
+    terminal_width.saturating_sub(6).min(78).max(20)
+}
+
+pub fn wrap_read_paragraph(paragraph: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let text = paragraph.trim_end();
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if current_len == 0 {
+            if wlen <= width {
+                current.push_str(word);
+                current_len = wlen;
+            } else {
+                let chars: Vec<char> = word.chars().collect();
+                for chunk in chars.chunks(width) {
+                    out.push(chunk.iter().collect());
+                }
+            }
+        } else if current_len + 1 + wlen <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + wlen;
+        } else {
+            out.push(std::mem::take(&mut current));
+            current_len = 0;
+            if wlen <= width {
+                current.push_str(word);
+                current_len = wlen;
+            } else {
+                let chars: Vec<char> = word.chars().collect();
+                for chunk in chars.chunks(width) {
+                    out.push(chunk.iter().collect());
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+impl ReadBuffer {
+    pub fn build(
+        engine: &Engine,
+        doc_key: &str,
+        initial_bead: usize,
+        terminal_width: usize,
+    ) -> crate::Result<Self> {
+        let data = engine.data();
+        let ids = data.doc_bead_ids(doc_key);
+        if ids.is_empty() {
+            return Err(GlasError::msg(format!(
+                "document '{}' has no beads",
+                doc_key
+            )));
+        }
+        let first = data.bead(ids[0]);
+        let title = first.title.clone();
+        let year = first.year;
+        let width = read_wrap_width(terminal_width);
+        let mut lines: Vec<ReadLine> = Vec::new();
+        let mut bead_starts = BTreeMap::new();
+        for (idx, &id) in ids.iter().enumerate() {
+            let b = data.bead(id);
+            let full = engine
+                .bead_full_text(id)
+                .unwrap_or_else(|_| b.snippet.clone());
+            bead_starts.insert(id, lines.len());
+            let mut wrote = false;
+            for paragraph in full.lines() {
+                let wrapped = wrap_read_paragraph(paragraph, width);
+                for line in wrapped {
+                    lines.push(ReadLine {
+                        text: line,
+                        bead_id: Some(id),
+                    });
+                    wrote = true;
+                }
+            }
+            if !wrote {
+                lines.push(ReadLine {
+                    text: b.snippet.clone(),
+                    bead_id: Some(id),
+                });
+            }
+            if idx + 1 < ids.len() {
+                lines.push(ReadLine {
+                    text: String::new(),
+                    bead_id: None,
+                });
+            }
+        }
+        let target_bead = if ids.contains(&initial_bead) {
+            initial_bead
+        } else {
+            ids[0]
+        };
+        let scroll_line = *bead_starts.get(&target_bead).unwrap_or(&0);
+        Ok(Self {
+            doc_key: doc_key.to_string(),
+            title,
+            year,
+            lines,
+            bead_order: ids,
+            bead_starts,
+            target_bead,
+            scroll_line,
+        })
+    }
+
+    pub fn max_scroll(&self, body_h: usize) -> usize {
+        self.lines.len().saturating_sub(body_h.max(1))
+    }
+
+    pub fn scroll(&mut self, delta: isize, body_h: usize) {
+        let max = self.max_scroll(body_h) as isize;
+        self.scroll_line = (self.scroll_line as isize + delta).clamp(0, max) as usize;
+    }
+
+    pub fn jump_bead(&mut self, dir: i32, body_h: usize) {
+        let Some(pos) = self.bead_order.iter().position(|&id| id == self.target_bead) else {
+            return;
+        };
+        let next = (pos as i32 + dir).clamp(0, self.bead_order.len().saturating_sub(1) as i32) as usize;
+        let id = self.bead_order[next];
+        self.target_bead = id;
+        let line = *self.bead_starts.get(&id).unwrap_or(&0);
+        let max = self.max_scroll(body_h);
+        self.scroll_line = line.min(max);
+    }
+
+    pub fn position_label(&self) -> String {
+        let idx = self
+            .bead_order
+            .iter()
+            .position(|&id| id == self.target_bead)
+            .unwrap_or(0);
+        format!("{}/{}", idx + 1, self.bead_order.len())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Core spatial model
@@ -1490,6 +1706,7 @@ enum GridMode {
     Input,
     Picker,
     Inspect,
+    Result,
     Help,
 }
 
@@ -1498,6 +1715,7 @@ struct GridUi {
     input: String,
     picker: Option<GridPicker>,
     inspect: Option<GridInspect>,
+    result_lines: Vec<String>,
     message: Option<String>,
     wire_draw: bool,
 }
@@ -1509,16 +1727,11 @@ impl Default for GridUi {
             input: String::new(),
             picker: None,
             inspect: None,
+            result_lines: Vec::new(),
             message: None,
             wire_draw: false,
         }
     }
-}
-
-#[derive(Clone, Debug)]
-enum GridLoopAction {
-    Exit,
-    OpenReader { doc_key: String, bead_id: usize },
 }
 
 struct GridApp {
@@ -1536,7 +1749,10 @@ struct GridApp {
     active_stepper: Option<Pos>,
     baseline_symbols: SymbolStateExport,
     committed_sandbox: bool,
-    pending_read: Option<(String, usize)>,
+    view: ViewMode,
+    read: Option<ReadBuffer>,
+    read_input: Option<String>,
+    read_message: Option<String>,
     request_exit: bool,
     view_w: u16,
     view_h: u16,
@@ -1559,7 +1775,10 @@ impl GridApp {
             active_stepper: None,
             baseline_symbols,
             committed_sandbox: false,
-            pending_read: None,
+            view: ViewMode::Grid,
+            read: None,
+            read_input: None,
+            read_message: None,
             request_exit: false,
             view_w: 80,
             view_h: 20,
@@ -1882,22 +2101,158 @@ impl GridApp {
         Ok(())
     }
 
-    fn open_cursor_target(&mut self, engine: &Engine) -> bool {
+    fn enter_read_buffer(&mut self, buffer: ReadBuffer) {
+        self.read = Some(buffer);
+        self.read_input = None;
+        self.read_message = None;
+        self.view = ViewMode::Read;
+    }
+
+    fn enter_read(
+        &mut self,
+        engine: &Engine,
+        doc_key: &str,
+        bead_id: usize,
+    ) -> crate::Result<()> {
+        let buffer = ReadBuffer::build(engine, doc_key, bead_id, self.view_w as usize)?;
+        self.enter_read_buffer(buffer);
+        Ok(())
+    }
+
+    fn exit_read(&mut self) {
+        self.view = ViewMode::Grid;
+        self.read = None;
+        self.read_input = None;
+        self.read_message = None;
+    }
+
+    fn open_cursor_target(&mut self, engine: &mut Engine) -> crate::Result<bool> {
         let Some(ev) = self.cache.get(&self.cursor) else {
-            return false;
+            return Ok(false);
         };
         let Some(bead) = ev.top_bead else {
-            return false;
+            return Ok(false);
         };
         if bead >= engine.data().len() {
-            return false;
+            return Ok(false);
         }
         let dk = ev
             .top_doc
             .clone()
             .unwrap_or_else(|| engine.data().bead(bead).doc_key.clone());
-        self.pending_read = Some((dk, bead));
-        true
+        self.enter_read(engine, &dk, bead)?;
+        Ok(true)
+    }
+
+    fn read_body_height(&self) -> usize {
+        (self.view_h as usize).saturating_sub(2).max(1)
+    }
+
+    fn handle_read_key(&mut self, engine: &mut Engine, key: KeyEvent) -> crate::Result<()> {
+        if self.read_input.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.read_input = None;
+                }
+                KeyCode::Backspace => {
+                    if let Some(buf) = self.read_input.as_mut() {
+                        buf.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(buf) = self.read_input.as_mut() {
+                        buf.push(c);
+                    }
+                }
+                KeyCode::Enter => {
+                    let line = self.read_input.take().unwrap_or_default();
+                    let trimmed = line.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Ok(());
+                    }
+                    match engine.execute(&trimmed) {
+                        Ok(res) => {
+                            let lines = render_run_result_lines(engine, &res);
+                            self.read_message = Some(
+                                lines
+                                    .iter()
+                                    .find(|l| !l.trim().is_empty())
+                                    .cloned()
+                                    .unwrap_or_else(|| "ok".to_string()),
+                            );
+                            let _ = self.invalidate_all(engine);
+                        }
+                        Err(e) => self.read_message = Some(format!("! {}", e)),
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.exit_read(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                let h = self.read_body_height();
+                if let Some(read) = self.read.as_mut() {
+                    read.scroll(1, h);
+                    self.read_message = None;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let h = self.read_body_height();
+                if let Some(read) = self.read.as_mut() {
+                    read.scroll(-1, h);
+                    self.read_message = None;
+                }
+            }
+            KeyCode::PageDown => {
+                let h = self.read_body_height();
+                if let Some(read) = self.read.as_mut() {
+                    read.scroll(h as isize, h);
+                    self.read_message = None;
+                }
+            }
+            KeyCode::PageUp => {
+                let h = self.read_body_height();
+                if let Some(read) = self.read.as_mut() {
+                    read.scroll(-(h as isize), h);
+                    self.read_message = None;
+                }
+            }
+            KeyCode::Char('g') => {
+                if let Some(read) = self.read.as_mut() {
+                    read.scroll_line = 0;
+                    self.read_message = None;
+                }
+            }
+            KeyCode::Char('G') => {
+                let h = self.read_body_height();
+                if let Some(read) = self.read.as_mut() {
+                    read.scroll_line = read.max_scroll(h);
+                    self.read_message = None;
+                }
+            }
+            KeyCode::Char(']') => {
+                let h = self.read_body_height();
+                if let Some(read) = self.read.as_mut() {
+                    read.jump_bead(1, h);
+                    self.read_message = None;
+                }
+            }
+            KeyCode::Char('[') => {
+                let h = self.read_body_height();
+                if let Some(read) = self.read.as_mut() {
+                    read.jump_bead(-1, h);
+                    self.read_message = None;
+                }
+            }
+            KeyCode::Char(':') => {
+                self.read_input = Some(String::new());
+                self.read_message = None;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn inspect_cursor(&self, engine: &Engine) -> GridInspect {
@@ -2067,6 +2422,24 @@ impl GridApp {
             "help" => {
                 ui.mode = GridMode::Help;
             }
+            _ if looks_like_inline_statement(trimmed) => match engine.execute(trimmed) {
+                Ok(res) => {
+                    let lines = render_run_result_lines(engine, &res);
+                    if lines.len() > 1 {
+                        ui.result_lines = lines;
+                        ui.mode = GridMode::Result;
+                    } else {
+                        ui.message = Some(
+                            lines
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| "ok".to_string()),
+                        );
+                    }
+                    let _ = self.invalidate_all(engine);
+                }
+                Err(e) => ui.message = Some(format!("! {}", e)),
+            },
             _ => {
                 let expr = trimmed.to_string();
                 let pos = self.cursor;
@@ -2136,6 +2509,7 @@ impl GridApp {
 
     fn handle_inspect_key(
         &mut self,
+        engine: &mut Engine,
         ui: &mut GridUi,
         key: KeyEvent,
     ) {
@@ -2148,7 +2522,8 @@ impl GridApp {
                 let idx = c.to_digit(10).unwrap_or(0) as usize;
                 if let Some(inspect) = &ui.inspect {
                     if let Some(w) = inspect.witnesses.get(idx - 1) {
-                        self.pending_read = Some((w.doc_key.clone(), w.bead_id));
+                        let (dk, bead) = (w.doc_key.clone(), w.bead_id);
+                        let _ = self.enter_read(engine, &dk, bead);
                     }
                 }
                 ui.inspect = None;
@@ -2225,8 +2600,9 @@ impl GridApp {
             KeyCode::Char('t') => self.tick_all(engine)?,
             KeyCode::Char(']') => self.step_active(engine, 1)?,
             KeyCode::Char('[') | KeyCode::Backspace => self.step_active(engine, -1)?,
-            KeyCode::Enter => {
-                if !self.open_cursor_target(engine) {
+            KeyCode::Enter => match self.open_cursor_target(engine) {
+                Ok(true) => {}
+                Ok(false) => {
                     if let Some(ev) = self.cache.get(&self.cursor) {
                         if let Some(err) = &ev.error {
                             ui.message = Some(format!("! {}", err));
@@ -2237,7 +2613,8 @@ impl GridApp {
                         ui.message = Some("nothing to open".to_string());
                     }
                 }
-            }
+                Err(e) => ui.message = Some(format!("! {}", e)),
+            },
             KeyCode::Char('i') => {
                 ui.inspect = Some(self.inspect_cursor(engine));
                 ui.mode = GridMode::Inspect;
@@ -2260,6 +2637,9 @@ impl GridApp {
             self.request_exit = true;
             return Ok(());
         }
+        if self.view == ViewMode::Read {
+            return self.handle_read_key(engine, key);
+        }
         match ui.mode {
             GridMode::Input => match key.code {
                 KeyCode::Esc => {
@@ -2278,7 +2658,16 @@ impl GridApp {
                 _ => {}
             },
             GridMode::Picker => self.handle_picker_key(engine, ui, key),
-            GridMode::Inspect => self.handle_inspect_key(ui, key),
+            GridMode::Inspect => self.handle_inspect_key(engine, ui, key),
+            GridMode::Result => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter
+                ) {
+                    ui.result_lines.clear();
+                    ui.mode = GridMode::Normal;
+                }
+            }
             GridMode::Help => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(1)) {
                     ui.mode = GridMode::Normal;
@@ -2293,7 +2682,7 @@ impl GridApp {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
         engine: &mut Engine,
-    ) -> crate::Result<GridLoopAction> {
+    ) -> crate::Result<()> {
         let mut ui = GridUi::default();
         loop {
             let size = terminal.size()?;
@@ -2302,12 +2691,12 @@ impl GridApp {
             self.view_w = w;
             self.view_h = h.saturating_sub(1).max(1);
             self.ensure_camera();
-            terminal.draw(|frame| draw_grid(frame, self, &ui, engine))?;
-            if let Some((doc_key, bead_id)) = self.pending_read.take() {
-                return Ok(GridLoopAction::OpenReader { doc_key, bead_id });
-            }
+            terminal.draw(|frame| match self.view {
+                ViewMode::Grid => draw_grid(frame, self, &ui, engine),
+                ViewMode::Read => draw_read(frame, self, engine),
+            })?;
             if self.request_exit {
-                return Ok(GridLoopAction::Exit);
+                return Ok(());
             }
             if event::poll(Duration::from_millis(80))? {
                 match event::read()? {
@@ -2315,7 +2704,9 @@ impl GridApp {
                         if key.kind == KeyEventKind::Release {
                             continue;
                         }
-                        ui.message = None;
+                        if self.view == ViewMode::Grid {
+                            ui.message = None;
+                        }
                         self.handle_key(engine, &mut ui, key)?;
                     }
                     Event::Resize(_, _) => {}
@@ -2538,8 +2929,177 @@ fn draw_grid(
                 draw_inspect(frame, area, inspect, engine);
             }
         }
+        GridMode::Result => {
+            if !ui.result_lines.is_empty() {
+                draw_result_overlay(frame, area, &ui.result_lines);
+            }
+        }
         GridMode::Help => draw_help(frame, area),
         _ => {}
+    }
+}
+
+fn looks_like_inline_statement(trimmed: &str) -> bool {
+    let t = trimmed.trim();
+    t.starts_with("let ")
+        || t.starts_with("let\t")
+        || t.starts_with("solve ")
+        || t.starts_with("solve(")
+        || t.starts_with("every ")
+        || t.starts_with('?')
+        || t.contains("+=")
+        || t.contains("-=")
+}
+
+fn render_run_result_lines(engine: &Engine, res: &RunResult) -> Vec<String> {
+    match res {
+        RunResult::Value(v) => {
+            crate::repl::render_value_lines(v, engine.data(), engine.law, false)
+        }
+        RunResult::Defined { detail, .. } | RunResult::Cultivated { detail, .. } => {
+            vec![detail.clone()]
+        }
+        RunResult::Solved(r) => {
+            crate::repl::render_solve_lines(r, engine.data(), engine.law, false)
+        }
+        RunResult::Every(r) => crate::repl::render_every_lines(r, engine.law, false),
+        RunResult::CheckMember(r) => {
+            crate::repl::render_check_member_lines(r, engine.law, false)
+        }
+        RunResult::Empty => Vec::new(),
+    }
+}
+
+fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let Some(read) = app.read.as_ref() else {
+        return;
+    };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let col_w = read_wrap_width(area.width as usize) as u16;
+    let col_x = area.x + area.width.saturating_sub(col_w) / 2;
+
+    // 1 quiet title line
+    let title_area = Rect {
+        x: col_x,
+        y: area.y,
+        width: col_w,
+        height: 1,
+    };
+    let title = if let Some(year) = read.year {
+        format!("{} ({})", read.title, year)
+    } else {
+        read.title.clone()
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_to_width(&title, col_w as usize),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        title_area,
+    );
+
+    let body_y = area.y + 1;
+    let body_h = area.height.saturating_sub(2) as usize;
+    let body_area = Rect {
+        x: col_x,
+        y: body_y,
+        width: col_w,
+        height: body_h as u16,
+    };
+    let mut lines: Vec<TuiLine> = Vec::with_capacity(body_h);
+    let start = read.scroll_line;
+    for (idx, line) in read
+        .lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(body_h)
+    {
+        let is_target_start = line
+            .bead_id
+            .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
+            .unwrap_or(false)
+            && line.bead_id == Some(read.target_bead);
+        let prefix = if is_target_start { "│ " } else { "  " };
+        let inner_w = col_w.saturating_sub(2) as usize;
+        let text = format!(
+            "{}{}",
+            prefix,
+            truncate_to_width(&line.text, inner_w)
+        );
+        lines.push(TuiLine::from(if line.text.is_empty() {
+            TuiLine::from("")
+        } else if is_target_start {
+            TuiLine::from(Span::styled(
+                text,
+                Style::default().add_modifier(Modifier::DIM),
+            ))
+        } else {
+            TuiLine::from(text)
+        }));
+    }
+    frame.render_widget(Paragraph::new(lines), body_area);
+
+    // 1 quiet bottom line: command input or minimal bead position.
+    let bottom_y = area.y + area.height.saturating_sub(1);
+    let bottom_area = Rect {
+        x: col_x,
+        y: bottom_y,
+        width: col_w,
+        height: 1,
+    };
+    if let Some(input) = &app.read_input {
+        let line = format!(": {}", input);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                line,
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            bottom_area,
+        );
+        let cx = col_x
+            .saturating_add(2)
+            .saturating_add(input.chars().count() as u16)
+            .min(col_x.saturating_add(col_w.saturating_sub(1)));
+        frame.set_cursor_position((cx, bottom_y));
+    } else if let Some(msg) = &app.read_message {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_to_width(msg, col_w as usize),
+                Style::default().add_modifier(Modifier::DIM),
+            )),
+            bottom_area,
+        );
+    } else {
+        let pos = read.position_label();
+        let text = format!(
+            "{}{}",
+            " ".repeat(col_w.saturating_sub(pos.len() as u16) as usize),
+            pos
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                text,
+                Style::default().add_modifier(Modifier::DIM),
+            )),
+            bottom_area,
+        );
+    }
+}
+
+fn truncate_to_width(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else if max <= 1 {
+        s.chars().take(max).collect()
+    } else {
+        let mut out: String = s.chars().take(max - 1).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -2645,6 +3205,27 @@ fn draw_inspect(frame: &mut Frame<'_>, area: Rect, inspect: &GridInspect, _engin
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_result_overlay(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
+    let rect = modal_rect(
+        area,
+        92.min(area.width.saturating_sub(4)),
+        18.min(area.height.saturating_sub(4)),
+    );
+    frame.render_widget(Clear, rect);
+    let inner = Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+    let ui_lines: Vec<TuiLine> = lines
+        .iter()
+        .take(inner.height as usize)
+        .map(|l| TuiLine::from(l.clone()))
+        .collect();
+    frame.render_widget(Paragraph::new(ui_lines), inner);
+}
+
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     let rect = modal_rect(area, 76.min(area.width.saturating_sub(4)), 18.min(area.height.saturating_sub(4)));
     frame.render_widget(Clear, rect);
@@ -2711,7 +3292,7 @@ pub fn run_grid(engine: &mut Engine, board_name: Option<&str>) -> crate::Result<
         return Err(e);
     }
 
-    let result: crate::Result<()> = (|| loop {
+    let result: crate::Result<()> = (|| {
         let guard = TerminalGuard::enter()?;
         let backend = CrosstermBackend::new(stdout());
         let mut terminal = Terminal::new(backend)?;
@@ -2721,50 +3302,72 @@ pub fn run_grid(engine: &mut Engine, board_name: Option<&str>) -> crate::Result<
         let _ = terminal.show_cursor();
         drop(guard);
         match loop_result {
-            Ok(Ok(GridLoopAction::Exit)) => return Ok(()),
-            Ok(Ok(GridLoopAction::OpenReader { doc_key, bead_id })) => {
-                let width = crossterm::terminal::size()
-                    .map(|(w, _)| w as usize)
-                    .unwrap_or(120)
-                    .max(20);
-                let lens = if engine.symbol("me").is_some() {
-                    Some("me".to_string())
-                } else {
-                    engine.symbol_names().into_iter().next()
-                };
-                if lens.is_none() {
-                    if let Some(ev) = app.cache.get(&app.cursor) {
-                        if let Some(value) = &ev.value {
-                            engine.restore_last(Some(value.clone()), value.witnesses().to_vec());
-                        }
-                    }
-                }
-                let active_sym = lens.clone();
-                let state = reader::ReaderState::open(
-                    engine,
-                    &doc_key,
-                    Some(bead_id),
-                    lens.as_deref(),
-                    active_sym.as_deref(),
-                    width,
-                )?;
-                let outcome = reader::run_tui(engine, state)?;
-                if matches!(outcome, reader::ReaderOutcome::Committed) {
-                    app.committed_sandbox = true;
-                    if let Ok(baseline) = engine.persistent_symbol_state() {
-                        app.baseline_symbols = baseline;
-                    }
-                }
-                app.invalidate_all(engine)?;
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(payload) => {
-                restore_grid_engine(engine, Some(pre_grid.clone()), app.committed_sandbox);
-                std::panic::resume_unwind(payload);
-            }
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(payload) => std::panic::resume_unwind(payload),
         }
     })();
 
     restore_grid_engine(engine, Some(pre_grid), app.committed_sandbox);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_read_buffer() -> ReadBuffer {
+        ReadBuffer {
+            doc_key: "doc".to_string(),
+            title: "Doc".to_string(),
+            year: None,
+            lines: vec![ReadLine {
+                text: "hello".to_string(),
+                bead_id: Some(0),
+            }],
+            bead_order: vec![0],
+            bead_starts: BTreeMap::from([(0, 0)]),
+            target_bead: 0,
+            scroll_line: 0,
+        }
+    }
+
+    #[test]
+    fn view_mode_transition_preserves_cursor_and_board() {
+        let mut board = Board::new("view");
+        board.put(Pos::new(2, 1), Cell::source(r#"@"Alpha One""#));
+        board.put(Pos::new(3, 1), Cell::Sink);
+        let mut app = GridApp::new(
+            board.clone(),
+            SymbolStateExport {
+                symbols: Vec::new(),
+                poles: Vec::new(),
+            },
+        );
+        app.cursor = Pos::new(3, 1);
+        app.camera = Pos::new(1, 0);
+        let cursor_before = app.cursor;
+        let camera_before = app.camera;
+        app.enter_read_buffer(empty_read_buffer());
+        assert_eq!(app.view, ViewMode::Read);
+        assert_eq!(app.cursor, cursor_before);
+        assert_eq!(app.camera, camera_before);
+        assert_eq!(app.board, board);
+        app.exit_read();
+        assert_eq!(app.view, ViewMode::Grid);
+        assert_eq!(app.cursor, cursor_before);
+        assert_eq!(app.camera, camera_before);
+        assert_eq!(app.board, board);
+    }
+
+    #[test]
+    fn read_wrap_is_limited_to_78_columns() {
+        assert_eq!(read_wrap_width(200), 78);
+        assert_eq!(read_wrap_width(120), 78);
+        assert_eq!(read_wrap_width(40), 34);
+        let text = "word ".repeat(80);
+        for line in wrap_read_paragraph(&text, 78) {
+            assert!(line.chars().count() <= 78);
+        }
+    }
 }

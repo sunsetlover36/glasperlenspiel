@@ -1,5 +1,4 @@
 pub mod algebra;
-pub mod app;
 pub mod ast;
 pub mod cartridge;
 pub mod config;
@@ -13,7 +12,6 @@ pub mod jev;
 pub mod parser;
 pub mod pdf;
 pub mod prepare;
-pub mod reader;
 pub mod repl;
 
 use std::fmt;

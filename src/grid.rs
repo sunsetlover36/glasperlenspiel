@@ -602,8 +602,8 @@ impl Cell {
                 let o = orientation % 4;
                 vec![Dir::E.rotate(o), Dir::S.rotate(o)]
             }
-            Cell::Crawler { .. } | Cell::Valve { .. } => vec![Dir::E, Dir::S],
-            Cell::Wire | Cell::Sink => Vec::new(),
+            Cell::Crawler { .. } | Cell::Valve { .. } | Cell::Sink => vec![Dir::E, Dir::S],
+            Cell::Wire => Vec::new(),
         }
     }
 
@@ -2256,6 +2256,14 @@ enum CrawlerMsg {
     },
 }
 
+enum EvalMsg {
+    Done {
+        generation: u64,
+        cache: HashMap<Pos, CellEval>,
+        cycle_cells: HashSet<Pos>,
+    },
+}
+
 struct GridApp {
     board: Board,
     cursor: Pos,
@@ -2279,6 +2287,11 @@ struct GridApp {
     last_symbol: String,
     crawler_tx: mpsc::Sender<CrawlerMsg>,
     crawler_rx: mpsc::Receiver<CrawlerMsg>,
+    async_eval: bool,
+    eval_tx: mpsc::Sender<EvalMsg>,
+    eval_rx: mpsc::Receiver<EvalMsg>,
+    eval_generation: u64,
+    eval_inflight: HashSet<Pos>,
     request_exit: bool,
     view_w: u16,
     view_h: u16,
@@ -2287,6 +2300,7 @@ struct GridApp {
 impl GridApp {
     fn new(board: Board, baseline_symbols: SymbolStateExport) -> Self {
         let (crawler_tx, crawler_rx) = mpsc::channel();
+        let (eval_tx, eval_rx) = mpsc::channel();
         Self {
             board,
             cursor: Pos::new(0, 0),
@@ -2310,6 +2324,11 @@ impl GridApp {
             last_symbol: "me".to_string(),
             crawler_tx,
             crawler_rx,
+            async_eval: false,
+            eval_tx,
+            eval_rx,
+            eval_generation: 0,
+            eval_inflight: HashSet::new(),
             request_exit: false,
             view_w: 80,
             view_h: 20,
@@ -2333,6 +2352,68 @@ impl GridApp {
         }
     }
 
+    fn spawn_async_eval(
+        &mut self,
+        engine: &Engine,
+        board: Board,
+        mut cache: HashMap<Pos, CellEval>,
+        dirty: HashSet<Pos>,
+        mut cycle_cells: HashSet<Pos>,
+    ) -> crate::Result<()> {
+        self.eval_generation = self.eval_generation.wrapping_add(1);
+        let generation = self.eval_generation;
+        self.eval_inflight.clear();
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let fork = engine.fork_for_eval()?;
+        self.eval_inflight = dirty.clone();
+        let tx = self.eval_tx.clone();
+        std::thread::spawn(move || {
+            let mut engine = fork;
+            let mut stack = Vec::new();
+            for pos in board.cells.keys() {
+                if !matches!(board.cells[pos], Cell::Wire) {
+                    eval_cell_cached(
+                        &mut engine,
+                        &board,
+                        *pos,
+                        &mut cache,
+                        &dirty,
+                        &mut stack,
+                        &mut cycle_cells,
+                    );
+                }
+            }
+            let _ = tx.send(EvalMsg::Done {
+                generation,
+                cache,
+                cycle_cells,
+            });
+        });
+        Ok(())
+    }
+
+    fn poll_eval_messages(&mut self) {
+        while let Ok(msg) = self.eval_rx.try_recv() {
+            match msg {
+                EvalMsg::Done {
+                    generation,
+                    cache,
+                    cycle_cells,
+                } => {
+                    if generation != self.eval_generation {
+                        continue;
+                    }
+                    self.cache = cache;
+                    self.cycle_cells = cycle_cells;
+                    self.eval_inflight.clear();
+                    self.update_sinks();
+                }
+            }
+        }
+    }
+
     fn reset_eval_state(&mut self, engine: &mut Engine, reset_sinks: bool) -> crate::Result<()> {
         self.cache.clear();
         self.cycle_cells.clear();
@@ -2341,7 +2422,27 @@ impl GridApp {
             self.sink_prev.clear();
             self.changed_sinks.clear();
         }
-        let dirty: HashSet<Pos> = self.board.cells.keys().copied().collect();
+        let dirty: HashSet<Pos> = self.board
+            .cells
+            .keys()
+            .copied()
+            .filter(|p| !matches!(self.board.cells[p], Cell::Wire))
+            .collect();
+        if self.async_eval {
+            let board_snapshot = self.board.clone();
+            if self
+                .spawn_async_eval(
+                    engine,
+                    board_snapshot,
+                    HashMap::new(),
+                    dirty.clone(),
+                    HashSet::new(),
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
         let mut cycle_tmp = HashSet::new();
         let mut stack = Vec::new();
         for pos in self.board.cells.keys() {
@@ -2391,7 +2492,25 @@ impl GridApp {
             self.cache.remove(p);
             self.cycle_cells.remove(p);
         }
+        self.deps_rev = new_rev;
         let dirty_set: HashSet<Pos> = dirty.iter().copied().collect();
+        if self.async_eval {
+            let board_snapshot = self.board.clone();
+            let cache_snapshot = self.cache.clone();
+            let cycle_snapshot = self.cycle_cells.clone();
+            if self
+                .spawn_async_eval(
+                    engine,
+                    board_snapshot,
+                    cache_snapshot,
+                    dirty_set.clone(),
+                    cycle_snapshot,
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
         let mut cycle_tmp = self.cycle_cells.clone();
         let mut stack = Vec::new();
         for pos in self.board.cells.keys() {
@@ -2408,7 +2527,6 @@ impl GridApp {
             }
         }
         self.cycle_cells = cycle_tmp;
-        self.deps_rev = new_rev;
         self.update_sinks();
     }
 
@@ -3733,6 +3851,7 @@ impl GridApp {
         let mut ui = GridUi::default();
         loop {
             self.poll_crawler_messages(engine);
+            self.poll_eval_messages();
             let size = terminal.size()?;
             let w = size.width.max(1);
             let h = size.height.max(1);
@@ -3765,6 +3884,9 @@ impl GridApp {
     }
 
     fn status_line(&self) -> String {
+        if self.eval_inflight.contains(&self.cursor) {
+            return format!("{} evaluating…", spinner_frame());
+        }
         if let Some(ev) = self.cache.get(&self.cursor) {
             if let Some(err) = &ev.error {
                 return format!("! {}", err);
@@ -3913,9 +4035,31 @@ fn draw_grid(
         }
     }
     // Sink captions: show a short result title right next to the cell when
-    // there is untouched whitespace to the right.
+    // there is untouched whitespace to the right. Evaluating sinks show a
+    // quiet animated braille spinner until the worker result arrives.
     for (&pos, cell) in &app.board.cells {
         if !matches!(cell, Cell::Sink) {
+            continue;
+        }
+        let row = pos.y - app.camera.y;
+        let col = pos.x - app.camera.x;
+        if row < 0 || col < 0 || row as usize >= canvas_h {
+            continue;
+        }
+        if app.eval_inflight.contains(&pos) {
+            let start = col as usize + 2;
+            if start < canvas_w && grid[row as usize][start].0 == " " {
+                for (idx, ch) in spinner_frame().chars().enumerate() {
+                    let c = start + idx;
+                    if c >= canvas_w || grid[row as usize][c].0 != " " {
+                        break;
+                    }
+                    grid[row as usize][c] = (
+                        ch.to_string(),
+                        Style::default().add_modifier(Modifier::DIM),
+                    );
+                }
+            }
             continue;
         }
         let Some(ev) = app.cache.get(&pos) else {
@@ -4379,6 +4523,12 @@ fn now_stamp() -> u128 {
         .unwrap_or(0)
 }
 
+fn spinner_frame() -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let idx = ((now_stamp() / 90) % FRAMES.len() as u128) as usize;
+    FRAMES[idx]
+}
+
 fn restore_grid_engine(
     engine: &mut Engine,
     pre_grid: Option<EngineStateSnapshot>,
@@ -4409,6 +4559,7 @@ pub fn run_grid(engine: &mut Engine, board_name: Option<&str>) -> crate::Result<
         Board::new(name)
     };
     let mut app = GridApp::new(board, baseline_symbols);
+    app.async_eval = true;
     if let Err(e) = app.reset_eval_state(engine, true) {
         restore_grid_engine(engine, Some(pre_grid), false);
         return Err(e);
@@ -4766,6 +4917,105 @@ mod tests {
             .poles_for("craft")
             .iter()
             .any(|p| p.bead_id == 1 && p.polarity == -1));
+    }
+
+    #[test]
+    fn sink_passthrough_feeds_downstream_valve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 1);
+        let mut engine = Engine::open(&dir).unwrap();
+        engine.execute("let craft").unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+
+        let src = Pos::new(0, 0);
+        let probe = Pos::new(1, 0);
+        let stepper = Pos::new(2, 0);
+        let sink = Pos::new(3, 0);
+        let valve = Pos::new(4, 0);
+        let target = Pos::new(5, 0);
+        let mut board = Board::new("through");
+        board.put(src, Cell::source(r#"@"Doc 0""#));
+        board.put(probe, Cell::operator(GridOp::Probe));
+        board.put(stepper, Cell::stepper(StepperMode::Witnesses));
+        board.put(sink, Cell::Sink);
+        board.put(valve, Cell::valve(ValveMode::Add));
+        board.put(target, Cell::source("craft"));
+        let mut app = GridApp::new(board, baseline);
+        app.reset_eval_state(&mut engine, true).unwrap();
+
+        assert!(app.cache.get(&sink).unwrap().error.is_none());
+        let sink_bead = app.cache.get(&sink).unwrap().top_bead;
+        assert!(sink_bead.is_some(), "sink should inspect the probe witness");
+        let valve_ev = app.cache.get(&valve).unwrap();
+        assert!(
+            valve_ev.error.is_none(),
+            "pass-through sink must feed valve: {:?}",
+            valve_ev.error
+        );
+        assert_eq!(valve_ev.top_bead, sink_bead);
+
+        let applied = app.apply_valve(&mut engine, valve).unwrap();
+        assert!(
+            applied.starts_with("craft += $"),
+            "unexpected valve statement: {}",
+            applied
+        );
+        let bead = sink_bead.unwrap();
+        assert!(engine
+            .poles_for("craft")
+            .iter()
+            .any(|p| p.bead_id == bead && p.polarity == 1));
+    }
+
+    #[test]
+    fn async_eval_discards_stale_generation_and_completes_latest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+
+        let src = Pos::new(0, 0);
+        let mut board = Board::new("async");
+        board.put(src, Cell::source(r#"@"Doc 0""#));
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = true;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        assert!(!app.eval_inflight.is_empty());
+
+        // Supersede generation 1 with a new edit.
+        app.apply_edit(&mut engine, &[src], |b| {
+            b.put(src, Cell::source(r#"@"Doc 1""#));
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.eval_inflight.is_empty() && std::time::Instant::now() < deadline {
+            app.poll_eval_messages();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.eval_inflight.is_empty(), "worker result timed out");
+        let ev = app.cache.get(&src).unwrap();
+        assert!(ev.error.is_none(), "source eval failed: {:?}", ev.error);
+        assert!(
+            ev.top_title.contains("Doc 1"),
+            "latest edit must win, got title {:?}",
+            ev.top_title
+        );
+
+        // A stale generation message must be ignored completely.
+        let poison: HashMap<Pos, CellEval> = HashMap::new();
+        let _ = app.eval_tx.send(EvalMsg::Done {
+            generation: app.eval_generation.wrapping_sub(1),
+            cache: poison,
+            cycle_cells: HashSet::new(),
+        });
+        app.poll_eval_messages();
+        assert!(
+            app.cache.contains_key(&src),
+            "stale generation must not overwrite current cache"
+        );
+        assert!(app.eval_inflight.is_empty());
     }
 
     #[test]

@@ -651,6 +651,23 @@ fn init_schema(conn: &Connection) -> Result<()> {
 }
 
 impl Cartridge {
+    /// Read-only worker view sharing the already-loaded `CartridgeData` and mmap
+    /// buffers. Used by background grid evaluation so heavy expressions never
+    /// block the TUI and can never write to `meta.sqlite`.
+    pub fn fork_read_only(&self) -> Result<Self> {
+        let meta_path = self.dir.join("meta.sqlite");
+        let conn = Connection::open_with_flags(
+            &meta_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(200))?;
+        Ok(Cartridge {
+            dir: self.dir.clone(),
+            data: Arc::clone(&self.data),
+            conn: Mutex::new(conn),
+        })
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         recover_interrupted_switch(dir);
         let meta_path = dir.join("meta.sqlite");

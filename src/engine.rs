@@ -2178,6 +2178,33 @@ impl Engine {
         Ok((symbols, poles, lenses))
     }
 
+    /// Lightweight evaluation fork sharing `CartridgeData`/mmap vectors and the
+    /// current sandbox symbol/pole/function state. The SQLite connection is
+    /// read-only, so worker evaluation cannot mutate `meta.sqlite`.
+    pub fn fork_for_eval(&self) -> Result<Self> {
+        let cartridge = self.cartridge.fork_read_only()?;
+        Ok(Engine {
+            cartridge,
+            law: self.law,
+            solve_full: self.solve_full,
+            symbols: self.symbols.clone(),
+            poles: self.poles.clone(),
+            lenses: self.lenses.clone(),
+            literals: self.literals.clone(),
+            last: self.last.clone(),
+            last_witnesses: self.last_witnesses.clone(),
+            move_history: self.move_history.clone(),
+            map_clusters: self.map_clusters.clone(),
+            map_cluster_meta: self.map_cluster_meta.clone(),
+            peek_available: false,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            overlay_active: false,
+            overlay_data: None,
+            sandbox_active: true,
+            move_count: self.move_count,
+        })
+    }
+
     pub fn new(cartridge: Cartridge) -> Result<Self> {
         let (symbols, poles, lenses) = Self::load_persistent_state(&cartridge)?;
         Ok(Engine {

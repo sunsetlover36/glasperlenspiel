@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, stdout, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -21,9 +22,11 @@ use crate::algebra::{
 };
 use crate::ast::Expr;
 use crate::cartridge::CartridgeData;
+use crate::crawl::{self, CrawlOptions, PageFetcher, SteerTarget};
 use crate::engine::{Engine, EngineStateSnapshot, SymbolStateExport};
 use crate::frontier::{self, FrontierHit};
 use crate::engine::RunResult;
+use crate::ingest;
 use crate::parser;
 use crate::GlasError;
 
@@ -92,6 +95,7 @@ pub struct ReadBuffer {
     pub bead_starts: BTreeMap<usize, usize>,
     pub target_bead: usize,
     pub scroll_line: usize,
+    pub staged: bool,
 }
 
 pub fn read_wrap_width(terminal_width: usize) -> usize {
@@ -209,7 +213,55 @@ impl ReadBuffer {
             bead_starts,
             target_bead,
             scroll_line,
+            staged: false,
         })
+    }
+
+    /// Build a clean read view directly from a staged crawler document,
+    /// before it is ingested into `meta.sqlite`.
+    pub fn from_staged(doc: &StagedDoc, terminal_width: usize) -> Self {
+        let width = read_wrap_width(terminal_width);
+        let chunks = doc.chunks();
+        let mut lines: Vec<ReadLine> = Vec::new();
+        let mut bead_starts = BTreeMap::new();
+        let mut bead_order = Vec::new();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            bead_order.push(idx);
+            bead_starts.insert(idx, lines.len());
+            let mut wrote = false;
+            for paragraph in chunk.full_text.lines() {
+                for line in wrap_read_paragraph(paragraph, width) {
+                    lines.push(ReadLine {
+                        text: line,
+                        bead_id: Some(idx),
+                    });
+                    wrote = true;
+                }
+            }
+            if !wrote {
+                lines.push(ReadLine {
+                    text: chunk.snippet.clone(),
+                    bead_id: Some(idx),
+                });
+            }
+            if idx + 1 < chunks.len() {
+                lines.push(ReadLine {
+                    text: String::new(),
+                    bead_id: None,
+                });
+            }
+        }
+        Self {
+            doc_key: doc.doc_key.clone(),
+            title: doc.title.clone(),
+            year: doc.year,
+            lines,
+            bead_order,
+            bead_starts,
+            target_bead: 0,
+            scroll_line: 0,
+            staged: true,
+        }
     }
 
     pub fn max_scroll(&self, body_h: usize) -> usize {
@@ -386,6 +438,107 @@ impl StepperMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ValveMode {
+    Add,
+    Sub,
+}
+
+impl ValveMode {
+    fn symbol(self) -> &'static str {
+        match self {
+            ValveMode::Add => "+=",
+            ValveMode::Sub => "-=",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            ValveMode::Add => ValveMode::Sub,
+            ValveMode::Sub => ValveMode::Add,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedChunk {
+    pub section: String,
+    pub full_text: String,
+    pub snippet: String,
+    pub source_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedDoc {
+    pub doc_key: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub source_url: String,
+    pub rows: Vec<serde_json::Value>,
+}
+
+impl StagedDoc {
+    pub fn chunks(&self) -> Vec<StagedChunk> {
+        self.rows
+            .iter()
+            .map(|row| StagedChunk {
+                section: row
+                    .get("section")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                full_text: row
+                    .get("full_text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                snippet: row
+                    .get("snippet")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                source_url: row
+                    .get("source_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CrawlerFetchStatus {
+    #[default]
+    Idle,
+    Fetching,
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CrawlerPreview {
+    pub status: CrawlerFetchStatus,
+    pub staging_dir: Option<PathBuf>,
+    pub docs: Vec<StagedDoc>,
+    pub index: usize,
+    pub last_kept: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrawlerFetchResult {
+    pub staging_dir: PathBuf,
+    pub docs: Vec<StagedDoc>,
+    pub kept_docs: usize,
+    pub kept_chunks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedRef {
+    pub crawler: Pos,
+    pub doc_index: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Cell {
     Source { expr: String },
@@ -397,6 +550,14 @@ pub enum Cell {
         orientation: u8,
     },
     Sink,
+    Crawler {
+        max_pages: usize,
+        depth: usize,
+    },
+    Valve {
+        mode: ValveMode,
+        target: Option<String>,
+    },
 }
 
 impl Cell {
@@ -419,6 +580,17 @@ impl Cell {
         }
     }
 
+    pub fn crawler() -> Self {
+        Cell::Crawler {
+            max_pages: 6,
+            depth: 1,
+        }
+    }
+
+    pub fn valve(mode: ValveMode) -> Self {
+        Cell::Valve { mode, target: None }
+    }
+
     fn outputs(&self) -> Vec<Dir> {
         match self {
             Cell::Source { .. } => Dir::ALL.to_vec(),
@@ -430,6 +602,7 @@ impl Cell {
                 let o = orientation % 4;
                 vec![Dir::E.rotate(o), Dir::S.rotate(o)]
             }
+            Cell::Crawler { .. } | Cell::Valve { .. } => vec![Dir::E, Dir::S],
             Cell::Wire | Cell::Sink => Vec::new(),
         }
     }
@@ -445,6 +618,8 @@ impl Cell {
                 let o = orientation % 4;
                 vec![Dir::W.rotate(o), Dir::N.rotate(o)]
             }
+            Cell::Crawler { .. } => vec![Dir::W, Dir::N],
+            Cell::Valve { .. } => vec![Dir::W],
             Cell::Sink => Dir::ALL.to_vec(),
         }
     }
@@ -470,6 +645,19 @@ impl Cell {
                 *index = 0;
                 true
             }
+            Cell::Valve { mode, .. } => {
+                *mode = mode.next();
+                true
+            }
+            Cell::Crawler { max_pages, .. } => {
+                *max_pages = match *max_pages {
+                    4 => 6,
+                    6 => 8,
+                    8 => 12,
+                    _ => 6,
+                };
+                true
+            }
             _ => false,
         }
     }
@@ -481,6 +669,11 @@ impl Cell {
             Cell::Wire => "┼".to_string(),
             Cell::Stepper { .. } => "»".to_string(),
             Cell::Sink => "◉".to_string(),
+            Cell::Crawler { .. } => "C".to_string(),
+            Cell::Valve { mode, .. } => match mode {
+                ValveMode::Add => "⊕".to_string(),
+                ValveMode::Sub => "⊖".to_string(),
+            },
         }
     }
 }
@@ -489,6 +682,8 @@ impl Cell {
 pub struct Board {
     pub name: String,
     pub cells: BTreeMap<Pos, Cell>,
+    /// Transient per-cell crawler runtime (never serialized to board JSON).
+    pub crawler_runtime: HashMap<Pos, CrawlerPreview>,
 }
 
 impl Board {
@@ -496,6 +691,7 @@ impl Board {
         Self {
             name: name.into(),
             cells: BTreeMap::new(),
+            crawler_runtime: HashMap::new(),
         }
     }
 
@@ -767,6 +963,18 @@ fn cell_dependencies(board: &Board, pos: Pos) -> Vec<Pos> {
                 deps.push(d);
             }
         }
+        Cell::Crawler { .. } => {
+            for side in [Dir::W, Dir::N] {
+                if let Ok(Some(d)) = resolve_input_driver(board, pos, side) {
+                    deps.push(d);
+                }
+            }
+        }
+        Cell::Valve { .. } => {
+            if let Ok(Some(d)) = resolve_input_driver(board, pos, Dir::W) {
+                deps.push(d);
+            }
+        }
     }
     deps.sort();
     deps.dedup();
@@ -829,6 +1037,7 @@ pub struct CellEval {
     pub top_doc: Option<String>,
     pub top_title: String,
     pub info: Option<String>,
+    pub staged: Option<StagedRef>,
 }
 
 impl CellEval {
@@ -843,6 +1052,7 @@ impl CellEval {
             top_doc: None,
             top_title: String::new(),
             info: None,
+            staged: None,
         }
     }
 
@@ -857,6 +1067,7 @@ impl CellEval {
             top_doc: None,
             top_title: String::new(),
             info: None,
+            staged: None,
         }
     }
 }
@@ -974,6 +1185,23 @@ fn eval_source(engine: &mut Engine, expr: &str) -> CellEval {
         Err(e) => return CellEval::error(e.to_string()),
     };
     let atom = is_atom_expr(&ast);
+    if let Expr::Str(s) = &ast {
+        let s = s.trim();
+        if s.starts_with("http://") || s.starts_with("https://") {
+            return CellEval {
+                compiled: trimmed.to_string(),
+                atom: true,
+                value: None,
+                frontier_hits: Vec::new(),
+                error: None,
+                top_bead: None,
+                top_doc: None,
+                top_title: s.to_string(),
+                info: Some("url".to_string()),
+                staged: None,
+            };
+        }
+    }
     match &ast {
         Expr::Doc(title) => {
             let Some(dk) = engine.data().resolve_doc_title(title) else {
@@ -998,6 +1226,7 @@ fn eval_source(engine: &mut Engine, expr: &str) -> CellEval {
                 top_doc: Some(dk),
                 top_title,
                 info: None,
+                staged: None,
             };
         }
         Expr::BeadRef(id) => {
@@ -1021,6 +1250,7 @@ fn eval_source(engine: &mut Engine, expr: &str) -> CellEval {
                 top_doc: Some(b.doc_key.clone()),
                 top_title: b.title.clone(),
                 info: None,
+                staged: None,
             };
         }
         Expr::Ident(name) => {
@@ -1046,6 +1276,7 @@ fn eval_source(engine: &mut Engine, expr: &str) -> CellEval {
                         top_doc: Some(dk),
                         top_title,
                         info: None,
+                        staged: None,
                     };
                 }
             }
@@ -1070,6 +1301,7 @@ fn eval_source(engine: &mut Engine, expr: &str) -> CellEval {
                 top_doc,
                 top_title,
                 info: None,
+                staged: None,
             }
         }
         Err(e) => CellEval::error(e.to_string()),
@@ -1164,6 +1396,18 @@ fn eval_cell_cached(
             stack,
             cycle_cells,
         ),
+        Cell::Crawler { .. } => eval_crawler(engine, board, pos),
+        Cell::Valve { mode, target } => eval_valve(
+            engine,
+            board,
+            pos,
+            mode,
+            &target,
+            cache,
+            dirty,
+            stack,
+            cycle_cells,
+        ),
     };
     stack.pop();
     if ce.error.as_deref() == Some("cycle") {
@@ -1198,7 +1442,11 @@ fn child_for_driver(
     if let Some(err) = &eval.error {
         return Err(format!("{}: {}", what, err));
     }
-    if eval.value.is_none() {
+    if eval.value.is_none()
+        && eval.staged.is_none()
+        && eval.info.is_none()
+        && eval.top_bead.is_none()
+    {
         return Ok(None);
     }
     Ok(Some(eval))
@@ -1263,6 +1511,7 @@ fn eval_operator(
             top_doc,
             top_title,
             info: None,
+            staged: None,
         };
     }
 
@@ -1389,6 +1638,7 @@ fn eval_operator(
         top_doc,
         top_title,
         info: None,
+        staged: None,
     }
 }
 
@@ -1544,7 +1794,263 @@ fn eval_stepper(
         top_doc: Some(b.doc_key.clone()),
         top_title: b.title.clone(),
         info: Some(format!("{} {}/{}", mode.as_str(), effective + 1, seq.len())),
+        staged: None,
     }
+}
+
+fn eval_crawler(engine: &Engine, board: &Board, pos: Pos) -> CellEval {
+    let data = engine.data();
+    let Some(runtime) = board.crawler_runtime.get(&pos) else {
+        return CellEval {
+            compiled: String::new(),
+            atom: false,
+            value: None,
+            frontier_hits: Vec::new(),
+            error: None,
+            top_bead: None,
+            top_doc: None,
+            top_title: String::new(),
+            info: Some("C ∅".to_string()),
+            staged: None,
+        };
+    };
+    match &runtime.status {
+        CrawlerFetchStatus::Fetching => {
+            return CellEval {
+                compiled: String::new(),
+                atom: false,
+                value: None,
+                frontier_hits: Vec::new(),
+                error: None,
+                top_bead: None,
+                top_doc: None,
+                top_title: String::new(),
+                info: Some("C …".to_string()),
+                staged: None,
+            };
+        }
+        CrawlerFetchStatus::Error(err) => {
+            return CellEval {
+                compiled: String::new(),
+                atom: false,
+                value: None,
+                frontier_hits: Vec::new(),
+                error: Some(err.clone()),
+                top_bead: None,
+                top_doc: None,
+                top_title: String::new(),
+                info: Some("C !".to_string()),
+                staged: None,
+            };
+        }
+        CrawlerFetchStatus::Idle => {}
+    }
+    if !runtime.docs.is_empty() {
+        let idx = runtime.index.min(runtime.docs.len() - 1);
+        let doc = &runtime.docs[idx];
+        return CellEval {
+            compiled: format!("@\"{}\"", doc.title),
+            atom: true,
+            value: None,
+            frontier_hits: Vec::new(),
+            error: None,
+            top_bead: None,
+            top_doc: Some(doc.doc_key.clone()),
+            top_title: doc.title.clone(),
+            info: Some(format!("C {}/{}", idx + 1, runtime.docs.len())),
+            staged: Some(StagedRef {
+                crawler: pos,
+                doc_index: idx,
+            }),
+        };
+    }
+    if let Some(dk) = &runtime.last_kept {
+        if let Some(meta) = data.centroids.get(dk) {
+            if let Some(&lead) = meta.bead_ids.first() {
+                let title = data.beads[lead].title.clone();
+                let core = algebra::doc_core(data, dk);
+                return CellEval {
+                    compiled: format!("@\"{}\"", title),
+                    atom: true,
+                    value: Some(Value::Crystal(stub_crystal(core))),
+                    frontier_hits: Vec::new(),
+                    error: None,
+                    top_bead: Some(lead),
+                    top_doc: Some(dk.clone()),
+                    top_title: title,
+                    info: Some("C kept".to_string()),
+                    staged: None,
+                };
+            }
+        }
+    }
+    CellEval {
+        compiled: String::new(),
+        atom: false,
+        value: None,
+        frontier_hits: Vec::new(),
+        error: None,
+        top_bead: None,
+        top_doc: None,
+        top_title: String::new(),
+        info: Some("C ∅".to_string()),
+        staged: None,
+    }
+}
+
+fn valve_target_name(board: &Board, pos: Pos, configured: &Option<String>) -> Option<String> {
+    if let Some(target) = configured {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let east = board.cells.get(&pos.step(Dir::E))?;
+    if let Cell::Source { expr } = east {
+        if let Ok(Expr::Ident(name)) = parser::parse_expr_str(expr.trim()) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn eval_valve(
+    engine: &mut Engine,
+    board: &Board,
+    pos: Pos,
+    mode: ValveMode,
+    target: &Option<String>,
+    cache: &mut HashMap<Pos, CellEval>,
+    dirty: &HashSet<Pos>,
+    stack: &mut Vec<Pos>,
+    cycle_cells: &mut HashSet<Pos>,
+) -> CellEval {
+    let label = valve_target_name(board, pos, target).unwrap_or_else(|| "?".to_string());
+    let info = Some(format!("{} {}", mode.symbol(), label));
+    let driver = match resolve_input_driver(board, pos, Dir::W) {
+        Ok(d) => d,
+        Err(e) => return CellEval::error(e),
+    };
+    let input = match child_for_driver(
+        engine,
+        board,
+        driver,
+        "valve input",
+        cache,
+        dirty,
+        stack,
+        cycle_cells,
+    ) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            let mut ce = CellEval::incomplete();
+            ce.info = info;
+            return ce;
+        }
+        Err(e) => return CellEval::error(e),
+    };
+    CellEval {
+        compiled: input.compiled,
+        atom: input.atom,
+        value: input.value,
+        frontier_hits: input.frontier_hits,
+        error: input.error,
+        top_bead: input.top_bead,
+        top_doc: input.top_doc,
+        top_title: input.top_title,
+        info,
+        staged: input.staged,
+    }
+}
+
+fn group_staged_docs(rows: Vec<serde_json::Value>) -> Vec<StagedDoc> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, StagedDoc> = HashMap::new();
+    for row in rows {
+        let doc_key = row
+            .get("doc_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("staged")
+            .to_string();
+        let title = row
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&doc_key)
+            .to_string();
+        let year = row.get("year").and_then(|v| v.as_i64()).map(|y| y as i32);
+        let source_url = row
+            .get("source_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !map.contains_key(&doc_key) {
+            order.push(doc_key.clone());
+            map.insert(
+                doc_key.clone(),
+                StagedDoc {
+                    doc_key: doc_key.clone(),
+                    title,
+                    year,
+                    source_url,
+                    rows: Vec::new(),
+                },
+            );
+        }
+        if let Some(doc) = map.get_mut(&doc_key) {
+            doc.rows.push(row);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|dk| map.remove(&dk))
+        .collect()
+}
+
+/// Run one bounded crawler-dispenser hop with an explicit fetcher. Used by
+/// the background TUI worker and deterministic tests.
+pub fn run_crawler_fetch_with_fetcher(
+    seed_url: &str,
+    steer: Option<SteerTarget>,
+    cartridge_dir: &Path,
+    staging_dir: &Path,
+    depth: usize,
+    max_pages: usize,
+    fetcher: &dyn PageFetcher,
+) -> crate::Result<CrawlerFetchResult> {
+    let seed = seed_url.trim().trim_matches('"').to_string();
+    if seed.is_empty() {
+        return Err(GlasError::msg("crawler: empty seed URL"));
+    }
+    fs::create_dir_all(staging_dir)?;
+    let cache_dir = cartridge_dir.join("staging");
+    fs::create_dir_all(&cache_dir)?;
+    let out = staging_dir.join("staged.jsonl");
+    let rejected = staging_dir.join("rejected.jsonl");
+    let opts = CrawlOptions {
+        out: out.clone(),
+        rejected_out: Some(rejected),
+        cartridge: Some(cartridge_dir.to_path_buf()),
+        depth,
+        max_pages,
+        same_domain: false,
+        skip_existing: true,
+        jev_gate: false,
+        rubric: String::new(),
+        min_score: 0.0,
+        focus: None,
+        steer,
+        cache_dir: Some(cache_dir),
+    };
+    let _summary = crawl::crawl_urls_with_fetcher(&[seed], &opts, fetcher, None)?;
+    let rows = crawl::parse_rejected_rows(&out).unwrap_or_default();
+    let kept_chunks = rows.len();
+    let docs = group_staged_docs(rows);
+    Ok(CrawlerFetchResult {
+        staging_dir: staging_dir.to_path_buf(),
+        kept_docs: docs.len(),
+        kept_chunks,
+        docs,
+    })
 }
 
 fn eval_sink(
@@ -1584,6 +2090,7 @@ fn eval_sink(
         top_doc: input.top_doc,
         top_title: input.top_title,
         info: input.info,
+        staged: input.staged,
     }
 }
 
@@ -1713,6 +2220,7 @@ enum GridMode {
 struct GridUi {
     mode: GridMode,
     input: String,
+    accum_mode: Option<ValveMode>,
     picker: Option<GridPicker>,
     inspect: Option<GridInspect>,
     result_lines: Vec<String>,
@@ -1725,6 +2233,7 @@ impl Default for GridUi {
         Self {
             mode: GridMode::Normal,
             input: String::new(),
+            accum_mode: None,
             picker: None,
             inspect: None,
             result_lines: Vec::new(),
@@ -1732,6 +2241,19 @@ impl Default for GridUi {
             wire_draw: false,
         }
     }
+}
+
+#[derive(Clone)]
+struct GridUndo {
+    board: Board,
+    engine: EngineStateSnapshot,
+}
+
+enum CrawlerMsg {
+    Fetched {
+        pos: Pos,
+        result: std::result::Result<CrawlerFetchResult, String>,
+    },
 }
 
 struct GridApp {
@@ -1743,8 +2265,8 @@ struct GridApp {
     deps_rev: HashMap<Pos, Vec<Pos>>,
     sink_prev: HashMap<Pos, (Option<usize>, String)>,
     changed_sinks: HashSet<Pos>,
-    undo_stack: Vec<Board>,
-    redo_stack: Vec<Board>,
+    undo_stack: Vec<GridUndo>,
+    redo_stack: Vec<GridUndo>,
     yank: Option<Cell>,
     active_stepper: Option<Pos>,
     baseline_symbols: SymbolStateExport,
@@ -1752,7 +2274,11 @@ struct GridApp {
     view: ViewMode,
     read: Option<ReadBuffer>,
     read_input: Option<String>,
+    read_accum_mode: Option<ValveMode>,
     read_message: Option<String>,
+    last_symbol: String,
+    crawler_tx: mpsc::Sender<CrawlerMsg>,
+    crawler_rx: mpsc::Receiver<CrawlerMsg>,
     request_exit: bool,
     view_w: u16,
     view_h: u16,
@@ -1760,6 +2286,7 @@ struct GridApp {
 
 impl GridApp {
     fn new(board: Board, baseline_symbols: SymbolStateExport) -> Self {
+        let (crawler_tx, crawler_rx) = mpsc::channel();
         Self {
             board,
             cursor: Pos::new(0, 0),
@@ -1778,7 +2305,11 @@ impl GridApp {
             view: ViewMode::Grid,
             read: None,
             read_input: None,
+            read_accum_mode: None,
             read_message: None,
+            last_symbol: "me".to_string(),
+            crawler_tx,
+            crawler_rx,
             request_exit: false,
             view_w: 80,
             view_h: 20,
@@ -1916,8 +2447,11 @@ impl GridApp {
         self.reset_eval_state(engine, false)
     }
 
-    fn push_undo(&mut self) {
-        self.undo_stack.push(self.board.clone());
+    fn push_undo(&mut self, engine: &Engine) {
+        self.undo_stack.push(GridUndo {
+            board: self.board.clone(),
+            engine: engine.snapshot_working_state(),
+        });
         if self.undo_stack.len() > 200 {
             self.undo_stack.remove(0);
         }
@@ -1932,7 +2466,7 @@ impl GridApp {
     ) -> crate::Result<()> {
         let old_board = self.board.clone();
         let old_rev = self.deps_rev.clone();
-        self.push_undo();
+        self.push_undo(engine);
         edit(&mut self.board);
         self.recompute_after(engine, changed, Some(&old_board), Some(&old_rev));
         Ok(())
@@ -1984,13 +2518,18 @@ impl GridApp {
 
     fn cycle_stepper_mode(&mut self, engine: &mut Engine) -> crate::Result<bool> {
         let pos = self.cursor;
-        if matches!(self.board.get(pos), Some(Cell::Stepper { .. })) {
+        if matches!(
+            self.board.get(pos),
+            Some(Cell::Stepper { .. } | Cell::Valve { .. } | Cell::Crawler { .. })
+        ) {
             self.apply_edit(engine, &[pos], |board| {
                 if let Some(cell) = board.cells.get_mut(&pos) {
                     cell.cycle_stepper_mode();
                 }
             })?;
-            self.active_stepper = Some(pos);
+            if matches!(self.board.get(pos), Some(Cell::Stepper { .. })) {
+                self.active_stepper = Some(pos);
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -2041,7 +2580,7 @@ impl GridApp {
         };
         let old_board = self.board.clone();
         let old_rev = self.deps_rev.clone();
-        self.push_undo();
+        self.push_undo(engine);
         let changed = self.board.step_stepper_at(pos, delta);
         let after = match self.board.get(pos) {
             Some(Cell::Stepper { index, .. }) => *index,
@@ -2074,7 +2613,7 @@ impl GridApp {
         }
         let old_board = self.board.clone();
         let old_rev = self.deps_rev.clone();
-        self.push_undo();
+        self.push_undo(engine);
         self.board.tick_all_steppers();
         if self.active_stepper.is_none() {
             self.active_stepper = steppers.first().copied();
@@ -2085,8 +2624,14 @@ impl GridApp {
 
     fn undo(&mut self, engine: &mut Engine) -> crate::Result<()> {
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.board.clone());
-            self.board = prev;
+            self.redo_stack.push(GridUndo {
+                board: self.board.clone(),
+                engine: engine.snapshot_working_state(),
+            });
+            let runtime = self.board.crawler_runtime.clone();
+            self.board = prev.board;
+            self.board.crawler_runtime = runtime;
+            engine.restore_working_state(prev.engine);
             self.reset_eval_state(engine, false)?;
         }
         Ok(())
@@ -2094,11 +2639,349 @@ impl GridApp {
 
     fn redo(&mut self, engine: &mut Engine) -> crate::Result<()> {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.board.clone());
-            self.board = next;
+            self.undo_stack.push(GridUndo {
+                board: self.board.clone(),
+                engine: engine.snapshot_working_state(),
+            });
+            let runtime = self.board.crawler_runtime.clone();
+            self.board = next.board;
+            self.board.crawler_runtime = runtime;
+            engine.restore_working_state(next.engine);
             self.reset_eval_state(engine, false)?;
         }
         Ok(())
+    }
+
+    fn crawler_pos_for_cursor(&self) -> Option<Pos> {
+        match self.board.get(self.cursor) {
+            Some(Cell::Crawler { .. }) => return Some(self.cursor),
+            Some(Cell::Sink) => {
+                if let Ok(Some(driver)) = resolve_sink_driver(&self.board, self.cursor) {
+                    if matches!(self.board.get(driver), Some(Cell::Crawler { .. })) {
+                        return Some(driver);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn crawler_has_queue(&self, crawler: Pos) -> bool {
+        self.board
+            .crawler_runtime
+            .get(&crawler)
+            .map(|rt| !rt.docs.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn current_staged_doc(&self, crawler: Pos) -> Option<StagedDoc> {
+        let rt = self.board.crawler_runtime.get(&crawler)?;
+        if rt.docs.is_empty() {
+            return None;
+        }
+        let idx = rt.index.min(rt.docs.len() - 1);
+        rt.docs.get(idx).cloned()
+    }
+
+    fn crawler_browse(&mut self, engine: &mut Engine, crawler: Pos, delta: isize) -> crate::Result<()> {
+        if let Some(rt) = self.board.crawler_runtime.get_mut(&crawler) {
+            if rt.docs.is_empty() {
+                return Ok(());
+            }
+            let len = rt.docs.len() as isize;
+            rt.index = ((rt.index as isize + delta).rem_euclid(len)) as usize;
+        }
+        self.invalidate_all(engine)
+    }
+
+    fn crawler_reject(&mut self, engine: &mut Engine, crawler: Pos) -> crate::Result<String> {
+        let title = self
+            .current_staged_doc(crawler)
+            .map(|d| d.title)
+            .unwrap_or_default();
+        if let Some(rt) = self.board.crawler_runtime.get_mut(&crawler) {
+            if rt.docs.is_empty() {
+                return Ok("crawler: queue already empty".to_string());
+            }
+            let idx = rt.index.min(rt.docs.len() - 1);
+            rt.docs.remove(idx);
+            rt.index = idx.min(rt.docs.len().saturating_sub(1));
+            if rt.docs.is_empty() {
+                rt.status = CrawlerFetchStatus::Idle;
+            }
+        }
+        self.invalidate_all(engine)?;
+        Ok(format!("dropped {}", title))
+    }
+
+    fn crawler_keep(&mut self, engine: &mut Engine, crawler: Pos) -> crate::Result<String> {
+        let Some(doc) = self.current_staged_doc(crawler) else {
+            return Err(GlasError::msg("crawler: queue is empty"));
+        };
+        let idx = self
+            .board
+            .crawler_runtime
+            .get(&crawler)
+            .map(|rt| rt.index.min(rt.docs.len().saturating_sub(1)))
+            .unwrap_or(0);
+        let cart_dir = engine.cartridge.dir.clone();
+        let staging_dir = self
+            .board
+            .crawler_runtime
+            .get(&crawler)
+            .and_then(|rt| rt.staging_dir.clone())
+            .unwrap_or_else(|| cart_dir.join("staging"));
+        fs::create_dir_all(&staging_dir)?;
+        let safe_key: String = doc
+            .doc_key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let path = staging_dir.join(format!("selected-{}.jsonl", safe_key));
+        let mut body = String::new();
+        for row in &doc.rows {
+            body.push_str(&serde_json::to_string(row)?);
+            body.push('\n');
+        }
+        fs::write(&path, body)?;
+        let inserted = ingest::ingest_path_with_options(&path, &cart_dir, None, false)?;
+        let total = engine.reload_cartridge()?;
+        if let Some(rt) = self.board.crawler_runtime.get_mut(&crawler) {
+            if idx < rt.docs.len() {
+                rt.docs.remove(idx);
+            }
+            rt.index = idx.min(rt.docs.len().saturating_sub(1));
+            rt.last_kept = Some(doc.doc_key.clone());
+            if rt.docs.is_empty() {
+                rt.status = CrawlerFetchStatus::Idle;
+            }
+        }
+        self.invalidate_all(engine)?;
+        Ok(format!(
+            "kept {} · {} bead(s) · {} total",
+            doc.title, inserted, total
+        ))
+    }
+
+    fn apply_crawler_result(
+        &mut self,
+        engine: &mut Engine,
+        pos: Pos,
+        result: std::result::Result<CrawlerFetchResult, String>,
+    ) {
+        let entry = self.board.crawler_runtime.entry(pos).or_default();
+        match result {
+            Ok(res) => {
+                entry.status = CrawlerFetchStatus::Idle;
+                entry.staging_dir = Some(res.staging_dir);
+                entry.docs = res.docs;
+                entry.index = 0;
+            }
+            Err(e) => {
+                entry.status = CrawlerFetchStatus::Error(e);
+            }
+        }
+        let _ = self.invalidate_all(engine);
+    }
+
+    fn poll_crawler_messages(&mut self, engine: &mut Engine) {
+        let mut msgs = Vec::new();
+        while let Ok(msg) = self.crawler_rx.try_recv() {
+            msgs.push(msg);
+        }
+        for msg in msgs {
+            match msg {
+                CrawlerMsg::Fetched { pos, result } => {
+                    self.apply_crawler_result(engine, pos, result);
+                }
+            }
+        }
+    }
+
+    fn source_url_from_eval(&self, engine: &Engine, eval: &CellEval) -> Option<String> {
+        let data = engine.data();
+        if let Some(bead) = eval.top_bead {
+            if bead < data.len() {
+                let url = data.bead(bead).source_url.clone();
+                if !url.trim().is_empty() {
+                    return Some(url);
+                }
+            }
+        }
+        if let Some(dk) = &eval.top_doc {
+            if let Some(doc) = data.centroids.get(dk) {
+                if let Some(&lead) = doc.bead_ids.first() {
+                    let url = data.bead(lead).source_url.clone();
+                    if !url.trim().is_empty() {
+                        return Some(url);
+                    }
+                }
+            }
+        }
+        if let Some(value) = &eval.value {
+            let crystal = match value {
+                Value::Crystal(c) => c,
+                Value::Rotor(r) => &r.to,
+            };
+            if let Some(w) = crystal.witnesses.first() {
+                if w.bead_id < data.len() {
+                    let url = data.bead(w.bead_id).source_url.clone();
+                    if !url.trim().is_empty() {
+                        return Some(url);
+                    }
+                }
+            }
+            for pos in &crystal.core.pos {
+                if let Some(dk) = &pos.doc_key {
+                    if let Some(doc) = data.centroids.get(dk) {
+                        if let Some(&lead) = doc.bead_ids.first() {
+                            let url = data.bead(lead).source_url.clone();
+                            if !url.trim().is_empty() {
+                                return Some(url);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_crawler_inputs(
+        &self,
+        engine: &Engine,
+        pos: Pos,
+    ) -> std::result::Result<(String, Option<SteerTarget>), String> {
+        let west = resolve_input_driver(&self.board, pos, Dir::W)?;
+        let Some(driver) = west else {
+            return Err("crawler: West seed input is missing".to_string());
+        };
+        let mut seed = None;
+        if let Some(Cell::Source { expr }) = self.board.cells.get(&driver) {
+            if let Ok(Expr::Str(s)) = parser::parse_expr_str(expr.trim()) {
+                let s = s.trim().to_string();
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    seed = Some(s);
+                }
+            }
+        }
+        if seed.is_none() {
+            if let Some(eval) = self.cache.get(&driver) {
+                seed = self.source_url_from_eval(engine, eval);
+            }
+        }
+        let Some(seed) = seed else {
+            return Err(
+                "crawler: West input has no http(s) source_url (use a URL literal or a document/witness)"
+                    .to_string(),
+            );
+        };
+        let north = resolve_input_driver(&self.board, pos, Dir::N)?;
+        let steer = north.and_then(|d| self.cache.get(&d)).and_then(|eval| {
+            let crystal = match eval.value.as_ref()? {
+                Value::Crystal(c) => c.clone(),
+                Value::Rotor(r) => r.to.clone(),
+            };
+            Some(SteerTarget {
+                crystal,
+                data: engine.cartridge.data.clone(),
+                mode: engine.law,
+                cartridge_dir: engine.cartridge.dir.clone(),
+            })
+        });
+        Ok((seed, steer))
+    }
+
+    fn trigger_crawler_fetch(&mut self, engine: &mut Engine, pos: Pos) -> crate::Result<()> {
+        let Some(Cell::Crawler { depth, max_pages }) = self.board.get(pos).cloned() else {
+            return Ok(());
+        };
+        if matches!(
+            self.board.crawler_runtime.get(&pos).map(|rt| &rt.status),
+            Some(CrawlerFetchStatus::Fetching)
+        ) {
+            return Ok(());
+        }
+        let (seed, steer) = self
+            .resolve_crawler_inputs(engine, pos)
+            .map_err(GlasError::msg)?;
+        let cart_dir = engine.cartridge.dir.clone();
+        let staging = cart_dir
+            .join("staging")
+            .join(format!("grid-{}-{}-{}", now_stamp(), pos.x, pos.y));
+        let entry = self.board.crawler_runtime.entry(pos).or_default();
+        entry.status = CrawlerFetchStatus::Fetching;
+        entry.staging_dir = Some(staging.clone());
+        entry.docs.clear();
+        entry.index = 0;
+        self.invalidate_all(engine)?;
+        let tx = self.crawler_tx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> crate::Result<CrawlerFetchResult> {
+                let fetcher = crawl::ReqwestFetcher::new()?;
+                run_crawler_fetch_with_fetcher(
+                    &seed,
+                    steer,
+                    &cart_dir,
+                    &staging,
+                    depth,
+                    max_pages,
+                    &fetcher,
+                )
+            })();
+            let _ = tx.send(CrawlerMsg::Fetched {
+                pos,
+                result: result.map_err(|e| e.to_string()),
+            });
+        });
+        Ok(())
+    }
+
+    fn accumulate_bead(
+        &mut self,
+        engine: &mut Engine,
+        target: &str,
+        mode: ValveMode,
+        bead: usize,
+    ) -> crate::Result<String> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(GlasError::msg("accumulator: target symbol is empty"));
+        }
+        if bead >= engine.data().len() {
+            return Err(GlasError::msg(format!(
+                "accumulator: bead ${} out of range",
+                bead
+            )));
+        }
+        self.push_undo(engine);
+        let stmt = format!("{} {} ${}", target, mode.symbol(), bead);
+        match engine.execute(&stmt) {
+            Ok(_) => {
+                self.last_symbol = target.to_string();
+                self.invalidate_all(engine)?;
+                Ok(stmt)
+            }
+            Err(e) => {
+                self.undo_stack.pop();
+                Err(e)
+            }
+        }
+    }
+
+    fn apply_valve(&mut self, engine: &mut Engine, pos: Pos) -> crate::Result<String> {
+        let Some(Cell::Valve { mode, target }) = self.board.get(pos).cloned() else {
+            return Ok(String::new());
+        };
+        let target_name = valve_target_name(&self.board, pos, &target)
+            .ok_or_else(|| GlasError::msg("valve: no target symbol (place Source east or set with :)"))?;
+        let bead = self
+            .cache
+            .get(&pos)
+            .and_then(|ev| ev.top_bead)
+            .ok_or_else(|| GlasError::msg("valve: West input has no bead"))?;
+        self.accumulate_bead(engine, &target_name, mode, bead)
     }
 
     fn enter_read_buffer(&mut self, buffer: ReadBuffer) {
@@ -2130,6 +3013,19 @@ impl GridApp {
         let Some(ev) = self.cache.get(&self.cursor) else {
             return Ok(false);
         };
+        if let Some(staged) = ev.staged {
+            if let Some(doc) = self
+                .board
+                .crawler_runtime
+                .get(&staged.crawler)
+                .and_then(|rt| rt.docs.get(staged.doc_index))
+                .cloned()
+            {
+                let buffer = ReadBuffer::from_staged(&doc, self.view_w as usize);
+                self.enter_read_buffer(buffer);
+                return Ok(true);
+            }
+        }
         let Some(bead) = ev.top_bead else {
             return Ok(false);
         };
@@ -2153,6 +3049,7 @@ impl GridApp {
             match key.code {
                 KeyCode::Esc => {
                     self.read_input = None;
+                    self.read_accum_mode = None;
                 }
                 KeyCode::Backspace => {
                     if let Some(buf) = self.read_input.as_mut() {
@@ -2168,6 +3065,23 @@ impl GridApp {
                     let line = self.read_input.take().unwrap_or_default();
                     let trimmed = line.trim().to_string();
                     if trimmed.is_empty() {
+                        return Ok(());
+                    }
+                    if let Some(mode) = self.read_accum_mode.take() {
+                        let (bead, staged) = self
+                            .read
+                            .as_ref()
+                            .map(|r| (r.target_bead, r.staged))
+                            .unwrap_or((0, true));
+                        if staged {
+                            self.read_message =
+                                Some("! keep staged document before accumulating".to_string());
+                        } else {
+                            match self.accumulate_bead(engine, &trimmed, mode, bead) {
+                                Ok(line) => self.read_message = Some(line),
+                                Err(e) => self.read_message = Some(format!("! {}", e)),
+                            }
+                        }
                         return Ok(());
                     }
                     match engine.execute(&trimmed) {
@@ -2248,6 +3162,17 @@ impl GridApp {
             }
             KeyCode::Char(':') => {
                 self.read_input = Some(String::new());
+                self.read_accum_mode = None;
+                self.read_message = None;
+            }
+            KeyCode::Char('+') | KeyCode::Char('-') => {
+                let mode = if matches!(key.code, KeyCode::Char('+')) {
+                    ValveMode::Add
+                } else {
+                    ValveMode::Sub
+                };
+                self.read_accum_mode = Some(mode);
+                self.read_input = Some(self.last_symbol.clone());
                 self.read_message = None;
             }
             _ => {}
@@ -2441,12 +3366,30 @@ impl GridApp {
                 Err(e) => ui.message = Some(format!("! {}", e)),
             },
             _ => {
-                let expr = trimmed.to_string();
                 let pos = self.cursor;
-                if let Err(e) = self.apply_edit(engine, &[pos], |board| {
-                    board.put(pos, Cell::Source { expr });
-                }) {
-                    ui.message = Some(format!("! {}", e));
+                if matches!(self.board.get(pos), Some(Cell::Valve { .. })) {
+                    let target_label = trimmed.to_string();
+                    let target_value = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(target_label.clone())
+                    };
+                    if let Err(e) = self.apply_edit(engine, &[pos], |board| {
+                        if let Some(Cell::Valve { target: t, .. }) = board.cells.get_mut(&pos) {
+                            *t = target_value;
+                        }
+                    }) {
+                        ui.message = Some(format!("! {}", e));
+                    } else {
+                        ui.message = Some(format!("valve target {}", target_label));
+                    }
+                } else {
+                    let expr = trimmed.to_string();
+                    if let Err(e) = self.apply_edit(engine, &[pos], |board| {
+                        board.put(pos, Cell::Source { expr });
+                    }) {
+                        ui.message = Some(format!("! {}", e));
+                    }
                 }
             }
         }
@@ -2541,6 +3484,49 @@ impl GridApp {
     ) -> crate::Result<()> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if let Some(crawler) = self.crawler_pos_for_cursor() {
+            if self.crawler_has_queue(crawler) {
+                match key.code {
+                    KeyCode::Char('k') => {
+                        match self.crawler_keep(engine, crawler) {
+                            Ok(msg) => ui.message = Some(msg),
+                            Err(e) => ui.message = Some(format!("! {}", e)),
+                        }
+                        return Ok(());
+                    }
+                    KeyCode::Char('d') => {
+                        match self.crawler_reject(engine, crawler) {
+                            Ok(msg) => ui.message = Some(msg),
+                            Err(e) => ui.message = Some(format!("! {}", e)),
+                        }
+                        return Ok(());
+                    }
+                    KeyCode::Char('[') => {
+                        self.crawler_browse(engine, crawler, -1)?;
+                        return Ok(());
+                    }
+                    KeyCode::Char(']') => {
+                        self.crawler_browse(engine, crawler, 1)?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if matches!(self.board.get(self.cursor), Some(Cell::Sink)) {
+            if matches!(key.code, KeyCode::Char('+') | KeyCode::Char('-')) {
+                let mode = if matches!(key.code, KeyCode::Char('+')) {
+                    ValveMode::Add
+                } else {
+                    ValveMode::Sub
+                };
+                ui.accum_mode = Some(mode);
+                ui.input = self.last_symbol.clone();
+                ui.mode = GridMode::Input;
+                return Ok(());
+            }
+        }
         match key.code {
             KeyCode::Char('q') => self.request_exit = true,
             KeyCode::Char('h') | KeyCode::Left => self.move_cursor(engine, -1, 0, ui.wire_draw)?,
@@ -2558,6 +3544,7 @@ impl GridApp {
             }
             KeyCode::Char(':') => {
                 ui.input.clear();
+                ui.accum_mode = None;
                 ui.mode = GridMode::Input;
             }
             KeyCode::Char('+') => self.place(engine, Cell::operator(GridOp::Add))?,
@@ -2569,6 +3556,9 @@ impl GridApp {
             KeyCode::Char('b') => self.place(engine, Cell::operator(GridOp::Bridge))?,
             KeyCode::Char('s') => self.place(engine, Cell::stepper(StepperMode::Witnesses))?,
             KeyCode::Char('o') => self.place(engine, Cell::Sink)?,
+            KeyCode::Char('c') => self.place(engine, Cell::crawler())?,
+            KeyCode::Char('A') => self.place(engine, Cell::valve(ValveMode::Add))?,
+            KeyCode::Char('D') => self.place(engine, Cell::valve(ValveMode::Sub))?,
             KeyCode::Char('w') => self.place(engine, Cell::Wire)?,
             KeyCode::Char('W') => {
                 ui.wire_draw = !ui.wire_draw;
@@ -2584,7 +3574,8 @@ impl GridApp {
             }
             KeyCode::Char('m') => {
                 if !self.cycle_stepper_mode(engine)? {
-                    ui.message = Some("m: place cursor on a stepper".to_string());
+                    ui.message =
+                        Some("m: place cursor on a stepper/crawler/valve".to_string());
                 }
             }
             KeyCode::Char('x') => self.delete_cursor(engine)?,
@@ -2595,8 +3586,48 @@ impl GridApp {
                 }
             }
             KeyCode::Char('u') => self.undo(engine)?,
-            KeyCode::Char(' ') if shift => self.tick_all(engine)?,
-            KeyCode::Char(' ') => self.step_active(engine, 1)?,
+            KeyCode::Char('f') => {
+                if matches!(self.board.get(self.cursor), Some(Cell::Crawler { .. })) {
+                    if let Err(e) = self.trigger_crawler_fetch(engine, self.cursor) {
+                        ui.message = Some(format!("! {}", e));
+                    }
+                }
+            }
+            KeyCode::Char(' ') if shift => {
+                if matches!(self.board.get(self.cursor), Some(Cell::Crawler { .. })) {
+                    if let Err(e) = self.trigger_crawler_fetch(engine, self.cursor) {
+                        ui.message = Some(format!("! {}", e));
+                    }
+                } else {
+                    self.tick_all(engine)?;
+                }
+            }
+            KeyCode::Char(' ') => match self.board.get(self.cursor) {
+                Some(Cell::Crawler { .. }) => {
+                    let has_queue = self.crawler_has_queue(self.cursor);
+                    let fetching = matches!(
+                        self.board
+                            .crawler_runtime
+                            .get(&self.cursor)
+                            .map(|rt| &rt.status),
+                        Some(CrawlerFetchStatus::Fetching)
+                    );
+                    if !has_queue && !fetching {
+                        if let Err(e) = self.trigger_crawler_fetch(engine, self.cursor) {
+                            ui.message = Some(format!("! {}", e));
+                        }
+                    } else if fetching {
+                        ui.message = Some("crawling…".to_string());
+                    } else if let Some(doc) = self.current_staged_doc(self.cursor) {
+                        ui.message = Some(format!("C {}", doc.title));
+                    }
+                }
+                Some(Cell::Valve { .. }) => match self.apply_valve(engine, self.cursor) {
+                    Ok(msg) => ui.message = Some(msg),
+                    Err(e) => ui.message = Some(format!("! {}", e)),
+                },
+                _ => self.step_active(engine, 1)?,
+            },
             KeyCode::Char('t') => self.tick_all(engine)?,
             KeyCode::Char(']') => self.step_active(engine, 1)?,
             KeyCode::Char('[') | KeyCode::Backspace => self.step_active(engine, -1)?,
@@ -2645,6 +3676,7 @@ impl GridApp {
                 KeyCode::Esc => {
                     ui.mode = GridMode::Normal;
                     ui.input.clear();
+                    ui.accum_mode = None;
                 }
                 KeyCode::Backspace => {
                     ui.input.pop();
@@ -2653,7 +3685,22 @@ impl GridApp {
                 KeyCode::Enter => {
                     let line = std::mem::take(&mut ui.input);
                     ui.mode = GridMode::Normal;
-                    self.submit_input(engine, ui, &line);
+                    if let Some(mode) = ui.accum_mode.take() {
+                        let bead = self.cache.get(&self.cursor).and_then(|e| e.top_bead);
+                        match bead {
+                            Some(bead) => {
+                                match self.accumulate_bead(engine, line.trim(), mode, bead) {
+                                    Ok(msg) => ui.message = Some(msg),
+                                    Err(e) => ui.message = Some(format!("! {}", e)),
+                                }
+                            }
+                            None => {
+                                ui.message = Some("! no active bead at cursor".to_string());
+                            }
+                        }
+                    } else {
+                        self.submit_input(engine, ui, &line);
+                    }
                 }
                 _ => {}
             },
@@ -2685,6 +3732,7 @@ impl GridApp {
     ) -> crate::Result<()> {
         let mut ui = GridUi::default();
         loop {
+            self.poll_crawler_messages(engine);
             let size = terminal.size()?;
             let w = size.width.max(1);
             let h = size.height.max(1);
@@ -2744,6 +3792,24 @@ impl GridApp {
                 format!("» {} {}", mode.as_str(), index)
             }
             Some(Cell::Source { expr }) => expr.clone(),
+            Some(Cell::Crawler { .. }) => match self.board.crawler_runtime.get(&self.cursor) {
+                Some(rt) => match &rt.status {
+                    CrawlerFetchStatus::Fetching => "C crawling…".to_string(),
+                    CrawlerFetchStatus::Error(e) => format!("! {}", e),
+                    CrawlerFetchStatus::Idle if !rt.docs.is_empty() => {
+                        let idx = rt.index.min(rt.docs.len() - 1);
+                        format!("C {}/{}  {}", idx + 1, rt.docs.len(), rt.docs[idx].title)
+                    }
+                    CrawlerFetchStatus::Idle if rt.last_kept.is_some() => "C kept".to_string(),
+                    CrawlerFetchStatus::Idle => "C ∅".to_string(),
+                },
+                None => "C ∅".to_string(),
+            },
+            Some(Cell::Valve { mode, target }) => {
+                let name = valve_target_name(&self.board, self.cursor, target)
+                    .unwrap_or_else(|| "?".to_string());
+                format!("{} {} (valve)", mode.symbol(), name)
+            }
             Some(_) => self.board.name.clone(),
             None => self.board.name.clone(),
         }
@@ -2883,6 +3949,43 @@ fn draw_grid(
             );
         }
     }
+    // Crawler captions: compact queue/fetch status beside the C cell.
+    for (&pos, cell) in &app.board.cells {
+        if !matches!(cell, Cell::Crawler { .. }) {
+            continue;
+        }
+        let label = match app.board.crawler_runtime.get(&pos) {
+            Some(rt) => match &rt.status {
+                CrawlerFetchStatus::Fetching => "…".to_string(),
+                CrawlerFetchStatus::Error(_) => "!".to_string(),
+                CrawlerFetchStatus::Idle if !rt.docs.is_empty() => {
+                    format!("{}/{}", rt.index.min(rt.docs.len() - 1) + 1, rt.docs.len())
+                }
+                CrawlerFetchStatus::Idle if rt.last_kept.is_some() => "kept".to_string(),
+                CrawlerFetchStatus::Idle => "∅".to_string(),
+            },
+            None => "∅".to_string(),
+        };
+        let row = pos.y - app.camera.y;
+        let col = pos.x - app.camera.x;
+        if row < 0 || col < 0 || row as usize >= canvas_h {
+            continue;
+        }
+        let start = col as usize + 2;
+        if start >= canvas_w || grid[row as usize][start].0 != " " {
+            continue;
+        }
+        for (idx, ch) in label.chars().enumerate() {
+            let c = start + idx;
+            if c >= canvas_w || grid[row as usize][c].0 != " " {
+                break;
+            }
+            grid[row as usize][c] = (
+                ch.to_string(),
+                Style::default().add_modifier(Modifier::DIM),
+            );
+        }
+    }
     let rows: Vec<TuiLine> = grid
         .into_iter()
         .map(|row| TuiLine::from(row.into_iter().map(|(g, s)| Span::styled(g, s)).collect::<Vec<_>>()))
@@ -2902,7 +4005,11 @@ fn draw_grid(
         height: 1,
     };
     let status_text = if ui.mode == GridMode::Input {
-        format!(": {}", ui.input)
+        if let Some(mode) = ui.accum_mode {
+            format!("{} {}", mode.symbol(), ui.input)
+        } else {
+            format!(": {}", ui.input)
+        }
     } else if let Some(msg) = &ui.message {
         msg.clone()
     } else {
@@ -3053,17 +4160,20 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         height: 1,
     };
     if let Some(input) = &app.read_input {
-        let line = format!(": {}", input);
+        let line = if let Some(mode) = app.read_accum_mode {
+            format!("{} {}", mode.symbol(), input)
+        } else {
+            format!(": {}", input)
+        };
         frame.render_widget(
             Paragraph::new(Span::styled(
-                line,
+                line.clone(),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             bottom_area,
         );
         let cx = col_x
-            .saturating_add(2)
-            .saturating_add(input.chars().count() as u16)
+            .saturating_add(line.chars().count() as u16)
             .min(col_x.saturating_add(col_w.saturating_sub(1)));
         frame.set_cursor_position((cx, bottom_y));
     } else if let Some(msg) = &app.read_message {
@@ -3227,7 +4337,7 @@ fn draw_result_overlay(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
-    let rect = modal_rect(area, 76.min(area.width.saturating_sub(4)), 18.min(area.height.saturating_sub(4)));
+    let rect = modal_rect(area, 80.min(area.width.saturating_sub(4)), 21.min(area.height.saturating_sub(4)));
     frame.render_widget(Clear, rect);
     let lines = vec![
         TuiLine::from(Span::styled("grid", Style::default().add_modifier(Modifier::BOLD))),
@@ -3238,10 +4348,15 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         TuiLine::from("                   :save <n> :load <n> :boards :commit :reset :help"),
         TuiLine::from("+ - & > a ? b      operators: + - & >> : ? bridge"),
         TuiLine::from("s                  stepper »   o sink ◉   w wire   W wire-draw"),
+        TuiLine::from("c                  crawler dispenser [C] (West seed, North steer)"),
+        TuiLine::from("A / D              accumulator valve [+=] / [-=] (West input, East target)"),
         TuiLine::from("r                  rotate operator/stepper"),
-        TuiLine::from("m                  cycle stepper mode (witnesses/poles/neighbors/beads)"),
-        TuiLine::from("Space              step active stepper   Shift+Space/t  tick all"),
-        TuiLine::from("[ ] / Backspace    step backward / forward"),
+        TuiLine::from("m                  cycle stepper/crawler/valve mode"),
+        TuiLine::from("Space              step stepper · valve apply · crawler fetch"),
+        TuiLine::from("Shift+Space / f    tick all steppers · force new crawler hop"),
+        TuiLine::from("k / d              keep / drop current staged crawler candidate"),
+        TuiLine::from("[ ] / Backspace    browse staged queue · step backward / forward"),
+        TuiLine::from("+ / -              quick accumulate at Sink / inside Read view"),
         TuiLine::from("Enter              open current result in continuous reader"),
         TuiLine::from("i                  inspect cell witnesses (1..4 jump)"),
         TuiLine::from("x y v              delete / yank / paste cell"),
@@ -3255,6 +4370,13 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         height: rect.height.saturating_sub(2),
     };
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn now_stamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 fn restore_grid_engine(
@@ -3315,6 +4437,102 @@ pub fn run_grid(engine: &mut Engine, board_name: Option<&str>) -> crate::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cartridge::{Cartridge, NewBead};
+    use std::sync::Mutex;
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_offline_embeddings<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "GLAS_CONFIG_PATH",
+            "OPENROUTER_EMBEDDING_MODEL",
+        ];
+        let mut old = Vec::new();
+        for key in keys {
+            old.push((key, std::env::var(key).ok()));
+            std::env::remove_var(key);
+        }
+        std::env::set_var("GLAS_CONFIG_PATH", "/nonexistent/grid-test-config.toml");
+        let out = f();
+        for (key, value) in old {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        out
+    }
+
+    fn tiny_cartridge(path: &Path, count: usize) -> PathBuf {
+        let dir = path.join("cart");
+        let dim = ingest::LOCAL_DIM;
+        let mut items = Vec::new();
+        for i in 0..count {
+            let mut vector = vec![0.0f32; dim];
+            vector[i % dim] = 1.0;
+            items.push(NewBead {
+                doc_key: format!("doc_{}", i),
+                title: format!("Doc {}", i),
+                section: "Lead".to_string(),
+                year: Some(2000 + i as i32),
+                source_url: format!("https://example.com/doc/{}", i),
+                snippet: format!("Doc {} snippet", i),
+                full_text: format!("Doc {} full text for grid tests.", i),
+                model: format!("local-hash-{}", dim),
+                vector,
+            });
+        }
+        Cartridge::create(&dir, &items, &[]).unwrap();
+        dir
+    }
+
+    struct MockPageFetcher {
+        pages: HashMap<String, crawl::FetchedPage>,
+    }
+
+    impl MockPageFetcher {
+        fn new(pages: Vec<(&str, String)>) -> Self {
+            let mut map = HashMap::new();
+            for (url, body) in pages {
+                map.insert(
+                    url.to_string(),
+                    crawl::FetchedPage {
+                        status: 200,
+                        content_type: "text/html".to_string(),
+                        final_url: url.to_string(),
+                        body,
+                        body_bytes: None,
+                        extra_anchors: Vec::new(),
+                        page_title: None,
+                    },
+                );
+            }
+            Self { pages: map }
+        }
+    }
+
+    impl crawl::PageFetcher for MockPageFetcher {
+        fn fetch(&self, url: &str) -> crate::Result<crawl::FetchedPage> {
+            self.pages
+                .get(url)
+                .cloned()
+                .ok_or_else(|| GlasError::msg(format!("mock fetch miss for {}", url)))
+        }
+    }
+
+    fn mock_article(title: &str, link: Option<&str>) -> String {
+        let words = "alpha beta gamma delta epsilon zeta ".repeat(60);
+        let link_html = link
+            .map(|href| format!(" <a href=\"{}\">Child Page</a>", href))
+            .unwrap_or_default();
+        format!(
+            "<!doctype html><html><head><title>{}</title><meta property=\"og:title\" content=\"{}\"></head><body><article><p>{}{}</p></article></body></html>",
+            title, title, words, link_html
+        )
+    }
 
     fn empty_read_buffer() -> ReadBuffer {
         ReadBuffer {
@@ -3329,6 +4547,7 @@ mod tests {
             bead_starts: BTreeMap::from([(0, 0)]),
             target_bead: 0,
             scroll_line: 0,
+            staged: false,
         }
     }
 
@@ -3369,5 +4588,218 @@ mod tests {
         for line in wrap_read_paragraph(&text, 78) {
             assert!(line.chars().count() <= 78);
         }
+    }
+
+    #[test]
+    fn crawler_queue_keep_reject_and_staged_read_with_mock_fetcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 1);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+
+        let crawler = Pos::new(1, 0);
+        let sink = Pos::new(2, 0);
+        let mut board = Board::new("crawl");
+        board.put(
+            Pos::new(0, 0),
+            Cell::source("\"https://example.com/a\""),
+        );
+        board.put(
+            crawler,
+            Cell::Crawler {
+                max_pages: 2,
+                depth: 1,
+            },
+        );
+        board.put(sink, Cell::Sink);
+        let mut app = GridApp::new(board, baseline);
+        app.reset_eval_state(&mut engine, true).unwrap();
+
+        let staging = tmp.path().join("stage");
+        let fetcher = MockPageFetcher::new(vec![
+            (
+                "https://example.com/a",
+                mock_article("Root Page", Some("https://example.com/b")),
+            ),
+            (
+                "https://example.com/b",
+                mock_article("Child Page", None),
+            ),
+        ]);
+        let result = run_crawler_fetch_with_fetcher(
+            "https://example.com/a",
+            None,
+            &dir,
+            &staging,
+            1,
+            2,
+            &fetcher,
+        )
+        .unwrap();
+        assert!(
+            result.docs.len() >= 2,
+            "mock crawl should stage root and child: {:?}",
+            result.docs.iter().map(|d| (&d.title, d.rows.len())).collect::<Vec<_>>()
+        );
+        app.apply_crawler_result(&mut engine, crawler, Ok(result));
+
+        let sink_ev = app.cache.get(&sink).unwrap().clone();
+        assert!(sink_ev.staged.is_some(), "sink must show staged candidate");
+        assert_eq!(sink_ev.info.as_deref(), Some("C 1/2"));
+        assert!(!sink_ev.top_title.is_empty());
+
+        // Enter on sink opens the staged document directly in clean Read view.
+        app.cursor = sink;
+        assert!(app.open_cursor_target(&mut engine).unwrap());
+        assert_eq!(app.view, ViewMode::Read);
+        let read = app.read.as_ref().unwrap();
+        assert!(read.staged);
+        assert!(read.lines.iter().all(|l| l.text.chars().count() <= 78));
+        app.exit_read();
+        assert_eq!(app.cursor, sink);
+
+        // Browse and reject head.
+        app.crawler_browse(&mut engine, crawler, 1).unwrap();
+        assert_eq!(app.cache.get(&sink).unwrap().info.as_deref(), Some("C 2/2"));
+        app.crawler_browse(&mut engine, crawler, -1).unwrap();
+        let dropped = app.crawler_reject(&mut engine, crawler).unwrap();
+        assert!(dropped.starts_with("dropped "));
+        assert_eq!(
+            app.board.crawler_runtime.get(&crawler).unwrap().docs.len(),
+            1
+        );
+        assert!(app.cache.get(&sink).unwrap().staged.is_some());
+
+        // Keep remaining candidate: ingests into cartridge, advances queue,
+        // and emits last-kept crystal downstream.
+        let before = engine.data().len();
+        let kept = with_offline_embeddings(|| app.crawler_keep(&mut engine, crawler)).unwrap();
+        assert!(kept.contains("kept"), "{}", kept);
+        assert!(engine.data().len() > before);
+        let rt = app.board.crawler_runtime.get(&crawler).unwrap();
+        assert!(rt.docs.is_empty());
+        assert!(rt.last_kept.is_some());
+        let after_keep = app.cache.get(&sink).unwrap();
+        assert!(after_keep.staged.is_none());
+        assert!(after_keep.top_bead.is_some());
+    }
+
+    #[test]
+    fn valve_reactive_update_modes_and_sandbox_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        engine.execute("let craft").unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+
+        let west = Pos::new(0, 1);
+        let valve = Pos::new(1, 1);
+        let east = Pos::new(2, 1);
+        let watch_src = Pos::new(0, 3);
+        let watch_sink = Pos::new(1, 3);
+        let mut board = Board::new("valve");
+        board.put(west, Cell::source("$0"));
+        board.put(valve, Cell::valve(ValveMode::Add));
+        board.put(east, Cell::source("craft"));
+        board.put(watch_src, Cell::source("craft"));
+        board.put(watch_sink, Cell::Sink);
+        let mut app = GridApp::new(board.clone(), baseline);
+        app.reset_eval_state(&mut engine, true).unwrap();
+        assert!(app.cache.get(&watch_sink).unwrap().top_bead.is_none());
+
+        app.cursor = valve;
+        let applied = app.apply_valve(&mut engine, valve).unwrap();
+        assert_eq!(applied, "craft += $0");
+        assert!(engine
+            .poles_for("craft")
+            .iter()
+            .any(|p| p.bead_id == 0 && p.polarity == 1));
+        assert_eq!(
+            app.cache.get(&watch_sink).unwrap().top_bead,
+            Some(0),
+            "reactive craft source must recompute after valve trigger"
+        );
+        let persistent = Cartridge::open(&dir).unwrap();
+        let persistent_poles = persistent.load_poles().unwrap();
+        assert!(
+            persistent_poles
+                .get("craft")
+                .map(|p| p.is_empty())
+                .unwrap_or(true),
+            "valve must stay sandboxed until :commit"
+        );
+
+        // Undo reverts the sandbox symbol edit and downstream recomputation
+        // without moving cursor/board.
+        let cursor_before = app.cursor;
+        app.undo(&mut engine).unwrap();
+        assert_eq!(app.cursor, cursor_before);
+        assert!(engine.poles_for("craft").is_empty());
+        assert!(app.cache.get(&watch_sink).unwrap().top_bead.is_none());
+        app.redo(&mut engine).unwrap();
+        assert!(engine
+            .poles_for("craft")
+            .iter()
+            .any(|p| p.bead_id == 0 && p.polarity == 1));
+        assert_eq!(app.cache.get(&watch_sink).unwrap().top_bead, Some(0));
+
+        // m toggles valve mode to -=; apply against a different bead.
+        app.cursor = valve;
+        assert!(app.cycle_stepper_mode(&mut engine).unwrap());
+        assert!(matches!(
+            app.board.get(valve),
+            Some(Cell::Valve {
+                mode: ValveMode::Sub,
+                ..
+            })
+        ));
+        app.apply_edit(&mut engine, &[west, valve], |b| {
+            b.put(west, Cell::source("$1"));
+        })
+        .unwrap();
+        // apply_edit recomputes; valve target still resolves from East Source.
+        let applied_sub = app.apply_valve(&mut engine, valve).unwrap();
+        assert_eq!(applied_sub, "craft -= $1");
+        assert!(engine
+            .poles_for("craft")
+            .iter()
+            .any(|p| p.bead_id == 1 && p.polarity == -1));
+    }
+
+    #[test]
+    fn board_serializes_crawler_and_valve_without_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut board = Board::new("cells");
+        board.put(Pos::new(0, 0), Cell::crawler());
+        board.put(
+            Pos::new(1, 0),
+            Cell::Valve {
+                mode: ValveMode::Sub,
+                target: Some("craft".to_string()),
+            },
+        );
+        board.crawler_runtime.insert(
+            Pos::new(0, 0),
+            CrawlerPreview {
+                status: CrawlerFetchStatus::Fetching,
+                ..CrawlerPreview::default()
+            },
+        );
+        let path = save_board(tmp.path(), &board).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("crawler_runtime"));
+        assert!(!text.contains("Fetching"));
+        let loaded = load_board(tmp.path(), "cells").unwrap();
+        assert_eq!(loaded.cells, board.cells);
+        assert!(loaded.crawler_runtime.is_empty());
+        assert!(matches!(
+            loaded.get(Pos::new(1, 0)),
+            Some(Cell::Valve {
+                mode: ValveMode::Sub,
+                target: Some(t),
+            }) if t == "craft"
+        ));
     }
 }

@@ -13,6 +13,7 @@ use glas::config;
 use glas::crawl;
 use glas::engine::{Engine, RunResult};
 use glas::frontier::{self, PeripheryMode};
+use glas::grid::{self, Board, Cell, GridOp, Pos, StepperMode};
 use glas::ingest;
 use glas::jev;
 use glas::parser::parse_expr_str;
@@ -9619,6 +9620,239 @@ fn browser_fast_lens_eval_and_probe_me_keep_frontier_provenance() {
         "fast ?me path lost frontier provenance: {:?}",
         crystal.witnesses
     );
+}
+
+#[test]
+fn grid_spatial_compiles_noncommutatively_and_matches_textual_engine() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let mut board = Board::new("spatial");
+    board.put(Pos::new(0, 1), Cell::source(r#"@"Alpha One""#));
+    board.put(Pos::new(1, 1), Cell::Wire);
+    board.put(Pos::new(2, 1), Cell::Wire);
+    board.put(Pos::new(3, 1), Cell::operator(GridOp::Add));
+    board.put(Pos::new(3, -1), Cell::source(r#"@"Alpha Two""#));
+    board.put(Pos::new(3, 0), Cell::Wire);
+    board.put(Pos::new(4, 1), Cell::Wire);
+    board.put(Pos::new(5, 1), Cell::Wire);
+    board.put(Pos::new(6, 1), Cell::operator(GridOp::Horizon));
+    board.put(Pos::new(6, 0), Cell::source(r#"@"Beta One""#));
+    board.put(Pos::new(7, 1), Cell::Sink);
+
+    let ev = grid::evaluate_board(&mut engine, &board);
+    assert!(ev.cycle_cells.is_empty());
+    let add = ev.cell(Pos::new(3, 1)).unwrap();
+    assert_eq!(
+        add.compiled,
+        r#"@"Alpha One" + @"Alpha Two""#,
+        "binary + must take L from West and R from North"
+    );
+    let sink = ev.cell(Pos::new(7, 1)).unwrap();
+    assert_eq!(
+        sink.compiled,
+        r#"(@"Alpha One" + @"Alpha Two") >> @"Beta One""#
+    );
+    assert!(sink.error.is_none(), "sink error: {:?}", sink.error);
+
+    let textual = match engine
+        .execute(r#"(@"Alpha One" + @"Alpha Two") >> @"Beta One""#)
+        .unwrap()
+    {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected textual crystal, got {:?}", other),
+    };
+    let spatial = match sink.value.as_ref().unwrap() {
+        Value::Crystal(c) => c,
+        other => panic!("expected spatial crystal, got {:?}", other),
+    };
+    assert_eq!(spatial.outcome, textual.outcome);
+    let sw: Vec<usize> = spatial.witnesses.iter().map(|w| w.bead_id).collect();
+    let tw: Vec<usize> = textual.witnesses.iter().map(|w| w.bead_id).collect();
+    assert_eq!(sw, tw, "spatial and textual witnesses differ");
+    let ss: Vec<u32> = spatial.witnesses.iter().map(|w| w.score.to_bits()).collect();
+    let ts: Vec<u32> = textual.witnesses.iter().map(|w| w.score.to_bits()).collect();
+    assert_eq!(ss, ts, "spatial and textual scores differ");
+
+    // Reversing operands must reverse the non-commutative `>>` order.
+    let mut swapped = Board::new("swapped");
+    swapped.put(Pos::new(0, 0), Cell::source(r#"@"Beta One""#));
+    swapped.put(Pos::new(1, 0), Cell::operator(GridOp::Horizon));
+    swapped.put(Pos::new(1, -1), Cell::source(r#"@"Alpha One""#));
+    swapped.put(Pos::new(2, 0), Cell::Sink);
+    let ev2 = grid::evaluate_board(&mut engine, &swapped);
+    let sink2 = ev2.cell(Pos::new(2, 0)).unwrap();
+    assert_eq!(
+        sink2.compiled,
+        r#"@"Beta One" >> @"Alpha One""#
+    );
+    assert_ne!(sink.compiled, sink2.compiled);
+}
+
+#[test]
+fn grid_cycle_detection_marks_cycle_without_hanging() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let mut board = Board::new("cycle");
+    board.put(Pos::new(1, 1), Cell::operator(GridOp::Add));
+    board.put(Pos::new(1, 0), Cell::source(r#"@"Alpha One""#));
+    for pos in [
+        Pos::new(2, 1),
+        Pos::new(2, 2),
+        Pos::new(1, 2),
+        Pos::new(0, 2),
+        Pos::new(0, 1),
+    ] {
+        board.put(pos, Cell::Wire);
+    }
+    let ev = grid::evaluate_board(&mut engine, &board);
+    assert!(ev.cycle_cells.contains(&Pos::new(1, 1)));
+    let op = ev.cell(Pos::new(1, 1)).unwrap();
+    assert!(
+        op.error.as_deref().unwrap_or("").contains("cycle"),
+        "cycle error missing: {:?}",
+        op.error
+    );
+}
+
+#[test]
+fn grid_stepper_modes_and_pointer_step() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+    let ids = engine.data().doc_bead_ids("reading_doc");
+    assert!(ids.len() >= 2);
+
+    // beads mode
+    let mut board = Board::new("beads");
+    board.put(Pos::new(0, 0), Cell::source(r#"@"Reading Doc""#));
+    board.put(Pos::new(1, 0), Cell::stepper(StepperMode::Beads));
+    board.put(Pos::new(2, 0), Cell::Sink);
+    let ev0 = grid::evaluate_board(&mut engine, &board);
+    let sink0 = ev0.cell(Pos::new(2, 0)).unwrap().clone();
+    assert_eq!(sink0.top_bead, Some(ids[0]));
+    assert_eq!(sink0.compiled, format!("${}", ids[0]));
+    assert!(sink0.info.as_deref().unwrap_or("").starts_with("beads 1/"));
+    assert!(board.step_stepper_at(Pos::new(1, 0), 1));
+    let ev1 = grid::evaluate_board(&mut engine, &board);
+    let sink1 = ev1.cell(Pos::new(2, 0)).unwrap().clone();
+    assert_eq!(sink1.top_bead, Some(ids[1]));
+    assert_eq!(sink1.compiled, format!("${}", ids[1]));
+    assert!(board.step_stepper_at(Pos::new(1, 0), -1));
+    let ev_back = grid::evaluate_board(&mut engine, &board);
+    assert_eq!(ev_back.cell(Pos::new(2, 0)).unwrap().top_bead, Some(ids[0]));
+
+    // poles mode and neighbors mode with a symbol
+    let mut engine = open_reader_engine(&dir);
+    let mut board = Board::new("poles");
+    board.put(Pos::new(0, 0), Cell::source("me"));
+    board.put(Pos::new(1, 0), Cell::stepper(StepperMode::Poles));
+    board.put(Pos::new(2, 0), Cell::Sink);
+    let ev = grid::evaluate_board(&mut engine, &board);
+    let pole0 = ev.cell(Pos::new(2, 0)).unwrap().clone();
+    assert!(pole0.info.as_deref().unwrap_or("").starts_with("poles 1/"));
+    assert!(pole0.top_bead.is_some());
+    board.step_stepper_at(Pos::new(1, 0), 1);
+    let ev_next = grid::evaluate_board(&mut engine, &board);
+    let pole1 = ev_next.cell(Pos::new(2, 0)).unwrap().clone();
+    assert_ne!(pole0.compiled, pole1.compiled, "poles stepper must advance");
+
+    let mut board = Board::new("neighbors");
+    board.put(Pos::new(0, 0), Cell::source(r#"@"Reading Doc""#));
+    board.put(Pos::new(1, 0), Cell::stepper(StepperMode::Neighbors));
+    board.put(Pos::new(2, 0), Cell::Sink);
+    let ev = grid::evaluate_board(&mut engine, &board);
+    let n0 = ev.cell(Pos::new(2, 0)).unwrap().clone();
+    assert!(n0.info.as_deref().unwrap_or("").starts_with("neighbors 1/"));
+    assert!(n0.top_bead.is_some());
+    board.step_stepper_at(Pos::new(1, 0), 1);
+    let ev_next = grid::evaluate_board(&mut engine, &board);
+    let n1 = ev_next.cell(Pos::new(2, 0)).unwrap().clone();
+    assert_ne!(n0.compiled, n1.compiled, "neighbors stepper must advance");
+}
+
+#[test]
+fn grid_frontier_dispenser_and_two_independent_pointers() {
+    let (_tmp, dir) = build_reader_fixture();
+    let mut engine = open_reader_engine(&dir);
+    // Frontier dispenser: [me] - [?] - [»] - [◉]
+    let mut board = Board::new("frontier");
+    board.put(Pos::new(0, 0), Cell::source("me"));
+    board.put(Pos::new(1, 0), Cell::operator(GridOp::Probe));
+    board.put(Pos::new(2, 0), Cell::stepper(StepperMode::Witnesses));
+    board.put(Pos::new(3, 0), Cell::Sink);
+    let ev = grid::evaluate_board(&mut engine, &board);
+    let sink = ev.cell(Pos::new(3, 0)).unwrap().clone();
+    assert!(sink.error.is_none(), "{:?}", sink.error);
+    assert!(
+        sink.info.as_deref().unwrap_or("").starts_with("witnesses 1/"),
+        "frontier stepper info missing: {:?}",
+        sink.info
+    );
+    assert!(sink.compiled.starts_with('$'), "stepper emits bead operand");
+    let first = sink.top_bead.expect("frontier hit");
+    board.step_stepper_at(Pos::new(2, 0), 1);
+    let ev2 = grid::evaluate_board(&mut engine, &board);
+    let second = ev2.cell(Pos::new(3, 0)).unwrap().top_bead.expect("second hit");
+    assert_ne!(first, second, "witness stepper must advance frontier hits");
+
+    // Two independent pointers feeding >>: doc beads (left) and symbol poles (top).
+    let mut two = Board::new("two");
+    two.put(Pos::new(0, 0), Cell::source(r#"@"Reading Doc""#));
+    two.put(Pos::new(1, 0), Cell::stepper(StepperMode::Beads));
+    two.put(Pos::new(2, 0), Cell::operator(GridOp::Horizon));
+    two.put(Pos::new(1, -1), Cell::source("me"));
+    two.put(Pos::new(2, -1), Cell::stepper(StepperMode::Poles));
+    two.put(Pos::new(3, 0), Cell::Sink);
+    let ev = grid::evaluate_board(&mut engine, &two);
+    let before = ev.cell(Pos::new(3, 0)).unwrap().clone();
+    assert!(before.error.is_none(), "{:?}", before.error);
+    // Step left pointer only.
+    two.step_stepper_at(Pos::new(1, 0), 1);
+    let ev_left = grid::evaluate_board(&mut engine, &two);
+    let after_left = ev_left.cell(Pos::new(3, 0)).unwrap().clone();
+    assert_ne!(before.compiled, after_left.compiled);
+    // Step top pointer only.
+    two.step_stepper_at(Pos::new(2, -1), 1);
+    let ev_both = grid::evaluate_board(&mut engine, &two);
+    let after_both = ev_both.cell(Pos::new(3, 0)).unwrap().clone();
+    assert_ne!(after_left.compiled, after_both.compiled);
+    // Tick both simultaneously.
+    assert_eq!(two.tick_all_steppers(), 2);
+    let ev_tick = grid::evaluate_board(&mut engine, &two);
+    assert!(ev_tick.cell(Pos::new(3, 0)).unwrap().error.is_none());
+}
+
+#[test]
+fn grid_board_save_load_live_edit_and_cycle_prevention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_tmp2, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let mut board = Board::new("demo");
+    board.put(Pos::new(0, 0), Cell::source(r#"@"Alpha One""#));
+    board.put(Pos::new(1, 0), Cell::operator(GridOp::Add));
+    board.put(Pos::new(1, -1), Cell::source(r#"@"Alpha Two""#));
+    board.put(Pos::new(2, 0), Cell::Sink);
+    let path = grid::save_board(tmp.path(), &board).unwrap();
+    assert!(path.ends_with("boards/demo.json"));
+    let loaded = grid::load_board(tmp.path(), "demo").unwrap();
+    assert_eq!(loaded, board);
+    assert!(grid::list_boards(tmp.path()).unwrap().contains(&"demo".to_string()));
+
+    let ev = grid::evaluate_board(&mut engine, &board);
+    let plus = ev.cell(Pos::new(2, 0)).unwrap().clone();
+    board.put(Pos::new(1, 0), Cell::operator(GridOp::Sub));
+    let ev2 = grid::evaluate_board(&mut engine, &board);
+    let minus = ev2.cell(Pos::new(2, 0)).unwrap().clone();
+    assert_ne!(plus.compiled, minus.compiled);
+    assert!(plus.compiled.contains('+'));
+    assert!(minus.compiled.contains('-'));
+    board.rotate_at(Pos::new(1, 0));
+    let ev_rot = grid::evaluate_board(&mut engine, &board);
+    // Rotation changes input ports: with default no direct drivers at rotated ports,
+    // the cell becomes incomplete rather than silently using the old orientation.
+    assert!(ev_rot
+        .cell(Pos::new(1, 0))
+        .map(|e| e.compiled.is_empty() || e.error.is_some())
+        .unwrap_or(true));
 }
 
 #[test]

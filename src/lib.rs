@@ -6,6 +6,7 @@ pub mod config;
 pub mod crawl;
 pub mod engine;
 pub mod frontier;
+pub mod grid;
 pub mod ingest;
 pub mod interrupt;
 pub mod jev;

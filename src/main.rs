@@ -43,6 +43,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         plain: bool,
     },
+    /// Open the minimalist Orca-style 2D spatial glas grid
+    Grid {
+        /// Optional saved board name under <cartridge>/boards/<name>.json
+        board_name: Option<String>,
+    },
     /// Seed a cartridge from Wikipedia + embed with OpenRouter (OpenAI fallback)
     Seed {
         /// Output cartridge directory
@@ -396,6 +401,11 @@ fn main() {
                     println!("{}", l);
                 }
                 Ok(())
+            })
+        }
+        Some(Commands::Grid { board_name }) => {
+            Engine::open(&cartridge).and_then(|mut engine| {
+                glas::grid::run_grid(&mut engine, board_name.as_deref())
             })
         }
         Some(Commands::Repl { plain }) => Engine::open(&cartridge).and_then(|mut engine| {

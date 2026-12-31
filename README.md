@@ -346,6 +346,20 @@ On startup vectors expand once into a contiguous `f32` matrix in RAM with per-`d
 - **Independent histories**: `Backspace` / `Ctrl-o` and `Ctrl-i` navigate the jump list; `u` / `Ctrl-r` undo/redo sandbox algebra without moving reading position; `:reset` restores the persistent SQLite baseline; `Tab` toggles the counterfactual baseline world; `m` switches `horizon`/`bridge`; `v` shows What-If Delta; `p` shows Behind provenance; `+`/`-` quickly cultivate the active bead into the active symbol.
 - **Sandbox & expeditions**: symbols/poles/functions are cloned in memory while embedding buffers remain shared; `meta.sqlite` is untouched until commit. `q` exits immediately when clean, otherwise prompts `[c]ommit / [s]uspend / [d]iscard / [Esc] stay`. Suspended expeditions (`<cartridge>/expeditions/<name>.json`) round-trip buffers, positions, jump stacks, lens, mode, and sandbox symbols. The earlier `:read` / `:resume` line-REPL reader remains available for scripts.
 
+### Spatial Grid (`glas grid`)
+
+```sh
+./glas --cartridge ./cartridges/canon grid [board_name]
+```
+
+An alternative minimalist Orca-style 2D spatial shell over the same sandboxed `Engine` and existing glas semantics (no new algebra, zero LLM calls). Five cell types: Source `S` (symbol, `@"Title"`, `$bead`, text literal, or inline expression), Operator (`+ - & > a ? b` for `+ - & >> : ? bridge`), Wire (`─ │ ┌ ┐ └ ┘ ┼`, auto-glyphed), Stepper `»`, and Sink `◉`.
+
+- **Port convention:** operators consume Left from West and Right from North; default output exits East (and South if wired), rotated with `r`. Wires route the same crystal without copying vectors; ambiguous multi-driver wires and cycles are marked `!` safely.
+- **Stepper modes (`m`):** `witnesses` (crystal witnesses / Sharp Frontier hits), `poles` (constituent pole docs of a symbol), `neighbors` (corpus-centered nearest documents), `beads` (sequential beads of a document). `Space` steps the cursor/most recent stepper; `[`/`]`/`Backspace` step back/forward; `Shift+Space` or `t` ticks all steppers.
+- **Controls:** `h/j/k/l`/arrows move (`H/J/K/L` by 5) · `p` fuzzy picker (symbols/documents/beads) · `:` edit source or run `save <name>`, `load <name>`, `boards`, `commit`, `reset`, `help` · `+ - & > a ? b` place operators · `s` stepper · `o` sink · `w` wire · `W` wire-draw mode · `r` rotate · `m` stepper mode · `x/y/v` delete/yank/paste · `u`/`Ctrl-r` undo/redo · `i` inspect cell (compiled expression + top witnesses, `1..4` jump) · `F1` help · `q` exit.
+- **Reader integration:** `Enter` on any evaluated Source/Operator/Stepper/Sink opens its top witness/bead directly in the existing continuous reader, sharing the sandbox; returning restores the exact grid cursor.
+- **Persistence:** boards are clean JSON at `<cartridge>/boards/<name>.json`; `meta.sqlite` symbols are untouched until explicit `:commit`. The terminal is restored on exit or panic.
+
 ### Cultivation Weights & Idempotence
 
 Unweighted `sym += X` / `sym -= X` starts new membership at weight `1.0` and is idempotent under repeated same-polarity additions. Explicit `sym += X * 2.5` assigns `2.5` (`* 1` resets). Within each operand, sources are balanced by `doc_key` (anonymous notes by vector identity) so extra chunks of one article do not multiply its influence. `A + B` combines source-balanced support as `(max + 0.25 * min) / 1.25`.

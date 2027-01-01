@@ -6564,27 +6564,29 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             }
         }
         frame.render_widget(Paragraph::new(lines), body_area);
-        // Single-character line-cursor slot: immediately right of the pole
-        // margin bars in full mode; replacing the old gray bar in compact mode.
-        if let Some(row) = read
+        // Shared 1-character slot for the line cursor `[` and marked-bead
+        // indicator `◆`: immediately right of the pole margin bars in full
+        // mode; replacing the old gray bar in compact mode.
+        let slot_x = if layout.bar_w > 0 {
+            layout.bar_x + layout.bar_w
+        } else {
+            col_x.saturating_sub(2)
+        };
+        let cursor_row = read
             .cursor_line
             .checked_sub(start)
             .filter(|&row| row < body_h)
-        {
-            let cursor_x = if layout.bar_w > 0 {
-                layout.bar_x + layout.bar_w
-            } else {
-                col_x.saturating_sub(2)
-            };
-            if cursor_x >= area.x && cursor_x < area.x + area.width {
+            .map(|row| row as u16);
+        if let Some(row) = cursor_row {
+            if slot_x >= area.x && slot_x < area.x + area.width {
                 frame.render_widget(
                     Paragraph::new(Span::styled(
                         "[",
                         Style::default().fg(Color::DarkGray),
                     )),
                     Rect {
-                        x: cursor_x,
-                        y: body_y + row as u16,
+                        x: slot_x,
+                        y: body_y + row,
                         width: 1,
                         height: 1,
                     },
@@ -6634,19 +6636,18 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             }
         }
         for row in marked_rows {
-            let x = if layout.bar_w > 0 {
-                layout.bar_x.saturating_sub(1)
-            } else {
-                col_x.saturating_sub(1)
-            };
-            if x >= area.x && x < area.x + area.width {
+            // Cursor always wins when it sits on the marked bead's first line.
+            if cursor_row == Some(row) {
+                continue;
+            }
+            if slot_x >= area.x && slot_x < area.x + area.width {
                 frame.render_widget(
                     Paragraph::new(Span::styled(
                         "◆",
                         Style::default().fg(Color::LightBlue),
                     )),
                     Rect {
-                        x,
+                        x: slot_x,
                         y: body_y + row,
                         width: 1,
                         height: 1,
@@ -8599,9 +8600,8 @@ mod tests {
         assert_eq!(app.read.as_ref().unwrap().cursor_line, first_start);
         assert_eq!(app.read_active_bead(), Some(ids[0]));
 
-        // Full mode: '[' appears in the dedicated slot right of the bars on
-        // cursor_line only; all other rows leave the slot blank. Put the
-        // cursor on the marked bead so both glyphs are visible together.
+        // Full mode: '[' and '◆' share the same 1-char slot right of the
+        // bars. When the cursor sits on the marked bead's first line, '[' wins.
         {
             let read = app.read.as_mut().unwrap();
             read.cursor_line = second_start;
@@ -8630,18 +8630,42 @@ mod tests {
             buffer.cell((cursor_x, other_row)).unwrap().symbol(),
             " "
         );
-        // Marked glyph stays left of the bar, clear of the cursor slot.
+        let diamond_count = |buf: &ratatui::buffer::Buffer| -> usize {
+            let mut count = 0;
+            for y in 0..20 {
+                for x in 0..120 {
+                    if buf.cell((x, y)).map(|c| c.symbol()) == Some("◆") {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
         assert_eq!(
-            buffer
-                .cell((layout.bar_x - 1, cursor_row))
-                .unwrap()
-                .symbol(),
-            "◆"
+            diamond_count(&buffer),
+            0,
+            "cursor '[' must take precedence over '◆' on the marked bead first line"
         );
-        assert_ne!(
+
+        // Moving the cursor one line down reveals '◆' in the exact same slot
+        // while '[' moves down to the new cursor line.
+        {
+            let read = app.read.as_mut().unwrap();
+            read.cursor_line = second_start + 1;
+        }
+        terminal
+            .draw(|frame| draw_read(frame, &app, &engine))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        assert_eq!(
             buffer.cell((cursor_x, cursor_row)).unwrap().symbol(),
             "◆"
         );
+        assert_eq!(
+            buffer.cell((cursor_x, cursor_row + 1)).unwrap().symbol(),
+            "["
+        );
+        assert_eq!(diamond_count(&buffer), 1);
 
         // Compact width: no gutter/bars, cursor replaces old gray bar at
         // col_x - 2, still on cursor_line only.
@@ -8687,6 +8711,9 @@ mod tests {
             .unwrap();
         assert_eq!(app.read_marked_beads.len(), 2);
         assert!(app.read_marked_beads.contains(&ids[1]));
+        // Move cursor one line below the marked bead start so the shared
+        // slot shows ◆ instead of being overridden by [.
+        app.read.as_mut().unwrap().cursor_line += 1;
 
         use ratatui::backend::TestBackend;
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();

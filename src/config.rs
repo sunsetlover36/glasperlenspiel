@@ -16,6 +16,10 @@ pub struct GlasConfig {
     pub openrouter_embedding_model: Option<String>,
     pub prepare_model: Option<String>,
     pub jev_model: Option<String>,
+    #[serde(default)]
+    pub openrouter_explain_model: Option<String>,
+    #[serde(default)]
+    pub explain_language: Option<String>,
     pub default_cartridge: Option<PathBuf>,
 }
 
@@ -114,6 +118,14 @@ impl GlasConfig {
             ),
             format!("prepare_model: {}", self.prepare_model.as_deref().unwrap_or(DEFAULT_PREPARE_MODEL)),
             format!("jev_model: {}", self.jev_model.as_deref().unwrap_or("jev-latest")),
+            format!(
+                "openrouter_explain_model: {}",
+                self.openrouter_explain_model.as_deref().unwrap_or("(default)")
+            ),
+            format!(
+                "explain_language: {}",
+                self.explain_language.as_deref().unwrap_or("(match source)")
+            ),
             format!(
                 "default_cartridge: {}",
                 self.default_cartridge
@@ -235,6 +247,12 @@ impl GlasConfig {
     }
     pub fn jev_model(&self) -> Option<String> {
         nonempty(self.jev_model.clone())
+    }
+    pub fn openrouter_explain_model(&self) -> Option<String> {
+        nonempty(self.openrouter_explain_model.clone())
+    }
+    pub fn explain_language(&self) -> Option<String> {
+        nonempty(self.explain_language.clone())
     }
 }
 

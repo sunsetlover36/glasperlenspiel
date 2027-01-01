@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, stdout, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -24,6 +24,7 @@ use crate::ast::Expr;
 use crate::cartridge::CartridgeData;
 use crate::crawl::{self, CrawlOptions, PageFetcher, SteerTarget};
 use crate::engine::{Engine, EngineStateSnapshot, SymbolStateExport};
+use crate::explain::{self, ExplainClient};
 use crate::frontier::{self, FrontierHit};
 use crate::engine::RunResult;
 use crate::ingest;
@@ -93,6 +94,7 @@ pub struct ReadBuffer {
     pub lines: Vec<ReadLine>,
     pub bead_order: Vec<usize>,
     pub bead_starts: BTreeMap<usize, usize>,
+    pub bead_texts: BTreeMap<usize, String>,
     pub target_bead: usize,
     pub scroll_line: usize,
     pub staged: bool,
@@ -168,12 +170,14 @@ impl ReadBuffer {
         let width = read_wrap_width(terminal_width);
         let mut lines: Vec<ReadLine> = Vec::new();
         let mut bead_starts = BTreeMap::new();
+        let mut bead_texts = BTreeMap::new();
         for (idx, &id) in ids.iter().enumerate() {
             let b = data.bead(id);
             let full = engine
                 .bead_full_text(id)
                 .unwrap_or_else(|_| b.snippet.clone());
             bead_starts.insert(id, lines.len());
+            bead_texts.insert(id, full.clone());
             let mut wrote = false;
             for paragraph in full.lines() {
                 let wrapped = wrap_read_paragraph(paragraph, width);
@@ -211,6 +215,7 @@ impl ReadBuffer {
             lines,
             bead_order: ids,
             bead_starts,
+            bead_texts,
             target_bead,
             scroll_line,
             staged: false,
@@ -225,9 +230,11 @@ impl ReadBuffer {
         let mut lines: Vec<ReadLine> = Vec::new();
         let mut bead_starts = BTreeMap::new();
         let mut bead_order = Vec::new();
+        let mut bead_texts = BTreeMap::new();
         for (idx, chunk) in chunks.iter().enumerate() {
             bead_order.push(idx);
             bead_starts.insert(idx, lines.len());
+            bead_texts.insert(idx, chunk.full_text.clone());
             let mut wrote = false;
             for paragraph in chunk.full_text.lines() {
                 for line in wrap_read_paragraph(paragraph, width) {
@@ -258,6 +265,7 @@ impl ReadBuffer {
             lines,
             bead_order,
             bead_starts,
+            bead_texts,
             target_bead: 0,
             scroll_line: 0,
             staged: true,
@@ -293,6 +301,28 @@ impl ReadBuffer {
             .unwrap_or(0);
         format!("{}/{}", idx + 1, self.bead_order.len())
     }
+}
+
+pub fn wrap_explanation_text(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.split("\n\n") {
+        let joined = paragraph
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if joined.is_empty() {
+            continue;
+        }
+        let wrapped = wrap_read_paragraph(&joined, width);
+        if wrapped.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.extend(wrapped);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2577,6 +2607,31 @@ enum EvalMsg {
     },
 }
 
+#[derive(Clone, Debug)]
+struct ReadExplanation {
+    raw_text: String,
+    lines: Vec<String>,
+    scroll_line: usize,
+    whole_doc: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ExplainPending {
+    generation: u64,
+    scope_key: String,
+    content_hash: String,
+    model: String,
+    lang: String,
+    whole_doc: bool,
+}
+
+enum ExplainMsg {
+    Done {
+        generation: u64,
+        result: std::result::Result<String, String>,
+    },
+}
+
 struct GridApp {
     board: Board,
     cursor: Pos,
@@ -2599,6 +2654,14 @@ struct GridApp {
     read_accum_mode: Option<ValveMode>,
     read_message: Option<String>,
     read_width: usize,
+    read_explanation: Option<ReadExplanation>,
+    read_show_explained: bool,
+    explain_pending: Option<ExplainPending>,
+    explain_tx: mpsc::Sender<ExplainMsg>,
+    explain_rx: mpsc::Receiver<ExplainMsg>,
+    explain_generation: u64,
+    explain_client: Option<Arc<dyn ExplainClient>>,
+    async_explain: bool,
     last_symbol: String,
     crawler_tx: mpsc::Sender<CrawlerMsg>,
     crawler_rx: mpsc::Receiver<CrawlerMsg>,
@@ -2616,6 +2679,7 @@ impl GridApp {
     fn new(board: Board, baseline_symbols: SymbolStateExport) -> Self {
         let (crawler_tx, crawler_rx) = mpsc::channel();
         let (eval_tx, eval_rx) = mpsc::channel();
+        let (explain_tx, explain_rx) = mpsc::channel();
         Self {
             board,
             cursor: Pos::new(0, 0),
@@ -2638,6 +2702,14 @@ impl GridApp {
             read_accum_mode: None,
             read_message: None,
             read_width: 0,
+            read_explanation: None,
+            read_show_explained: false,
+            explain_pending: None,
+            explain_tx,
+            explain_rx,
+            explain_generation: 0,
+            explain_client: None,
+            async_explain: false,
             last_symbol: "me".to_string(),
             crawler_tx,
             crawler_rx,
@@ -3435,6 +3507,9 @@ impl GridApp {
     }
 
     fn enter_read_buffer(&mut self, buffer: ReadBuffer) {
+        self.cancel_explanation();
+        self.read_explanation = None;
+        self.read_show_explained = false;
         self.read = Some(buffer);
         self.read_input = None;
         self.read_message = None;
@@ -3449,6 +3524,11 @@ impl GridApp {
         let wrap = read_wrap_width(self.view_w as usize);
         if wrap == self.read_width {
             return;
+        }
+        let body_h = self.read_body_height();
+        if let Some(ex) = self.read_explanation.as_mut() {
+            ex.lines = wrap_explanation_text(&ex.raw_text, wrap);
+            ex.scroll_line = ex.scroll_line.min(ex.lines.len().saturating_sub(body_h));
         }
         let Some(old) = self.read.take() else {
             self.read_width = wrap;
@@ -3485,9 +3565,237 @@ impl GridApp {
     }
 
     fn exit_read(&mut self) {
+        self.cancel_explanation();
         self.view = ViewMode::Grid;
         self.read = None;
         self.read_input = None;
+        self.read_message = None;
+        self.read_explanation = None;
+        self.read_show_explained = false;
+    }
+
+    fn cancel_explanation(&mut self) {
+        self.explain_pending = None;
+        self.explain_generation = self.explain_generation.wrapping_add(1);
+    }
+
+    fn install_explanation(&mut self, text: String, whole_doc: bool) {
+        let lines = wrap_explanation_text(&text, read_wrap_width(self.view_w as usize));
+        self.read_explanation = Some(ReadExplanation {
+            raw_text: text,
+            lines,
+            scroll_line: 0,
+            whole_doc,
+        });
+        self.read_show_explained = true;
+        self.read_message = None;
+    }
+
+    fn apply_explanation_result(
+        &mut self,
+        engine: &Engine,
+        generation: u64,
+        result: std::result::Result<String, String>,
+    ) {
+        let Some(pending) = self.explain_pending.as_ref() else {
+            return;
+        };
+        if pending.generation != generation {
+            return;
+        }
+        let pending = self.explain_pending.take().unwrap();
+        match result {
+            Ok(text) => {
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    self.read_message = Some("! explanation was empty".to_string());
+                    return;
+                }
+                let _ = explain::cache_put(
+                    &engine.cartridge.dir,
+                    &pending.scope_key,
+                    &pending.model,
+                    &pending.lang,
+                    &pending.content_hash,
+                    &trimmed,
+                );
+                let whole_doc = pending.whole_doc;
+                self.install_explanation(trimmed, whole_doc);
+            }
+            Err(err) => {
+                self.read_message = Some(format!("! {}", err));
+            }
+        }
+    }
+
+    fn poll_explain_messages(&mut self, engine: &Engine) {
+        let mut messages = Vec::new();
+        while let Ok(msg) = self.explain_rx.try_recv() {
+            messages.push(msg);
+        }
+        for msg in messages {
+            let ExplainMsg::Done { generation, result } = msg;
+            self.apply_explanation_result(engine, generation, result);
+        }
+    }
+
+    fn request_explanation(
+        &mut self,
+        engine: &mut Engine,
+        whole_doc: bool,
+        force_refresh: bool,
+    ) -> crate::Result<()> {
+        let Some(read) = self.read.as_ref() else {
+            return Ok(());
+        };
+        let title = read.title.clone();
+        let active_bead = if whole_doc {
+            read.target_bead
+        } else {
+            read.lines
+                .iter()
+                .skip(read.scroll_line)
+                .find_map(|line| line.bead_id)
+                .unwrap_or(read.target_bead)
+        };
+        let whole_text = if whole_doc {
+            read.bead_order
+                .iter()
+                .filter_map(|id| read.bead_texts.get(id))
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| text.trim().to_string())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            read.bead_texts
+                .get(&active_bead)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if whole_text.trim().is_empty() {
+            self.read_message = Some("! no text to explain".to_string());
+            return Ok(());
+        }
+        let text = if whole_doc {
+            explain::limit_explanation_text(&whole_text, explain::EXPLAIN_MAX_DOC_CHARS)
+        } else {
+            whole_text
+        };
+        let content_hash = explain::content_hash(&text);
+        let scope_key = if read.staged {
+            format!("staged:{}", content_hash)
+        } else if whole_doc {
+            format!("doc:{}", read.doc_key)
+        } else {
+            format!("bead:{}", active_bead)
+        };
+        let model = explain::explain_model();
+        let language = explain::explain_language();
+        let lang_key = language.clone().unwrap_or_else(|| "auto".to_string());
+        let cartridge_dir = engine.cartridge.dir.clone();
+
+        if !force_refresh {
+            if let Ok(Some(cached)) = explain::cache_get(
+                &cartridge_dir,
+                &scope_key,
+                &model,
+                &lang_key,
+                &content_hash,
+            ) {
+                self.explain_pending = None;
+                self.install_explanation(cached, whole_doc);
+                return Ok(());
+            }
+        }
+
+        let client: Arc<dyn ExplainClient> = if let Some(client) = &self.explain_client {
+            client.clone()
+        } else {
+            match explain::OpenRouterExplainClient::from_env() {
+                Ok(client) => Arc::new(client),
+                Err(err) => {
+                    self.read_message = Some(format!("! {}", err));
+                    return Ok(());
+                }
+            }
+        };
+
+        let generation = self.explain_generation.wrapping_add(1);
+        self.explain_generation = generation;
+        let pending = ExplainPending {
+            generation,
+            scope_key,
+            content_hash,
+            model,
+            lang: lang_key,
+            whole_doc,
+        };
+        self.explain_pending = Some(pending);
+        self.read_message = None;
+        let system = explain::system_prompt(language.as_deref());
+        let user = explain::user_prompt(&title, &text);
+        if self.async_explain {
+            let tx = self.explain_tx.clone();
+            std::thread::spawn(move || {
+                let result = client
+                    .explain(&system, &user)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(ExplainMsg::Done { generation, result });
+            });
+        } else {
+            let result = client
+                .explain(&system, &user)
+                .map_err(|err| err.to_string());
+            self.apply_explanation_result(engine, generation, result);
+        }
+        Ok(())
+    }
+
+    fn handle_explain_toggle(
+        &mut self,
+        engine: &mut Engine,
+        whole_doc: bool,
+    ) -> crate::Result<()> {
+        if self.read_show_explained {
+            self.read_show_explained = false;
+            self.cancel_explanation();
+            self.read_message = None;
+            return Ok(());
+        }
+        if self.explain_pending.is_some() {
+            self.cancel_explanation();
+            self.read_message = None;
+            return Ok(());
+        }
+        self.request_explanation(engine, whole_doc, false)
+    }
+
+    fn scroll_read(&mut self, delta: isize) {
+        let h = self.read_body_height();
+        if self.read_show_explained {
+            if let Some(ex) = self.read_explanation.as_mut() {
+                let max = ex.lines.len().saturating_sub(h.max(1)) as isize;
+                ex.scroll_line = (ex.scroll_line as isize + delta).clamp(0, max) as usize;
+            }
+        } else if let Some(read) = self.read.as_mut() {
+            read.scroll(delta, h);
+        }
+        self.read_message = None;
+    }
+
+    fn read_scroll_to_edge(&mut self, end: bool) {
+        let h = self.read_body_height();
+        if self.read_show_explained {
+            if let Some(ex) = self.read_explanation.as_mut() {
+                ex.scroll_line = if end {
+                    ex.lines.len().saturating_sub(h.max(1))
+                } else {
+                    0
+                };
+            }
+        } else if let Some(read) = self.read.as_mut() {
+            read.scroll_line = if end { read.max_scroll(h) } else { 0 };
+        }
         self.read_message = None;
     }
 
@@ -3593,59 +3901,50 @@ impl GridApp {
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.exit_read(),
-            KeyCode::Char('j') | KeyCode::Down => {
-                let h = self.read_body_height();
-                if let Some(read) = self.read.as_mut() {
-                    read.scroll(1, h);
-                    self.read_message = None;
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                let h = self.read_body_height();
-                if let Some(read) = self.read.as_mut() {
-                    read.scroll(-1, h);
-                    self.read_message = None;
-                }
-            }
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_read(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_read(-1),
             KeyCode::PageDown => {
-                let h = self.read_body_height();
-                if let Some(read) = self.read.as_mut() {
-                    read.scroll(h as isize, h);
-                    self.read_message = None;
-                }
+                let h = self.read_body_height() as isize;
+                self.scroll_read(h);
             }
             KeyCode::PageUp => {
-                let h = self.read_body_height();
-                if let Some(read) = self.read.as_mut() {
-                    read.scroll(-(h as isize), h);
-                    self.read_message = None;
-                }
+                let h = self.read_body_height() as isize;
+                self.scroll_read(-h);
             }
-            KeyCode::Char('g') => {
-                if let Some(read) = self.read.as_mut() {
-                    read.scroll_line = 0;
-                    self.read_message = None;
-                }
+            KeyCode::Char('g') => self.read_scroll_to_edge(false),
+            KeyCode::Char('G') => self.read_scroll_to_edge(true),
+            KeyCode::Char('s') => {
+                self.handle_explain_toggle(engine, false)?;
             }
-            KeyCode::Char('G') => {
-                let h = self.read_body_height();
-                if let Some(read) = self.read.as_mut() {
-                    read.scroll_line = read.max_scroll(h);
-                    self.read_message = None;
+            KeyCode::Char('S') => {
+                self.handle_explain_toggle(engine, true)?;
+            }
+            KeyCode::Char('r') => {
+                if self.read_show_explained {
+                    let whole_doc = self
+                        .read_explanation
+                        .as_ref()
+                        .map(|ex| ex.whole_doc)
+                        .unwrap_or(false);
+                    self.request_explanation(engine, whole_doc, true)?;
                 }
             }
             KeyCode::Char(']') => {
-                let h = self.read_body_height();
-                if let Some(read) = self.read.as_mut() {
-                    read.jump_bead(1, h);
-                    self.read_message = None;
+                if !self.read_show_explained {
+                    let h = self.read_body_height();
+                    if let Some(read) = self.read.as_mut() {
+                        read.jump_bead(1, h);
+                        self.read_message = None;
+                    }
                 }
             }
             KeyCode::Char('[') => {
-                let h = self.read_body_height();
-                if let Some(read) = self.read.as_mut() {
-                    read.jump_bead(-1, h);
-                    self.read_message = None;
+                if !self.read_show_explained {
+                    let h = self.read_body_height();
+                    if let Some(read) = self.read.as_mut() {
+                        read.jump_bead(-1, h);
+                        self.read_message = None;
+                    }
                 }
             }
             KeyCode::Char(':') => {
@@ -4346,6 +4645,7 @@ impl GridApp {
         loop {
             self.poll_crawler_messages(engine);
             self.poll_eval_messages();
+            self.poll_explain_messages(engine);
             let size = terminal.size()?;
             let w = size.width.max(1);
             let h = size.height.max(1);
@@ -4751,13 +5051,27 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
     } else {
         read.title.clone()
     };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            truncate_to_width(&title, col_w as usize),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        title_area,
-    );
+    let explained = app.read_show_explained && app.read_explanation.is_some();
+    if explained {
+        let suffix = " · explained";
+        let max_title = (col_w as usize).saturating_sub(suffix.chars().count());
+        let title_line = TuiLine::from(vec![
+            Span::styled(
+                truncate_to_width(&title, max_title),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(suffix, Style::default().add_modifier(Modifier::DIM)),
+        ]);
+        frame.render_widget(Paragraph::new(title_line), title_area);
+    } else {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_to_width(&title, col_w as usize),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            title_area,
+        );
+    }
 
     let body_y = area.y + 1;
     let body_h = area.height.saturating_sub(2) as usize;
@@ -4768,52 +5082,61 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         height: body_h as u16,
     };
     let mut lines: Vec<TuiLine> = Vec::with_capacity(body_h);
-    let start = read.scroll_line;
     let mut marker_row: Option<u16> = None;
-    for (row, (idx, line)) in read
-        .lines
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(body_h)
-        .enumerate()
-    {
-        let is_target_start = line
-            .bead_id
-            .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
-            .unwrap_or(false)
-            && line.bead_id == Some(read.target_bead);
-        if is_target_start && !line.text.is_empty() {
-            marker_row = Some(row as u16);
+    if explained {
+        let ex = app.read_explanation.as_ref().unwrap();
+        for line in ex.lines.iter().skip(ex.scroll_line).take(body_h) {
+            let text = read_visible_line(line, col_w as usize);
+            lines.push(TuiLine::from(text));
         }
-        let text = read_visible_line(&line.text, col_w as usize);
-        lines.push(TuiLine::from(if line.text.is_empty() {
-            TuiLine::from("")
-        } else if is_target_start {
-            TuiLine::from(Span::styled(
-                text,
-                Style::default().add_modifier(Modifier::DIM),
-            ))
-        } else {
-            TuiLine::from(text)
-        }));
-    }
-    frame.render_widget(Paragraph::new(lines), body_area);
-    if let Some(row) = marker_row {
-        let marker_x = col_x.saturating_sub(2);
-        if marker_x >= area.x {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "│",
+        frame.render_widget(Paragraph::new(lines), body_area);
+    } else {
+        let start = read.scroll_line;
+        for (row, (idx, line)) in read
+            .lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(body_h)
+            .enumerate()
+        {
+            let is_target_start = line
+                .bead_id
+                .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
+                .unwrap_or(false)
+                && line.bead_id == Some(read.target_bead);
+            if is_target_start && !line.text.is_empty() {
+                marker_row = Some(row as u16);
+            }
+            let text = read_visible_line(&line.text, col_w as usize);
+            lines.push(TuiLine::from(if line.text.is_empty() {
+                TuiLine::from("")
+            } else if is_target_start {
+                TuiLine::from(Span::styled(
+                    text,
                     Style::default().add_modifier(Modifier::DIM),
-                )),
-                Rect {
-                    x: marker_x,
-                    y: body_y + row,
-                    width: 1,
-                    height: 1,
-                },
-            );
+                ))
+            } else {
+                TuiLine::from(text)
+            }));
+        }
+        frame.render_widget(Paragraph::new(lines), body_area);
+        if let Some(row) = marker_row {
+            let marker_x = col_x.saturating_sub(2);
+            if marker_x >= area.x {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "│",
+                        Style::default().add_modifier(Modifier::DIM),
+                    )),
+                    Rect {
+                        x: marker_x,
+                        y: body_y + row,
+                        width: 1,
+                        height: 1,
+                    },
+                );
+            }
         }
     }
 
@@ -4842,10 +5165,33 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             .saturating_add(line.chars().count() as u16)
             .min(col_x.saturating_add(col_w.saturating_sub(1)));
         frame.set_cursor_position((cx, bottom_y));
+    } else if app.explain_pending.is_some() {
+        let text = format!("{} explaining…", spinner_frame());
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_to_width(&text, col_w as usize),
+                Style::default().add_modifier(Modifier::DIM),
+            )),
+            bottom_area,
+        );
     } else if let Some(msg) = &app.read_message {
         frame.render_widget(
             Paragraph::new(Span::styled(
                 truncate_to_width(msg, col_w as usize),
+                Style::default().add_modifier(Modifier::DIM),
+            )),
+            bottom_area,
+        );
+    } else if explained {
+        let pos = "explained";
+        let text = format!(
+            "{}{}",
+            " ".repeat(col_w.saturating_sub(pos.len() as u16) as usize),
+            pos
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                text,
                 Style::default().add_modifier(Modifier::DIM),
             )),
             bottom_area,
@@ -5135,6 +5481,7 @@ pub fn run_grid(engine: &mut Engine, board_name: Option<&str>) -> crate::Result<
     };
     let mut app = GridApp::new(board, baseline_symbols);
     app.async_eval = true;
+    app.async_explain = true;
     if let Err(e) = app.reset_eval_state(engine, true) {
         restore_grid_engine(engine, Some(pre_grid), false);
         return Err(e);
@@ -5282,6 +5629,7 @@ mod tests {
             }],
             bead_order: vec![0],
             bead_starts: BTreeMap::from([(0, 0)]),
+            bead_texts: BTreeMap::from([(0, "hello".to_string())]),
             target_bead: 0,
             scroll_line: 0,
             staged: false,
@@ -5816,5 +6164,142 @@ mod tests {
                 ..
             }) if rubric.is_empty() && focus.is_empty()
         ));
+    }
+
+    struct MockExplainClient {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl ExplainClient for MockExplainClient {
+        fn model(&self) -> String {
+            "mock-explain".to_string()
+        }
+
+        fn explain(&self, system: &str, user: &str) -> crate::Result<String> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((system.to_string(), user.to_string()));
+            let n = calls.len();
+            Ok(format!("{} explanation call {}.", "word ".repeat(400), n))
+        }
+    }
+
+    fn explanation_read_buffer() -> ReadBuffer {
+        let mut lines = Vec::new();
+        for idx in 0..12 {
+            lines.push(ReadLine {
+                text: format!("original line {}", idx),
+                bead_id: if idx < 6 { Some(0) } else { Some(1) },
+            });
+        }
+        ReadBuffer {
+            doc_key: "doc".to_string(),
+            title: "Doc".to_string(),
+            year: Some(2001),
+            lines,
+            bead_order: vec![0, 1],
+            bead_starts: BTreeMap::from([(0, 0), (1, 6)]),
+            bead_texts: BTreeMap::from([
+                (0, "First bead source text for explanation.".to_string()),
+                (1, "Second bead source text for explanation.".to_string()),
+            ]),
+            target_bead: 0,
+            scroll_line: 3,
+            staged: false,
+        }
+    }
+
+    #[test]
+    fn explain_prompt_rules_and_wrapping() {
+        let prompt = explain::system_prompt(None);
+        assert!(prompt.contains("NEVER use bullet points"));
+        assert!(prompt.contains("NEVER use meta-framing"));
+        assert!(prompt.contains("NEVER invent external connections"));
+        assert!(prompt.contains("same language as the source text"));
+        let ru = explain::system_prompt(Some("ru"));
+        assert!(ru.contains("`ru`"));
+        let wrapped = wrap_explanation_text(&"plain prose words ".repeat(80), 78);
+        assert!(!wrapped.is_empty());
+        assert!(wrapped.iter().all(|line| line.chars().count() <= 78));
+    }
+
+    #[test]
+    fn explain_toggle_cache_refresh_and_meta_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let meta_path = dir.join("meta.sqlite");
+        let meta_before = fs::read(&meta_path).unwrap();
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let mut app = GridApp::new(Board::new("explain"), baseline);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        app.explain_client = Some(Arc::new(MockExplainClient {
+            calls: calls.clone(),
+        }));
+        app.async_explain = false;
+        app.enter_read_buffer(explanation_read_buffer());
+        let mut ui = GridUi::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let original_scroll = app.read.as_ref().unwrap().scroll_line;
+        assert_eq!(original_scroll, 3);
+        assert!(!app.read_show_explained);
+
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('s')))
+            .unwrap();
+        assert!(app.read_show_explained);
+        assert!(app.read_explanation.is_some());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let (system, user) = calls.lock().unwrap()[0].clone();
+        assert!(system.contains("NEVER use bullet points"));
+        assert!(system.contains("NEVER use meta-framing"));
+        assert!(system.contains("NEVER invent external connections"));
+        assert!(user.contains("First bead source text"));
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, original_scroll);
+
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('j')))
+            .unwrap();
+        assert!(app.read_explanation.as_ref().unwrap().scroll_line > 0);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, original_scroll);
+
+        // Toggle back to Original: scroll position is preserved.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('s')))
+            .unwrap();
+        assert!(!app.read_show_explained);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, original_scroll);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Toggle again: cache hit must not call the model.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('s')))
+            .unwrap();
+        assert!(app.read_show_explained);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(app.explain_pending.is_none());
+
+        // r bypasses cache and regenerates.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('r')))
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(app
+            .read_explanation
+            .as_ref()
+            .unwrap()
+            .raw_text
+            .contains("call 2"));
+
+        // S explains the whole document (new scope, new cache row).
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('s')))
+            .unwrap();
+        assert!(!app.read_show_explained);
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('S')))
+            .unwrap();
+        assert!(app.read_show_explained);
+        assert!(app.read_explanation.as_ref().unwrap().whole_doc);
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        let doc_user = calls.lock().unwrap()[2].1.clone();
+        assert!(doc_user.contains("First bead source text"));
+        assert!(doc_user.contains("Second bead source text"));
+        assert_eq!(fs::read(&meta_path).unwrap(), meta_before);
+        assert!(explain::cache_path(&dir).exists());
+        assert!(explain::cache_path(&dir).metadata().unwrap().len() > 0);
     }
 }

@@ -4772,6 +4772,8 @@ fn config_roundtrip_permissions_and_env_precedence() {
         openrouter_embedding_model: Some("openai/text-embedding-3-large".to_string()),
         prepare_model: Some("deepseek/deepseek-v4.1-flash-1214".to_string()),
         jev_model: Some("jev-latest".to_string()),
+        openrouter_explain_model: None,
+        explain_language: None,
         default_cartridge: Some(PathBuf::from("/tmp/canon")),
     };
     cfg.save_to(&path).unwrap();

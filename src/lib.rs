@@ -4,6 +4,7 @@ pub mod cartridge;
 pub mod config;
 pub mod crawl;
 pub mod engine;
+pub mod explain;
 pub mod frontier;
 pub mod grid;
 pub mod ingest;

@@ -263,6 +263,18 @@ OPENROUTER_API_KEY=... glas ingest ./prepared/clean.jsonl --cartridge ./cartridg
 
 Local `.pdf` files are accepted by `:add`, `glas ingest`, and `glas prepare`. Only text-layer PDFs are supported: each valid page is chunked under one shared `doc_key` with `section = "p. <N>"` and `source_url = "<base>#page=<N>"`; empty/scanned/garbled PDFs are rejected as `scanned_or_unreadable_pdf`.
 
+For a PDF that needs OCR or has two-column / two-page-spread layouts, use the helper:
+
+```sh
+python3 scripts/pdf2txt.py ./book.pdf --author "Author" --year 1991
+python3 scripts/pdf2txt.py https://example.com/book.pdf --layout auto
+# force a left/right column split or raw content order:
+python3 scripts/pdf2txt.py ./spread.pdf --layout columns
+python3 scripts/pdf2txt.py ./book.pdf --layout raw --skip-first-pages 2
+```
+
+It downloads URLs, detects a missing/garbled text layer and runs `ocrmypdf` when needed, extracts in reading order (`auto` detects two-column pages, `columns` forces left-then-right, `raw` uses content-stream order), prompts for a title when neither `--title` nor PDF metadata provides one, and writes a glas-ready `.txt` beginning with `# Title`.
+
 ### 4. Algebra-Steered Web Crawling (`glas crawl` & `:crawl`)
 
 Crawl web essays deterministically (no generative LLM; optional Jev page/link gate; caches responses & verdicts in `crawl_cache.sqlite` next to `--out`):

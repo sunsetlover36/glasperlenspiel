@@ -474,7 +474,7 @@ struct SelectedFlowPole {
 fn read_pole_color(idx: usize) -> Color {
     match idx {
         0 => Color::LightRed,
-        1 => Color::Magenta,
+        1 => Color::LightBlue,
         _ => Color::Green,
     }
 }
@@ -7522,7 +7522,7 @@ mod tests {
         );
         assert!(app.read_flow_visible());
         assert_eq!(read_pole_color(0), Color::LightRed);
-        assert_eq!(read_pole_color(1), Color::Magenta);
+        assert_eq!(read_pole_color(1), Color::LightBlue);
         assert_eq!(read_pole_color(2), Color::Green);
     }
 

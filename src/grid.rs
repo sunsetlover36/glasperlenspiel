@@ -539,6 +539,14 @@ pub struct StagedRef {
     pub doc_index: usize,
 }
 
+fn default_crawler_max_pages() -> usize {
+    6
+}
+
+fn default_crawler_depth() -> usize {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Cell {
     Source { expr: String },
@@ -551,8 +559,18 @@ pub enum Cell {
     },
     Sink,
     Crawler {
+        #[serde(default = "default_crawler_max_pages")]
         max_pages: usize,
+        #[serde(default = "default_crawler_depth")]
         depth: usize,
+        #[serde(default)]
+        jev_gate: bool,
+        #[serde(default)]
+        min_score: f32,
+        #[serde(default)]
+        rubric: String,
+        #[serde(default)]
+        focus: String,
     },
     Valve {
         mode: ValveMode,
@@ -582,8 +600,12 @@ impl Cell {
 
     pub fn crawler() -> Self {
         Cell::Crawler {
-            max_pages: 6,
-            depth: 1,
+            max_pages: default_crawler_max_pages(),
+            depth: default_crawler_depth(),
+            jev_gate: false,
+            min_score: 0.0,
+            rubric: String::new(),
+            focus: String::new(),
         }
     }
 
@@ -2017,6 +2039,35 @@ pub fn run_crawler_fetch_with_fetcher(
     max_pages: usize,
     fetcher: &dyn PageFetcher,
 ) -> crate::Result<CrawlerFetchResult> {
+    run_crawler_fetch_configured_with_fetcher(
+        seed_url,
+        steer,
+        cartridge_dir,
+        staging_dir,
+        depth,
+        max_pages,
+        false,
+        0.0,
+        "",
+        "",
+        fetcher,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_crawler_fetch_configured_with_fetcher(
+    seed_url: &str,
+    steer: Option<SteerTarget>,
+    cartridge_dir: &Path,
+    staging_dir: &Path,
+    depth: usize,
+    max_pages: usize,
+    jev_gate: bool,
+    min_score: f32,
+    rubric: &str,
+    focus: &str,
+    fetcher: &dyn PageFetcher,
+) -> crate::Result<CrawlerFetchResult> {
     let seed = seed_url.trim().trim_matches('"').to_string();
     if seed.is_empty() {
         return Err(GlasError::msg("crawler: empty seed URL"));
@@ -2026,6 +2077,7 @@ pub fn run_crawler_fetch_with_fetcher(
     fs::create_dir_all(&cache_dir)?;
     let out = staging_dir.join("staged.jsonl");
     let rejected = staging_dir.join("rejected.jsonl");
+    let focus = focus.trim();
     let opts = CrawlOptions {
         out: out.clone(),
         rejected_out: Some(rejected.clone()),
@@ -2034,14 +2086,31 @@ pub fn run_crawler_fetch_with_fetcher(
         max_pages,
         same_domain: false,
         skip_existing: true,
-        jev_gate: false,
-        rubric: String::new(),
-        min_score: 0.0,
-        focus: None,
+        jev_gate,
+        rubric: rubric.trim().to_string(),
+        min_score,
+        focus: if focus.is_empty() {
+            None
+        } else {
+            Some(focus.to_string())
+        },
         steer,
         cache_dir: Some(cache_dir),
     };
-    let summary = crawl::crawl_urls_with_fetcher(&[seed], &opts, fetcher, None)?;
+    let jev_client = if jev_gate || !focus.is_empty() {
+        Some(crate::jev::JevClient::from_env().map_err(|e| {
+            GlasError::msg(format!(
+                "crawler: JEV_API_KEY (or TYPESAFE_API_KEY) is required for Jev settings: {}",
+                e
+            ))
+        })?)
+    } else {
+        None
+    };
+    let jev_ref = jev_client
+        .as_ref()
+        .map(|c| c as &dyn crate::prepare::JevScorer);
+    let summary = crawl::crawl_urls_with_fetcher(&[seed], &opts, fetcher, jev_ref)?;
     let rows = crawl::parse_rejected_rows(&out).unwrap_or_default();
     let kept_chunks = rows.len();
     let docs = group_staged_docs(rows);
@@ -2315,7 +2384,148 @@ enum GridMode {
     Picker,
     Inspect,
     Result,
+    CrawlerConfig,
     Help,
+}
+
+#[derive(Clone, Debug)]
+struct CrawlerSettings {
+    pos: Pos,
+    selected: usize,
+    editing: bool,
+    input: String,
+    note: Option<String>,
+    depth: usize,
+    max_pages: usize,
+    jev_gate: bool,
+    min_score: f32,
+    rubric: String,
+    focus: String,
+}
+
+impl CrawlerSettings {
+    const FIELD_COUNT: usize = 6;
+
+    fn from_cell(
+        pos: Pos,
+        depth: usize,
+        max_pages: usize,
+        jev_gate: bool,
+        min_score: f32,
+        rubric: String,
+        focus: String,
+    ) -> Self {
+        Self {
+            pos,
+            selected: 0,
+            editing: false,
+            input: String::new(),
+            note: None,
+            depth,
+            max_pages,
+            jev_gate,
+            min_score,
+            rubric,
+            focus,
+        }
+    }
+
+    fn field_name(&self, idx: usize) -> &'static str {
+        match idx {
+            0 => "depth",
+            1 => "max_pages",
+            2 => "jev_gate",
+            3 => "min_score",
+            4 => "rubric",
+            _ => "focus",
+        }
+    }
+
+    fn field_value(&self, idx: usize) -> String {
+        match idx {
+            0 => self.depth.to_string(),
+            1 => self.max_pages.to_string(),
+            2 => {
+                if self.jev_gate {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+            3 => format!("{:.2}", self.min_score),
+            4 => self.rubric.clone(),
+            _ => self.focus.clone(),
+        }
+    }
+
+    fn start_edit(&mut self) {
+        self.editing = true;
+        self.note = None;
+        self.input = self.field_value(self.selected);
+    }
+
+    fn commit_edit(&mut self) {
+        let trimmed = self.input.trim();
+        match self.selected {
+            0 => match trimmed.parse::<usize>() {
+                Ok(v) => {
+                    self.depth = v.min(8);
+                    self.note = None;
+                }
+                Err(_) => self.note = Some("depth must be an integer 0..8".to_string()),
+            },
+            1 => match trimmed.parse::<usize>() {
+                Ok(v) => {
+                    self.max_pages = v.clamp(1, 50);
+                    self.note = None;
+                }
+                Err(_) => self.note = Some("max_pages must be an integer 1..50".to_string()),
+            },
+            3 => match trimmed.parse::<f32>() {
+                Ok(v) if v.is_finite() => {
+                    self.min_score = v.clamp(0.0, 1.0);
+                    self.note = None;
+                }
+                _ => self.note = Some("min_score must be a number 0.0..1.0".to_string()),
+            },
+            4 => {
+                self.rubric = self.input.clone();
+                self.note = None;
+            }
+            5 => {
+                self.focus = self.input.clone();
+                self.note = None;
+            }
+            _ => {}
+        }
+        self.editing = false;
+        self.input.clear();
+    }
+
+    fn adjust(&mut self, delta: i32) {
+        self.note = None;
+        match self.selected {
+            0 => {
+                let next = (self.depth as i32 + delta).clamp(0, 8) as usize;
+                self.depth = next;
+            }
+            1 => {
+                let next = (self.max_pages as i32 + delta).clamp(1, 50) as usize;
+                self.max_pages = next;
+            }
+            2 => {
+                self.jev_gate = !self.jev_gate;
+            }
+            3 => {
+                let next = self.min_score + delta as f32 * 0.05;
+                self.min_score = ((next.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
+            }
+            4 | 5 => {
+                self.start_edit();
+            }
+            _ => {}
+        }
+    }
 }
 
 struct GridUi {
@@ -2324,6 +2534,7 @@ struct GridUi {
     accum_mode: Option<ValveMode>,
     picker: Option<GridPicker>,
     inspect: Option<GridInspect>,
+    crawler_settings: Option<CrawlerSettings>,
     result_lines: Vec<String>,
     message: Option<String>,
     wire_draw: bool,
@@ -2337,6 +2548,7 @@ impl Default for GridUi {
             accum_mode: None,
             picker: None,
             inspect: None,
+            crawler_settings: None,
             result_lines: Vec::new(),
             message: None,
             wire_draw: false,
@@ -3119,7 +3331,15 @@ impl GridApp {
     }
 
     fn trigger_crawler_fetch(&mut self, engine: &mut Engine, pos: Pos) -> crate::Result<()> {
-        let Some(Cell::Crawler { depth, max_pages }) = self.board.get(pos).cloned() else {
+        let Some(Cell::Crawler {
+            depth,
+            max_pages,
+            jev_gate,
+            min_score,
+            rubric,
+            focus,
+        }) = self.board.get(pos).cloned()
+        else {
             return Ok(());
         };
         if matches!(
@@ -3146,13 +3366,17 @@ impl GridApp {
         std::thread::spawn(move || {
             let result = (|| -> crate::Result<CrawlerFetchResult> {
                 let fetcher = crawl::ReqwestFetcher::new()?;
-                run_crawler_fetch_with_fetcher(
+                run_crawler_fetch_configured_with_fetcher(
                     &seed,
                     steer,
                     &cart_dir,
                     &staging,
                     depth,
                     max_pages,
+                    jev_gate,
+                    min_score,
+                    &rubric,
+                    &focus,
                     &fetcher,
                 )
             })();
@@ -3268,6 +3492,12 @@ impl GridApp {
     }
 
     fn open_cursor_target(&mut self, engine: &mut Engine) -> crate::Result<bool> {
+        if !matches!(
+            self.board.get(self.cursor),
+            Some(Cell::Source { .. } | Cell::Sink)
+        ) {
+            return Ok(false);
+        }
         let Some(ev) = self.cache.get(&self.cursor) else {
             return Ok(false);
         };
@@ -3708,6 +3938,113 @@ impl GridApp {
         }
     }
 
+    fn open_crawler_settings(&mut self, ui: &mut GridUi) {
+        if let Some(Cell::Crawler {
+            depth,
+            max_pages,
+            jev_gate,
+            min_score,
+            rubric,
+            focus,
+        }) = self.board.get(self.cursor).cloned()
+        {
+            ui.crawler_settings = Some(CrawlerSettings::from_cell(
+                self.cursor,
+                depth,
+                max_pages,
+                jev_gate,
+                min_score,
+                rubric,
+                focus,
+            ));
+            ui.mode = GridMode::CrawlerConfig;
+        }
+    }
+
+    fn save_crawler_settings(
+        &mut self,
+        engine: &mut Engine,
+        settings: &CrawlerSettings,
+    ) -> crate::Result<()> {
+        let pos = settings.pos;
+        let cell = Cell::Crawler {
+            max_pages: settings.max_pages,
+            depth: settings.depth,
+            jev_gate: settings.jev_gate,
+            min_score: settings.min_score,
+            rubric: settings.rubric.clone(),
+            focus: settings.focus.clone(),
+        };
+        if self.board.get(pos) != Some(&cell) {
+            self.apply_edit(engine, &[pos], |board| {
+                board.put(pos, cell);
+            })?;
+        }
+        Ok(())
+    }
+
+    fn handle_crawler_config_key(
+        &mut self,
+        engine: &mut Engine,
+        ui: &mut GridUi,
+        key: KeyEvent,
+    ) -> crate::Result<()> {
+        let Some(mut settings) = ui.crawler_settings.clone() else {
+            ui.mode = GridMode::Normal;
+            return Ok(());
+        };
+        if settings.editing {
+            match key.code {
+                KeyCode::Esc => {
+                    settings.editing = false;
+                    settings.input.clear();
+                    settings.note = None;
+                }
+                KeyCode::Backspace => {
+                    settings.input.pop();
+                }
+                KeyCode::Char(c) => settings.input.push(c),
+                KeyCode::Enter => settings.commit_edit(),
+                _ => {}
+            }
+            ui.crawler_settings = Some(settings);
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                let saved = settings.clone();
+                ui.crawler_settings = None;
+                ui.mode = GridMode::Normal;
+                self.save_crawler_settings(engine, &saved)?;
+                return Ok(());
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                settings.selected =
+                    (settings.selected + CrawlerSettings::FIELD_COUNT - 1)
+                        % CrawlerSettings::FIELD_COUNT;
+                settings.note = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                settings.selected =
+                    (settings.selected + 1) % CrawlerSettings::FIELD_COUNT;
+                settings.note = None;
+            }
+            KeyCode::Left => settings.adjust(-1),
+            KeyCode::Right | KeyCode::Char(' ') => settings.adjust(1),
+            KeyCode::Enter => {
+                if settings.selected == 2 {
+                    settings.jev_gate = !settings.jev_gate;
+                    settings.note = None;
+                } else {
+                    settings.start_edit();
+                }
+            }
+            _ => {}
+        }
+        ui.crawler_settings = Some(settings);
+        Ok(())
+    }
+
     fn handle_inspect_key(
         &mut self,
         engine: &mut Engine,
@@ -3889,20 +4226,36 @@ impl GridApp {
             KeyCode::Char('t') => self.tick_all(engine)?,
             KeyCode::Char(']') => self.step_active(engine, 1)?,
             KeyCode::Char('[') | KeyCode::Backspace => self.step_active(engine, -1)?,
-            KeyCode::Enter => match self.open_cursor_target(engine) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if let Some(ev) = self.cache.get(&self.cursor) {
-                        if let Some(err) = &ev.error {
-                            ui.message = Some(format!("! {}", err));
-                        } else {
-                            ui.message = Some("nothing to open".to_string());
+            KeyCode::Enter => match self.board.get(self.cursor).cloned() {
+                Some(Cell::Crawler { .. }) => {
+                    self.open_crawler_settings(ui);
+                }
+                Some(Cell::Source { .. } | Cell::Sink) => {
+                    match self.open_cursor_target(engine) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Some(ev) = self.cache.get(&self.cursor) {
+                                if let Some(err) = &ev.error {
+                                    ui.message = Some(format!("! {}", err));
+                                } else {
+                                    ui.message = Some("nothing to open".to_string());
+                                }
+                            } else {
+                                ui.message = Some("nothing to open".to_string());
+                            }
                         }
-                    } else {
-                        ui.message = Some("nothing to open".to_string());
+                        Err(e) => ui.message = Some(format!("! {}", e)),
                     }
                 }
-                Err(e) => ui.message = Some(format!("! {}", e)),
+                Some(Cell::Operator { .. })
+                | Some(Cell::Stepper { .. })
+                | Some(Cell::Valve { .. })
+                | Some(Cell::Wire) => {
+                    ui.message = Some("Enter: Source/Sink open · C settings · i inspect".to_string());
+                }
+                None => {
+                    ui.message = Some("nothing to open".to_string());
+                }
             },
             KeyCode::Char('i') => {
                 ui.inspect = Some(self.inspect_cursor(engine));
@@ -3964,6 +4317,7 @@ impl GridApp {
             },
             GridMode::Picker => self.handle_picker_key(engine, ui, key),
             GridMode::Inspect => self.handle_inspect_key(engine, ui, key),
+            GridMode::CrawlerConfig => self.handle_crawler_config_key(engine, ui, key)?,
             GridMode::Result => {
                 if matches!(
                     key.code,
@@ -4327,6 +4681,11 @@ fn draw_grid(
                 draw_inspect(frame, area, inspect, engine);
             }
         }
+        GridMode::CrawlerConfig => {
+            if let Some(settings) = &ui.crawler_settings {
+                draw_crawler_config(frame, area, settings);
+            }
+        }
         GridMode::Result => {
             if !ui.result_lines.is_empty() {
                 draw_result_overlay(frame, area, &ui.result_lines);
@@ -4626,6 +4985,55 @@ fn draw_inspect(frame: &mut Frame<'_>, area: Rect, inspect: &GridInspect, _engin
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_crawler_config(frame: &mut Frame<'_>, area: Rect, settings: &CrawlerSettings) {
+    let rect = modal_rect(
+        area,
+        68.min(area.width.saturating_sub(4)),
+        12.min(area.height.saturating_sub(4)),
+    );
+    frame.render_widget(Clear, rect);
+    let mut lines: Vec<TuiLine> = Vec::new();
+    lines.push(TuiLine::from(Span::styled(
+        format!("crawler @{},{}", settings.pos.x, settings.pos.y),
+        Style::default().add_modifier(Modifier::DIM),
+    )));
+    for idx in 0..CrawlerSettings::FIELD_COUNT {
+        let selected = idx == settings.selected;
+        let marker = if selected { "› " } else { "  " };
+        let name = settings.field_name(idx);
+        let value = if selected && settings.editing {
+            format!("[{}]", settings.input)
+        } else {
+            settings.field_value(idx)
+        };
+        let text = format!("{}{:<10} {}", marker, name, value);
+        let style = if selected {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        lines.push(TuiLine::from(Span::styled(text, style)));
+    }
+    if let Some(note) = &settings.note {
+        lines.push(TuiLine::from(format!("! {}", note)));
+    } else {
+        lines.push(TuiLine::from(Span::styled(
+            "j/k select · ←/→ adjust · Enter edit/toggle · Esc save",
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+    let inner = Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
 fn draw_result_overlay(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
     let rect = modal_rect(
         area,
@@ -4668,7 +5076,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         TuiLine::from("k / d              keep / drop current staged crawler candidate"),
         TuiLine::from("[ ] / Backspace    browse staged queue · step backward / forward"),
         TuiLine::from("+ / -              quick accumulate at Sink / inside Read view"),
-        TuiLine::from("Enter              open current result in continuous reader"),
+        TuiLine::from("Enter              Source/Sink open · C settings · others i inspect"),
         TuiLine::from("i                  inspect cell witnesses (1..4 jump)"),
         TuiLine::from("x y v              delete / yank / paste cell"),
         TuiLine::from("u Ctrl-r           undo / redo grid edits"),
@@ -4939,6 +5347,10 @@ mod tests {
             Cell::Crawler {
                 max_pages: 2,
                 depth: 1,
+                jev_gate: false,
+                min_score: 0.0,
+                rubric: String::new(),
+                focus: String::new(),
             },
         );
         board.put(sink, Cell::Sink);
@@ -5289,6 +5701,120 @@ mod tests {
                 mode: ValveMode::Sub,
                 target: Some(t),
             }) if t == "craft"
+        ));
+    }
+
+    #[test]
+    fn enter_semantics_are_cell_specific_and_crawler_opens_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+
+        let source = Pos::new(0, 0);
+        let sink = Pos::new(1, 0);
+        let operator = Pos::new(2, 0);
+        let stepper = Pos::new(3, 0);
+        let valve = Pos::new(4, 0);
+        let wire = Pos::new(5, 0);
+        let crawler = Pos::new(6, 0);
+        let mut board = Board::new("enter");
+        board.put(source, Cell::source("$0"));
+        board.put(sink, Cell::Sink);
+        board.put(operator, Cell::operator(GridOp::Add));
+        board.put(stepper, Cell::stepper(StepperMode::Witnesses));
+        board.put(valve, Cell::valve(ValveMode::Add));
+        board.put(wire, Cell::Wire);
+        board.put(crawler, Cell::crawler());
+
+        let mut app = GridApp::new(board, baseline);
+        app.reset_eval_state(&mut engine, true).unwrap();
+        let mut ui = GridUi::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        app.cursor = source;
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(app.view, ViewMode::Read, "Source Enter must open reader");
+        app.exit_read();
+
+        app.cursor = sink;
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(app.view, ViewMode::Read, "Sink Enter must open reader");
+        app.exit_read();
+
+        for pos in [operator, stepper, valve, wire] {
+            app.cursor = pos;
+            app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+                .unwrap();
+            assert_eq!(
+                app.view,
+                ViewMode::Grid,
+                "Enter on {:?} must not open reader",
+                app.board.get(pos)
+            );
+        }
+
+        app.cursor = crawler;
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(app.view, ViewMode::Grid, "Enter on C must never open reader");
+        assert_eq!(ui.mode, GridMode::CrawlerConfig);
+        assert!(ui.crawler_settings.is_some());
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Right))
+            .unwrap();
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Esc))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+        assert!(matches!(
+            app.board.get(crawler),
+            Some(Cell::Crawler { depth: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn crawler_config_round_trips_and_legacy_boards_default_new_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut board = Board::new("cfg");
+        let configured = Cell::Crawler {
+            max_pages: 12,
+            depth: 3,
+            jev_gate: true,
+            min_score: 0.42,
+            rubric: "essays".to_string(),
+            focus: "craft".to_string(),
+        };
+        board.put(Pos::new(0, 0), configured.clone());
+        let _path = save_board(tmp.path(), &board).unwrap();
+        let loaded = load_board(tmp.path(), "cfg").unwrap();
+        assert_eq!(loaded.get(Pos::new(0, 0)), Some(&configured));
+
+        let legacy_dir = tmp.path().join("boards");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("legacy.json"),
+            r#"{
+  "version": 1,
+  "name": "legacy",
+  "cells": [
+    { "x": 0, "y": 0, "cell": { "Crawler": { "max_pages": 7, "depth": 2 } } }
+  ]
+}"#,
+        )
+        .unwrap();
+        let legacy = load_board(tmp.path(), "legacy").unwrap();
+        assert!(matches!(
+            legacy.get(Pos::new(0, 0)),
+            Some(Cell::Crawler {
+                max_pages: 7,
+                depth: 2,
+                jev_gate: false,
+                rubric,
+                focus,
+                ..
+            }) if rubric.is_empty() && focus.is_empty()
         ));
     }
 }

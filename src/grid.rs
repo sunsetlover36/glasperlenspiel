@@ -3423,7 +3423,6 @@ struct GridApp {
     view: ViewMode,
     read: Option<ReadBuffer>,
     read_input: Option<String>,
-    read_accum_mode: Option<ValveMode>,
     read_message: Option<String>,
     read_width: usize,
     read_explanation: Option<ReadExplanation>,
@@ -3433,6 +3432,7 @@ struct GridApp {
     read_highlight_enabled: bool,
     read_jumps: Vec<ReadJump>,
     read_lens_groups: Option<frontier::LensPoles>,
+    read_marked_beads: BTreeSet<usize>,
     explain_pending: Option<ExplainPending>,
     explain_tx: mpsc::Sender<ExplainMsg>,
     explain_rx: mpsc::Receiver<ExplainMsg>,
@@ -3476,7 +3476,6 @@ impl GridApp {
             view: ViewMode::Grid,
             read: None,
             read_input: None,
-            read_accum_mode: None,
             read_message: None,
             read_width: 0,
             read_explanation: None,
@@ -3486,6 +3485,7 @@ impl GridApp {
             read_highlight_enabled: true,
             read_jumps: Vec::new(),
             read_lens_groups: None,
+            read_marked_beads: BTreeSet::new(),
             explain_pending: None,
             explain_tx,
             explain_rx,
@@ -4297,6 +4297,7 @@ impl GridApp {
         self.read_highlight_enabled = true;
         self.read_jumps.clear();
         self.read_lens_groups = None;
+        self.read_marked_beads.clear();
         self.read = Some(buffer);
         self.read_input = None;
         self.read_message = None;
@@ -4553,6 +4554,7 @@ impl GridApp {
         self.read_show_explained = false;
         self.read_input = None;
         self.read_message = None;
+        self.read_marked_beads.clear();
         self.read_width = read_wrap_width(self.view_w as usize);
         self.read = Some(buffer);
         self.view = ViewMode::Read;
@@ -4577,6 +4579,7 @@ impl GridApp {
         self.read = Some(snapshot.read);
         self.read_flow = snapshot.flow;
         self.read_mention_focus = snapshot.mention_focus;
+        self.read_marked_beads.clear();
         self.read_width = self.desired_read_wrap_width();
         self.view = ViewMode::Read;
     }
@@ -4653,6 +4656,7 @@ impl GridApp {
         self.read_mention_focus = None;
         self.read_jumps.clear();
         self.read_lens_groups = None;
+        self.read_marked_beads.clear();
     }
 
     fn cancel_explanation(&mut self) {
@@ -4897,7 +4901,6 @@ impl GridApp {
             match key.code {
                 KeyCode::Esc => {
                     self.read_input = None;
-                    self.read_accum_mode = None;
                 }
                 KeyCode::Backspace => {
                     if let Some(buf) = self.read_input.as_mut() {
@@ -4913,23 +4916,6 @@ impl GridApp {
                     let line = self.read_input.take().unwrap_or_default();
                     let trimmed = line.trim().to_string();
                     if trimmed.is_empty() {
-                        return Ok(());
-                    }
-                    if let Some(mode) = self.read_accum_mode.take() {
-                        let (bead, staged) = self
-                            .read
-                            .as_ref()
-                            .map(|r| (r.target_bead, r.staged))
-                            .unwrap_or((0, true));
-                        if staged {
-                            self.read_message =
-                                Some("! keep staged document before accumulating".to_string());
-                        } else {
-                            match self.accumulate_bead(engine, &trimmed, mode, bead) {
-                                Ok(line) => self.read_message = Some(line),
-                                Err(e) => self.read_message = Some(format!("! {}", e)),
-                            }
-                        }
                         return Ok(());
                     }
                     match engine.execute(&trimmed) {
@@ -4971,6 +4957,14 @@ impl GridApp {
                 self.sync_read_legend();
                 self.reflow_read_if_needed(engine);
             }
+            KeyCode::Char(' ') => {
+                if !self.read_show_explained {
+                    self.toggle_read_mark();
+                }
+            }
+            KeyCode::Char('y') => {
+                self.yank_read_beads();
+            }
             KeyCode::Char('n') => self.focus_mention_step(true),
             KeyCode::Char('N') => self.focus_mention_step(false),
             KeyCode::Enter => {
@@ -5011,22 +5005,78 @@ impl GridApp {
             }
             KeyCode::Char(':') => {
                 self.read_input = Some(String::new());
-                self.read_accum_mode = None;
-                self.read_message = None;
-            }
-            KeyCode::Char('+') | KeyCode::Char('-') => {
-                let mode = if matches!(key.code, KeyCode::Char('+')) {
-                    ValveMode::Add
-                } else {
-                    ValveMode::Sub
-                };
-                self.read_accum_mode = Some(mode);
-                self.read_input = Some(self.last_symbol.clone());
                 self.read_message = None;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn read_active_bead(&self) -> Option<usize> {
+        let read = self.read.as_ref()?;
+        if read.lines.is_empty() {
+            return Some(read.target_bead);
+        }
+        let start = read.scroll_line.min(read.lines.len().saturating_sub(1));
+        for line in read.lines.iter().skip(start) {
+            if let Some(id) = line.bead_id {
+                return Some(id);
+            }
+        }
+        Some(read.target_bead)
+    }
+
+    fn toggle_read_mark(&mut self) {
+        let Some(read) = self.read.as_ref() else {
+            return;
+        };
+        if read.staged {
+            self.read_message = Some("! marks are for cartridge beads".to_string());
+            return;
+        }
+        let Some(bead) = self.read_active_bead() else {
+            return;
+        };
+        if !self.read_marked_beads.insert(bead) {
+            self.read_marked_beads.remove(&bead);
+        }
+        self.read_message = None;
+    }
+
+    fn yank_read_beads(&mut self) {
+        let Some(read) = self.read.as_ref() else {
+            return;
+        };
+        if read.staged {
+            self.read_message = Some("! keep staged document before yanking".to_string());
+            return;
+        }
+        let Some(active) = self.read_active_bead() else {
+            return;
+        };
+        let selected: Vec<usize> = if self.read_marked_beads.is_empty() {
+            vec![active]
+        } else {
+            read.bead_order
+                .iter()
+                .copied()
+                .filter(|id| self.read_marked_beads.contains(id))
+                .collect()
+        };
+        if selected.is_empty() {
+            return;
+        }
+        let expr = selected
+            .iter()
+            .map(|id| format!("${}", id))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        self.yank = Some(Cell::Source { expr });
+        self.read_message = Some(format!(
+            "yanked {} bead{} — press v on grid",
+            selected.len(),
+            if selected.len() == 1 { "" } else { "s" }
+        ));
     }
 
     fn inspect_cursor(&self, engine: &Engine) -> GridInspect {
@@ -6167,6 +6217,7 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         let start = read.scroll_line;
         let mut margin_rows: Vec<(u16, Vec<usize>)> = Vec::new();
         let mut gutter_labels: Vec<(u16, String, Color, u16)> = Vec::new();
+        let mut marked_rows: Vec<u16> = Vec::new();
         for (row, (idx, line)) in read
             .lines
             .iter()
@@ -6183,6 +6234,16 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
                     .unwrap_or_else(|| TuiLine::from(""));
                 lines.push(rendered);
                 continue;
+            }
+            let marked_start = line
+                .bead_id
+                .map(|id| {
+                    app.read_marked_beads.contains(&id)
+                        && read.bead_starts.get(&id).copied() == Some(idx)
+                })
+                .unwrap_or(false);
+            if marked_start {
+                marked_rows.push(row as u16);
             }
             if let Some(flow) = flow {
                 if let Some(bead_id) = line.bead_id {
@@ -6297,6 +6358,27 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
                 );
             }
         }
+        for row in marked_rows {
+            let x = if layout.bar_w > 0 {
+                layout.bar_x + layout.bar_w
+            } else {
+                col_x.saturating_sub(1)
+            };
+            if x >= area.x && x < area.x + area.width {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "◆",
+                        Style::default().fg(Color::LightBlue),
+                    )),
+                    Rect {
+                        x,
+                        y: body_y + row,
+                        width: 1,
+                        height: 1,
+                    },
+                );
+            }
+        }
     }
 
     // 1 quiet bottom line: command input or minimal bead position.
@@ -6308,11 +6390,7 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         height: 1,
     };
     if let Some(input) = &app.read_input {
-        let line = if let Some(mode) = app.read_accum_mode {
-            format!("{} {}", mode.symbol(), input)
-        } else {
-            format!(": {}", input)
-        };
+        let line = format!(": {}", input);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 line.clone(),
@@ -6341,30 +6419,27 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             )),
             bottom_area,
         );
-    } else if explained {
-        let pos = "explained";
-        let text = format!(
-            "{}{}",
-            " ".repeat(col_w.saturating_sub(pos.len() as u16) as usize),
-            pos
-        );
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                text,
-                Style::default().add_modifier(Modifier::DIM),
-            )),
-            bottom_area,
-        );
     } else {
-        let pos = read.position_label();
-        let text = format!(
-            "{}{}",
-            " ".repeat(col_w.saturating_sub(pos.len() as u16) as usize),
-            pos
-        );
+        let right = if explained {
+            "explained".to_string()
+        } else {
+            read.position_label()
+        };
+        let left = if app.read_marked_beads.is_empty() {
+            String::new()
+        } else {
+            format!("{} marked", app.read_marked_beads.len())
+        };
+        let gap = (col_w as usize)
+            .saturating_sub(left.chars().count() + right.chars().count());
+        let text = if left.is_empty() {
+            format!("{}{}", " ".repeat(gap), right)
+        } else {
+            format!("{}{}{}", left, " ".repeat(gap), right)
+        };
         frame.render_widget(
             Paragraph::new(Span::styled(
-                text,
+                truncate_to_width(&text, col_w as usize),
                 Style::default().add_modifier(Modifier::DIM),
             )),
             bottom_area,
@@ -8089,6 +8164,121 @@ mod tests {
         );
         assert_eq!(app.read_mention_focus, previous_focus);
         assert!(app.read_jumps.is_empty());
+    }
+
+    #[test]
+    fn read_space_marks_and_y_yanks_composite_source_for_grid_paste() {
+        let (_tmp, _dir, mut engine, mut app) = open_flow_fixture();
+        app.view_h = 6;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let ids = engine.data().doc_bead_ids("book");
+        assert_eq!(app.read_active_bead(), Some(ids[0]));
+        app.handle_read_key(&mut engine, key(KeyCode::Char(' ')))
+            .unwrap();
+        assert!(app.read_marked_beads.contains(&ids[0]));
+        app.handle_read_key(&mut engine, key(KeyCode::Char(']')))
+            .unwrap();
+        assert_eq!(app.read_active_bead(), Some(ids[1]));
+        app.handle_read_key(&mut engine, key(KeyCode::Char(' ')))
+            .unwrap();
+        assert_eq!(app.read_marked_beads.len(), 2);
+        assert!(app.read_marked_beads.contains(&ids[1]));
+
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_read(frame, &app, &engine))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut screen = String::new();
+        for y in 0..24 {
+            for x in 0..120 {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    screen.push_str(cell.symbol());
+                }
+            }
+        }
+        assert!(screen.contains('◆'), "marked beads must show a ◆ marker");
+        assert!(
+            screen.contains("2 marked"),
+            "bottom line must show marked count: {screen:?}"
+        );
+
+        app.handle_read_key(&mut engine, key(KeyCode::Char('y')))
+            .unwrap();
+        let expected = format!("${} + ${}", ids[0], ids[1]);
+        assert_eq!(app.yank, Some(Cell::Source { expr: expected.clone() }));
+        assert!(app
+            .read_message
+            .as_ref()
+            .is_some_and(|m| m.contains("yanked 2 beads")));
+        app.handle_read_key(&mut engine, key(KeyCode::Char('q')))
+            .unwrap();
+        assert_eq!(app.view, ViewMode::Grid);
+        assert!(app.read_marked_beads.is_empty());
+
+        app.cursor = Pos::new(1, 0);
+        let mut ui = GridUi::default();
+        app.handle_key(
+            &mut engine,
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+        )
+        .unwrap();
+        assert_eq!(
+            app.board.get(Pos::new(1, 0)),
+            Some(&Cell::Source { expr: expected })
+        );
+        app.cursor = Pos::new(1, 0);
+        app.reset_eval_state(&mut engine, true).unwrap();
+        let ev = app.cache.get(&Pos::new(1, 0)).unwrap();
+        assert!(
+            ev.error.is_none(),
+            "pasted composite Source must evaluate: {:?}",
+            ev.error
+        );
+        assert!(!ev.top_title.is_empty());
+    }
+
+    #[test]
+    fn read_y_with_no_marks_yanks_single_active_bead() {
+        let (_tmp, _dir, mut engine, mut app) = open_flow_fixture();
+        let active = app.read_active_bead().unwrap();
+        app.handle_read_key(
+            &mut engine,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        )
+        .unwrap();
+        assert_eq!(
+            app.yank,
+            Some(Cell::Source {
+                expr: format!("${}", active)
+            })
+        );
+        assert!(app
+            .read_message
+            .as_ref()
+            .is_some_and(|m| m.contains("yanked 1 bead")));
+    }
+
+    #[test]
+    fn read_plus_minus_do_not_accumulate_or_open_prompt() {
+        let (_tmp, _dir, mut engine, mut app) = open_flow_fixture();
+        let before = engine.export_symbol_state();
+        app.handle_read_key(
+            &mut engine,
+            KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE),
+        )
+        .unwrap();
+        assert!(app.read_input.is_none());
+        assert_eq!(engine.export_symbol_state(), before);
+        app.handle_read_key(
+            &mut engine,
+            KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE),
+        )
+        .unwrap();
+        assert!(app.read_input.is_none());
+        assert_eq!(engine.export_symbol_state(), before);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as TuiLine, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
@@ -84,6 +84,8 @@ pub enum ViewMode {
 pub struct ReadLine {
     pub text: String,
     pub bead_id: Option<usize>,
+    /// Char offset of this wrapped line inside the bead's canonical text.
+    pub char_start: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,13 +180,22 @@ impl ReadBuffer {
                 .unwrap_or_else(|_| b.snippet.clone());
             bead_starts.insert(id, lines.len());
             bead_texts.insert(id, full.clone());
+            let canonical = canonical_read_text(&full);
+            let mut search_byte = 0usize;
             let mut wrote = false;
             for paragraph in full.lines() {
                 let wrapped = wrap_read_paragraph(paragraph, width);
                 for line in wrapped {
+                    let found = canonical[search_byte..]
+                        .find(&line)
+                        .map(|rel| search_byte + rel)
+                        .unwrap_or(search_byte);
+                    let char_start = canonical[..found].chars().count();
+                    search_byte = (found + line.len()).min(canonical.len());
                     lines.push(ReadLine {
                         text: line,
                         bead_id: Some(id),
+                        char_start: Some(char_start),
                     });
                     wrote = true;
                 }
@@ -193,12 +204,14 @@ impl ReadBuffer {
                 lines.push(ReadLine {
                     text: b.snippet.clone(),
                     bead_id: Some(id),
+                    char_start: Some(0),
                 });
             }
             if idx + 1 < ids.len() {
                 lines.push(ReadLine {
                     text: String::new(),
                     bead_id: None,
+                    char_start: None,
                 });
             }
         }
@@ -235,12 +248,21 @@ impl ReadBuffer {
             bead_order.push(idx);
             bead_starts.insert(idx, lines.len());
             bead_texts.insert(idx, chunk.full_text.clone());
+            let canonical = canonical_read_text(&chunk.full_text);
+            let mut search_byte = 0usize;
             let mut wrote = false;
             for paragraph in chunk.full_text.lines() {
                 for line in wrap_read_paragraph(paragraph, width) {
+                    let found = canonical[search_byte..]
+                        .find(&line)
+                        .map(|rel| search_byte + rel)
+                        .unwrap_or(search_byte);
+                    let char_start = canonical[..found].chars().count();
+                    search_byte = (found + line.len()).min(canonical.len());
                     lines.push(ReadLine {
                         text: line,
                         bead_id: Some(idx),
+                        char_start: Some(char_start),
                     });
                     wrote = true;
                 }
@@ -249,12 +271,14 @@ impl ReadBuffer {
                 lines.push(ReadLine {
                     text: chunk.snippet.clone(),
                     bead_id: Some(idx),
+                    char_start: Some(0),
                 });
             }
             if idx + 1 < chunks.len() {
                 lines.push(ReadLine {
                     text: String::new(),
                     bead_id: None,
+                    char_start: None,
                 });
             }
         }
@@ -303,6 +327,24 @@ impl ReadBuffer {
     }
 }
 
+pub fn canonical_read_text(raw: &str) -> String {
+    let mut out = String::new();
+    for paragraph in raw.lines() {
+        let normalized = paragraph
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&normalized);
+    }
+    out
+}
+
 pub fn wrap_explanation_text(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     for paragraph in text.split("\n\n") {
@@ -323,6 +365,438 @@ pub fn wrap_explanation_text(text: &str, width: usize) -> Vec<String> {
         out.extend(wrapped);
     }
     out
+}
+
+const READ_POLE_THRESHOLD: f32 = 0.24;
+const READ_POLE_INDEPENDENCE: f32 = 0.35;
+const ORBIT_TITLE_THRESHOLD: f32 = 0.30;
+const MAX_MENTIONS_PER_BEAD: usize = 8;
+
+#[derive(Clone, Debug)]
+struct SelectedFlowPole {
+    label: String,
+    vector: Vec<f32>,
+}
+
+fn read_pole_color(idx: usize) -> Color {
+    match idx {
+        0 => Color::Yellow,
+        1 => Color::Cyan,
+        _ => Color::Magenta,
+    }
+}
+
+fn clean_title_ws(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_stop_title_word(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "but" | "by" | "for" | "from"
+            | "had" | "has" | "have" | "if" | "in" | "is" | "it" | "new" | "no" | "not"
+            | "of" | "on" | "one" | "or" | "so" | "some" | "such" | "than" | "that" | "the"
+            | "then" | "this" | "to" | "two" | "was" | "were" | "with" | "yes"
+    )
+}
+
+fn title_is_noise(title: &str) -> bool {
+    let clean = clean_title_ws(title);
+    if clean.chars().count() < 4 {
+        return true;
+    }
+    if clean.chars().all(|c| !c.is_alphabetic()) {
+        return true;
+    }
+    let words: Vec<String> = clean
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.is_empty() || words.iter().all(|w| is_stop_title_word(w))
+}
+
+fn strip_parentheticals(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for ch in title.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            _ => {
+                if depth == 0 {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    clean_title_ws(&out)
+}
+
+fn lower_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+#[derive(Clone, Debug)]
+struct OrbitTarget {
+    doc_key: String,
+    pole_idx: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OrbitTrieNode {
+    children: HashMap<char, usize>,
+    terminal: Option<OrbitTarget>,
+}
+
+struct OrbitLexicon {
+    nodes: Vec<OrbitTrieNode>,
+    max_len: usize,
+}
+
+fn select_flow_poles(
+    data: &CartridgeData,
+    groups: &[frontier::PoleGroup],
+    read: &ReadBuffer,
+) -> Vec<SelectedFlowPole> {
+    if read.staged || groups.is_empty() || read.bead_order.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(f32, usize)> = Vec::new();
+    for (idx, group) in groups.iter().enumerate() {
+        let mut best = f32::NEG_INFINITY;
+        for &id in &read.bead_order {
+            if id >= data.len() {
+                continue;
+            }
+            let s = algebra::dot(data.centered_vector(id), &group.vector);
+            if s.is_finite() && s > best {
+                best = s;
+            }
+        }
+        if best.is_finite() {
+            scored.push((best, idx));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut selected: Vec<SelectedFlowPole> = Vec::new();
+    for (_, idx) in scored {
+        if selected.len() >= 3 {
+            break;
+        }
+        let group = &groups[idx];
+        if selected
+            .iter()
+            .all(|p| algebra::dot(&group.vector, &p.vector) < READ_POLE_INDEPENDENCE)
+        {
+            selected.push(SelectedFlowPole {
+                label: group.label.clone(),
+                vector: group.vector.clone(),
+            });
+        }
+    }
+    selected
+}
+
+fn compute_margin_bars(
+    data: &CartridgeData,
+    read: &ReadBuffer,
+    poles: &[SelectedFlowPole],
+) -> BTreeMap<usize, Vec<usize>> {
+    let mut bars = BTreeMap::new();
+    if read.staged || poles.is_empty() {
+        return bars;
+    }
+    for &id in &read.bead_order {
+        if id >= data.len() {
+            continue;
+        }
+        let bead_vec = data.centered_vector(id);
+        let mut scored: Vec<(f32, usize)> = poles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, pole)| {
+                let s = algebra::dot(bead_vec, &pole.vector);
+                if s.is_finite() && s >= READ_POLE_THRESHOLD {
+                    Some((s, idx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if scored.is_empty() {
+            continue;
+        }
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        scored.truncate(2);
+        bars.insert(id, scored.into_iter().map(|(_, idx)| idx).collect());
+    }
+    bars
+}
+
+fn build_orbit_lexicon(
+    data: &CartridgeData,
+    poles: &[SelectedFlowPole],
+    current_doc_key: &str,
+    current_title: &str,
+) -> OrbitLexicon {
+    let current_title_norm = clean_title_ws(current_title).to_lowercase();
+    let candidates: Vec<(String, String, usize, f32)> = data
+        .centroid_order
+        .par_iter()
+        .filter_map(|doc_key| {
+            if doc_key == current_doc_key || doc_key.starts_with("note:") {
+                return None;
+            }
+            let doc = data.centroids.get(doc_key)?;
+            let lead = *doc.bead_ids.first()?;
+            let title = clean_title_ws(&data.beads[lead].title);
+            if title.to_lowercase() == current_title_norm || title_is_noise(&title) {
+                return None;
+            }
+            let doc_vec = algebra::center_and_normalize(&doc.vector, &data.corpus_mean);
+            let mut best = f32::NEG_INFINITY;
+            let mut best_idx = 0usize;
+            for (idx, pole) in poles.iter().enumerate() {
+                let s = algebra::dot(&doc_vec, &pole.vector);
+                if s.is_finite() && s > best {
+                    best = s;
+                    best_idx = idx;
+                }
+            }
+            if !best.is_finite() || best < ORBIT_TITLE_THRESHOLD {
+                return None;
+            }
+            Some((title, doc_key.clone(), best_idx, best))
+        })
+        .collect();
+
+    let mut entries: HashMap<String, (String, usize, f32)> = HashMap::new();
+    for (title, doc_key, pole_idx, score) in candidates {
+        let mut variants = vec![title.clone()];
+        let stripped = strip_parentheticals(&title);
+        if stripped != title && stripped.chars().count() >= 5 {
+            variants.push(stripped);
+        }
+        for variant in variants {
+            if title_is_noise(&variant) {
+                continue;
+            }
+            let key = variant.to_lowercase();
+            let replace = match entries.get(&key) {
+                None => true,
+                Some((old_doc, _, old_score)) => {
+                    score > *old_score || (score == *old_score && doc_key < *old_doc)
+                }
+            };
+            if replace {
+                entries.insert(key, (doc_key.clone(), pole_idx, score));
+            }
+        }
+    }
+
+    let mut nodes = vec![OrbitTrieNode::default()];
+    let mut max_len = 0usize;
+    for (key, (doc_key, pole_idx, _)) in entries {
+        let chars: Vec<char> = key.chars().collect();
+        if chars.is_empty() {
+            continue;
+        }
+        max_len = max_len.max(chars.len());
+        let mut node = 0usize;
+        for ch in chars {
+            let lower = lower_char(ch);
+            let next = if let Some(&idx) = nodes[node].children.get(&lower) {
+                idx
+            } else {
+                let idx = nodes.len();
+                nodes.push(OrbitTrieNode::default());
+                nodes[node].children.insert(lower, idx);
+                idx
+            };
+            node = next;
+        }
+        nodes[node].terminal = Some(OrbitTarget {
+            doc_key,
+            pole_idx,
+        });
+    }
+    OrbitLexicon { nodes, max_len }
+}
+
+fn scan_orbit_mentions(read: &ReadBuffer, lexicon: &OrbitLexicon) -> Vec<FlowMention> {
+    let mut mentions = Vec::new();
+    if lexicon.max_len == 0 {
+        return mentions;
+    }
+    for &bead_id in &read.bead_order {
+        let Some(raw) = read.bead_texts.get(&bead_id) else {
+            continue;
+        };
+        let text = canonical_read_text(raw);
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            continue;
+        }
+        let mut i = 0usize;
+        let mut accepted = 0usize;
+        while i < chars.len() && accepted < MAX_MENTIONS_PER_BEAD {
+            let mut node = 0usize;
+            let mut j = i;
+            let mut best: Option<(usize, OrbitTarget)> = None;
+            while j < chars.len() && (j - i) < lexicon.max_len {
+                let lower = lower_char(chars[j]);
+                let Some(&next) = lexicon.nodes[node].children.get(&lower) else {
+                    break;
+                };
+                node = next;
+                j += 1;
+                if let Some(target) = &lexicon.nodes[node].terminal {
+                    let start_ok = i == 0 || !is_word_char(chars[i - 1]);
+                    let end_ok = j == chars.len() || !is_word_char(chars[j]);
+                    if start_ok && end_ok {
+                        best = Some((j, target.clone()));
+                    }
+                }
+            }
+            if let Some((end, target)) = best {
+                mentions.push(FlowMention {
+                    bead_id,
+                    char_start: i,
+                    char_len: end - i,
+                    doc_key: target.doc_key,
+                    pole_idx: target.pole_idx,
+                });
+                accepted += 1;
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    mentions
+}
+
+fn eval_value_crystal(eval: &CellEval) -> Option<Crystal> {
+    match eval.value.as_ref()? {
+        Value::Crystal(crystal) => Some(crystal.clone()),
+        Value::Rotor(rotor) => Some(rotor.to.clone()),
+    }
+}
+
+fn grid_lens_crystal(
+    engine: &Engine,
+    board: &Board,
+    cache: &HashMap<Pos, CellEval>,
+    pos: Pos,
+    depth: usize,
+) -> Option<Crystal> {
+    if depth > 32 {
+        return None;
+    }
+    let data = engine.data();
+    let cell = board.get(pos)?;
+    let multi = |crystal: Crystal| {
+        if frontier::analyze_lens(data, &crystal).multi_pole {
+            Some(crystal)
+        } else {
+            None
+        }
+    };
+    match cell {
+        Cell::Source { .. } => {
+            let crystal = eval_value_crystal(cache.get(&pos)?)?;
+            multi(crystal)
+        }
+        Cell::Sink => {
+            let driver = resolve_sink_driver(board, pos).ok().flatten()?;
+            grid_lens_crystal(engine, board, cache, driver, depth + 1)
+        }
+        Cell::Stepper { orientation, .. } => {
+            let driver = resolve_unary_driver(board, pos, *orientation).ok().flatten()?;
+            grid_lens_crystal(engine, board, cache, driver, depth + 1)
+        }
+        Cell::Operator { op, orientation } if op.is_unary() => {
+            let driver = resolve_unary_driver(board, pos, *orientation).ok().flatten()?;
+            grid_lens_crystal(engine, board, cache, driver, depth + 1)
+        }
+        Cell::Operator { op, orientation } => {
+            if let Some(eval) = cache.get(&pos) {
+                if let Some(crystal) = eval_value_crystal(eval) {
+                    if let Some(found) = multi(crystal) {
+                        return Some(found);
+                    }
+                }
+            }
+            let (left, right) = binary_driver_positions(board, pos, *orientation).ok()?;
+            let order = if matches!(op, GridOp::Horizon) {
+                [right, left]
+            } else {
+                [right, left]
+            };
+            for driver in order.into_iter().flatten() {
+                if let Some(found) = grid_lens_crystal(engine, board, cache, driver, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Cell::Crawler { .. } => {
+            let driver = resolve_input_driver(board, pos, Dir::N).ok().flatten()?;
+            grid_lens_crystal(engine, board, cache, driver, depth + 1)
+        }
+        Cell::Valve { .. } => {
+            let driver = resolve_input_driver(board, pos, Dir::W).ok().flatten()?;
+            grid_lens_crystal(engine, board, cache, driver, depth + 1)
+        }
+        Cell::Wire => None,
+    }
+}
+
+fn build_read_flow(
+    data: &CartridgeData,
+    groups: &[frontier::PoleGroup],
+    read: &ReadBuffer,
+) -> Option<ReadFlow> {
+    let selected = select_flow_poles(data, groups, read);
+    if selected.is_empty() {
+        return None;
+    }
+    let margin_bars = compute_margin_bars(data, read, &selected);
+    let lexicon = build_orbit_lexicon(data, &selected, &read.doc_key, &read.title);
+    let mentions = scan_orbit_mentions(read, &lexicon);
+    let poles = selected
+        .iter()
+        .enumerate()
+        .map(|(idx, pole)| FlowPole {
+            label: pole.label.clone(),
+            color_idx: idx,
+        })
+        .collect();
+    Some(ReadFlow {
+        poles,
+        margin_bars,
+        mentions,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2612,7 +3086,6 @@ struct ReadExplanation {
     raw_text: String,
     lines: Vec<String>,
     scroll_line: usize,
-    whole_doc: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2622,7 +3095,35 @@ struct ExplainPending {
     content_hash: String,
     model: String,
     lang: String,
-    whole_doc: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FlowPole {
+    label: String,
+    color_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FlowMention {
+    bead_id: usize,
+    char_start: usize,
+    char_len: usize,
+    doc_key: String,
+    pole_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ReadFlow {
+    poles: Vec<FlowPole>,
+    margin_bars: BTreeMap<usize, Vec<usize>>,
+    mentions: Vec<FlowMention>,
+}
+
+#[derive(Clone, Debug)]
+struct ReadJump {
+    read: ReadBuffer,
+    flow: Option<ReadFlow>,
+    mention_focus: Option<usize>,
 }
 
 enum ExplainMsg {
@@ -2656,6 +3157,11 @@ struct GridApp {
     read_width: usize,
     read_explanation: Option<ReadExplanation>,
     read_show_explained: bool,
+    read_flow: Option<ReadFlow>,
+    read_mention_focus: Option<usize>,
+    read_highlight_enabled: bool,
+    read_jumps: Vec<ReadJump>,
+    read_lens_groups: Option<frontier::LensPoles>,
     explain_pending: Option<ExplainPending>,
     explain_tx: mpsc::Sender<ExplainMsg>,
     explain_rx: mpsc::Receiver<ExplainMsg>,
@@ -2704,6 +3210,11 @@ impl GridApp {
             read_width: 0,
             read_explanation: None,
             read_show_explained: false,
+            read_flow: None,
+            read_mention_focus: None,
+            read_highlight_enabled: true,
+            read_jumps: Vec::new(),
+            read_lens_groups: None,
             explain_pending: None,
             explain_tx,
             explain_rx,
@@ -3510,9 +4021,192 @@ impl GridApp {
         self.cancel_explanation();
         self.read_explanation = None;
         self.read_show_explained = false;
+        self.read_flow = None;
+        self.read_mention_focus = None;
+        self.read_highlight_enabled = true;
+        self.read_jumps.clear();
+        self.read_lens_groups = None;
         self.read = Some(buffer);
         self.read_input = None;
         self.read_message = None;
+        self.read_width = read_wrap_width(self.view_w as usize);
+        self.view = ViewMode::Read;
+    }
+
+    fn resolve_read_lens_groups(&mut self, engine: &mut Engine) -> Option<frontier::LensPoles> {
+        if let Some(crystal) =
+            grid_lens_crystal(engine, &self.board, &self.cache, self.cursor, 0)
+        {
+            let poles = frontier::analyze_lens(engine.data(), &crystal);
+            if poles.multi_pole {
+                return Some(poles);
+            }
+        }
+        if engine.symbol("me").is_some() {
+            if let Ok(crystal) = engine.eval_lens_fast("me") {
+                let poles = frontier::analyze_lens(engine.data(), &crystal);
+                if poles.multi_pole {
+                    return Some(poles);
+                }
+            }
+        }
+        None
+    }
+
+    fn rebuild_read_flow(&mut self, engine: &Engine) {
+        let Some(read) = self.read.as_ref() else {
+            self.read_flow = None;
+            self.read_mention_focus = None;
+            return;
+        };
+        let Some(groups) = self.read_lens_groups.as_ref() else {
+            self.read_flow = None;
+            self.read_mention_focus = None;
+            return;
+        };
+        self.read_flow = build_read_flow(engine.data(), &groups.groups, read);
+        self.read_mention_focus = None;
+    }
+
+    fn read_flow_visible(&self) -> bool {
+        self.view == ViewMode::Read
+            && !self.read_show_explained
+            && self.read_highlight_enabled
+            && self.read_flow.is_some()
+    }
+
+    fn setup_read_flow(&mut self, engine: &mut Engine) {
+        if self.read.as_ref().map(|r| r.staged).unwrap_or(true) {
+            self.read_flow = None;
+            self.read_mention_focus = None;
+            self.read_lens_groups = None;
+            return;
+        }
+        self.read_lens_groups = self.resolve_read_lens_groups(engine);
+        self.rebuild_read_flow(engine);
+    }
+
+    fn scroll_to_mention(&mut self, mention_idx: usize) {
+        let Some(mention) = self
+            .read_flow
+            .as_ref()
+            .and_then(|flow| flow.mentions.get(mention_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let body_h = self.read_body_height();
+        let Some(read) = self.read.as_mut() else {
+            return;
+        };
+        let line_idx = read
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.bead_id == Some(mention.bead_id)
+                    && line
+                        .char_start
+                        .map(|start| start <= mention.char_start)
+                        .unwrap_or(false)
+            })
+            .map(|(idx, _)| idx)
+            .next_back()
+            .or_else(|| {
+                read.lines
+                    .iter()
+                    .position(|line| line.bead_id == Some(mention.bead_id))
+            })
+            .unwrap_or(0);
+        let max = read.max_scroll(body_h);
+        if line_idx < read.scroll_line {
+            read.scroll_line = line_idx.min(max);
+        } else if line_idx >= read.scroll_line.saturating_add(body_h) {
+            read.scroll_line = line_idx.saturating_sub(body_h / 2).min(max);
+        }
+        read.target_bead = mention.bead_id;
+        self.read_message = None;
+    }
+
+    fn focus_mention_step(&mut self, forward: bool) {
+        if self.read_show_explained || !self.read_highlight_enabled {
+            return;
+        }
+        let len = self
+            .read_flow
+            .as_ref()
+            .map(|flow| flow.mentions.len())
+            .unwrap_or(0);
+        if len == 0 {
+            return;
+        }
+        let next = match self.read_mention_focus {
+            Some(idx) if forward => (idx + 1) % len,
+            Some(idx) => (idx + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        self.read_mention_focus = Some(next);
+        self.scroll_to_mention(next);
+    }
+
+    fn jump_to_focused_mention(&mut self, engine: &Engine) -> crate::Result<()> {
+        if self.read_show_explained || !self.read_highlight_enabled {
+            return Ok(());
+        }
+        let Some(focus) = self.read_mention_focus else {
+            return Ok(());
+        };
+        let Some(mention) = self
+            .read_flow
+            .as_ref()
+            .and_then(|flow| flow.mentions.get(focus))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(doc) = engine.data().centroids.get(&mention.doc_key) else {
+            return Ok(());
+        };
+        let Some(&lead) = doc.bead_ids.first() else {
+            return Ok(());
+        };
+        let buffer = ReadBuffer::build(engine, &mention.doc_key, lead, self.view_w as usize)?;
+        let Some(previous_read) = self.read.clone() else {
+            return Ok(());
+        };
+        self.read_jumps.push(ReadJump {
+            read: previous_read,
+            flow: self.read_flow.clone(),
+            mention_focus: self.read_mention_focus,
+        });
+        self.cancel_explanation();
+        self.read_explanation = None;
+        self.read_show_explained = false;
+        self.read_input = None;
+        self.read_message = None;
+        self.read_width = read_wrap_width(self.view_w as usize);
+        self.read = Some(buffer);
+        self.view = ViewMode::Read;
+        self.rebuild_read_flow(engine);
+        Ok(())
+    }
+
+    fn jump_back_read(&mut self) {
+        if self.read_show_explained {
+            return;
+        }
+        let Some(snapshot) = self.read_jumps.pop() else {
+            return;
+        };
+        self.cancel_explanation();
+        self.read_explanation = None;
+        self.read_show_explained = false;
+        self.read_input = None;
+        self.read_message = None;
+        self.read = Some(snapshot.read);
+        self.read_flow = snapshot.flow;
+        self.read_mention_focus = snapshot.mention_focus;
         self.read_width = read_wrap_width(self.view_w as usize);
         self.view = ViewMode::Read;
     }
@@ -3555,12 +4249,13 @@ impl GridApp {
 
     fn enter_read(
         &mut self,
-        engine: &Engine,
+        engine: &mut Engine,
         doc_key: &str,
         bead_id: usize,
     ) -> crate::Result<()> {
         let buffer = ReadBuffer::build(engine, doc_key, bead_id, self.view_w as usize)?;
         self.enter_read_buffer(buffer);
+        self.setup_read_flow(engine);
         Ok(())
     }
 
@@ -3572,6 +4267,10 @@ impl GridApp {
         self.read_message = None;
         self.read_explanation = None;
         self.read_show_explained = false;
+        self.read_flow = None;
+        self.read_mention_focus = None;
+        self.read_jumps.clear();
+        self.read_lens_groups = None;
     }
 
     fn cancel_explanation(&mut self) {
@@ -3579,13 +4278,12 @@ impl GridApp {
         self.explain_generation = self.explain_generation.wrapping_add(1);
     }
 
-    fn install_explanation(&mut self, text: String, whole_doc: bool) {
+    fn install_explanation(&mut self, text: String) {
         let lines = wrap_explanation_text(&text, read_wrap_width(self.view_w as usize));
         self.read_explanation = Some(ReadExplanation {
             raw_text: text,
             lines,
             scroll_line: 0,
-            whole_doc,
         });
         self.read_show_explained = true;
         self.read_message = None;
@@ -3619,8 +4317,7 @@ impl GridApp {
                     &pending.content_hash,
                     &trimmed,
                 );
-                let whole_doc = pending.whole_doc;
-                self.install_explanation(trimmed, whole_doc);
+                self.install_explanation(trimmed);
             }
             Err(err) => {
                 self.read_message = Some(format!("! {}", err));
@@ -3642,52 +4339,30 @@ impl GridApp {
     fn request_explanation(
         &mut self,
         engine: &mut Engine,
-        whole_doc: bool,
         force_refresh: bool,
     ) -> crate::Result<()> {
         let Some(read) = self.read.as_ref() else {
             return Ok(());
         };
         let title = read.title.clone();
-        let active_bead = if whole_doc {
-            read.target_bead
-        } else {
-            read.lines
-                .iter()
-                .skip(read.scroll_line)
-                .find_map(|line| line.bead_id)
-                .unwrap_or(read.target_bead)
-        };
-        let whole_text = if whole_doc {
-            read.bead_order
-                .iter()
-                .filter_map(|id| read.bead_texts.get(id))
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| text.trim().to_string())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        } else {
-            read.bead_texts
-                .get(&active_bead)
-                .cloned()
-                .unwrap_or_default()
-        };
+        let whole_text = read
+            .bead_order
+            .iter()
+            .filter_map(|id| read.bead_texts.get(id))
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| text.trim().to_string())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         if whole_text.trim().is_empty() {
             self.read_message = Some("! no text to explain".to_string());
             return Ok(());
         }
-        let text = if whole_doc {
-            explain::limit_explanation_text(&whole_text, explain::EXPLAIN_MAX_DOC_CHARS)
-        } else {
-            whole_text
-        };
-        let content_hash = explain::content_hash(&text);
+        let text = explain::limit_explanation_text(&whole_text, explain::EXPLAIN_MAX_DOC_CHARS);
+        let content_hash = explain::cache_content_hash(&text);
         let scope_key = if read.staged {
             format!("staged:{}", content_hash)
-        } else if whole_doc {
-            format!("doc:{}", read.doc_key)
         } else {
-            format!("bead:{}", active_bead)
+            format!("doc:{}", read.doc_key)
         };
         let model = explain::explain_model();
         let language = explain::explain_language();
@@ -3703,7 +4378,7 @@ impl GridApp {
                 &content_hash,
             ) {
                 self.explain_pending = None;
-                self.install_explanation(cached, whole_doc);
+                self.install_explanation(cached);
                 return Ok(());
             }
         }
@@ -3728,7 +4403,6 @@ impl GridApp {
             content_hash,
             model,
             lang: lang_key,
-            whole_doc,
         };
         self.explain_pending = Some(pending);
         self.read_message = None;
@@ -3751,11 +4425,7 @@ impl GridApp {
         Ok(())
     }
 
-    fn handle_explain_toggle(
-        &mut self,
-        engine: &mut Engine,
-        whole_doc: bool,
-    ) -> crate::Result<()> {
+    fn handle_explain_toggle(&mut self, engine: &mut Engine) -> crate::Result<()> {
         if self.read_show_explained {
             self.read_show_explained = false;
             self.cancel_explanation();
@@ -3767,7 +4437,7 @@ impl GridApp {
             self.read_message = None;
             return Ok(());
         }
-        self.request_explanation(engine, whole_doc, false)
+        self.request_explanation(engine, false)
     }
 
     fn scroll_read(&mut self, delta: isize) {
@@ -3913,20 +4583,24 @@ impl GridApp {
             }
             KeyCode::Char('g') => self.read_scroll_to_edge(false),
             KeyCode::Char('G') => self.read_scroll_to_edge(true),
-            KeyCode::Char('s') => {
-                self.handle_explain_toggle(engine, false)?;
+            KeyCode::Char('h') => {
+                self.read_highlight_enabled = !self.read_highlight_enabled;
+                self.read_message = None;
             }
-            KeyCode::Char('S') => {
-                self.handle_explain_toggle(engine, true)?;
+            KeyCode::Char('n') => self.focus_mention_step(true),
+            KeyCode::Char('N') => self.focus_mention_step(false),
+            KeyCode::Enter => {
+                self.jump_to_focused_mention(engine)?;
+            }
+            KeyCode::Backspace => {
+                self.jump_back_read();
+            }
+            KeyCode::Char('s') => {
+                self.handle_explain_toggle(engine)?;
             }
             KeyCode::Char('r') => {
                 if self.read_show_explained {
-                    let whole_doc = self
-                        .read_explanation
-                        .as_ref()
-                        .map(|ex| ex.whole_doc)
-                        .unwrap_or(false);
-                    self.request_explanation(engine, whole_doc, true)?;
+                    self.request_explanation(engine, true)?;
                 }
             }
             KeyCode::Char(']') => {
@@ -5073,6 +5747,7 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         );
     }
 
+    let flow_active = app.read_flow_visible();
     let body_y = area.y + 1;
     let body_h = area.height.saturating_sub(2) as usize;
     let body_area = Rect {
@@ -5091,37 +5766,115 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         }
         frame.render_widget(Paragraph::new(lines), body_area);
     } else {
+        let flow = if flow_active {
+            app.read_flow.as_ref()
+        } else {
+            None
+        };
         let start = read.scroll_line;
-        for (row, (idx, line)) in read
-            .lines
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(body_h)
-            .enumerate()
-        {
-            let is_target_start = line
-                .bead_id
-                .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
-                .unwrap_or(false)
-                && line.bead_id == Some(read.target_bead);
-            if is_target_start && !line.text.is_empty() {
-                marker_row = Some(row as u16);
+        let mut margin_rows: Vec<(u16, Vec<usize>)> = Vec::new();
+        if let Some(flow) = flow {
+            let mut source_idx = start;
+            let mut rendered = 0usize;
+            while source_idx < read.lines.len() && rendered < body_h {
+                let line = &read.lines[source_idx];
+                let bead_bars = line
+                    .bead_id
+                    .and_then(|bead_id| flow.margin_bars.get(&bead_id));
+                let is_bead_start = line
+                    .bead_id
+                    .map(|id| read.bead_starts.get(&id) == Some(&source_idx))
+                    .unwrap_or(false);
+                if is_bead_start {
+                    if let Some(bars) = bead_bars {
+                        if !bars.is_empty() {
+                            lines.push(build_bead_label_line(flow, bars));
+                            margin_rows.push((rendered as u16, bars.clone()));
+                            rendered += 1;
+                            if rendered >= body_h {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if line.text.is_empty() {
+                    lines.push(TuiLine::from(""));
+                } else {
+                    lines.push(styled_read_line(
+                        &read_visible_line(&line.text, col_w as usize),
+                        line.char_start,
+                        line.bead_id,
+                        flow,
+                        app.read_mention_focus,
+                    ));
+                }
+                if let Some(bars) = bead_bars {
+                    if !bars.is_empty() {
+                        margin_rows.push((rendered as u16, bars.clone()));
+                    }
+                }
+                rendered += 1;
+                source_idx += 1;
             }
-            let text = read_visible_line(&line.text, col_w as usize);
-            lines.push(TuiLine::from(if line.text.is_empty() {
-                TuiLine::from("")
-            } else if is_target_start {
-                TuiLine::from(Span::styled(
-                    text,
-                    Style::default().add_modifier(Modifier::DIM),
-                ))
-            } else {
-                TuiLine::from(text)
-            }));
+        } else {
+            for (row, (idx, line)) in read
+                .lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(body_h)
+                .enumerate()
+            {
+                let is_target_start = line
+                    .bead_id
+                    .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
+                    .unwrap_or(false)
+                    && line.bead_id == Some(read.target_bead);
+                if is_target_start && !line.text.is_empty() {
+                    marker_row = Some(row as u16);
+                }
+                let text = read_visible_line(&line.text, col_w as usize);
+                lines.push(TuiLine::from(if line.text.is_empty() {
+                    TuiLine::from("")
+                } else if is_target_start {
+                    TuiLine::from(Span::styled(
+                        text,
+                        Style::default().add_modifier(Modifier::DIM),
+                    ))
+                } else {
+                    TuiLine::from(text)
+                }));
+            }
         }
         frame.render_widget(Paragraph::new(lines), body_area);
-        if let Some(row) = marker_row {
+        if let Some(flow) = flow {
+            for (row, bars) in margin_rows {
+                let width = bars.len() as u16;
+                if width == 0 || col_x < area.x + width + 1 {
+                    continue;
+                }
+                let spans: Vec<Span> = bars
+                    .iter()
+                    .map(|idx| {
+                        let color = flow
+                            .poles
+                            .get(*idx)
+                            .map(|p| read_pole_color(p.color_idx))
+                            .unwrap_or(Color::Reset);
+                        Span::styled("│", Style::default().fg(color))
+                    })
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(TuiLine::from(spans)),
+                    Rect {
+                        x: col_x - width - 1,
+                        y: body_y + row,
+                        width,
+                        height: 1,
+                    },
+                );
+            }
+        } else if let Some(row) = marker_row {
             let marker_x = col_x.saturating_sub(2);
             if marker_x >= area.x {
                 frame.render_widget(
@@ -5210,6 +5963,91 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             )),
             bottom_area,
         );
+    }
+}
+
+fn build_bead_label_line(flow: &ReadFlow, bars: &[usize]) -> TuiLine<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (pos, idx) in bars.iter().enumerate() {
+        if pos > 0 {
+            spans.push(Span::styled(
+                ", ",
+                Style::default().add_modifier(Modifier::DIM),
+            ));
+        }
+        let Some(pole) = flow.poles.get(*idx) else {
+            continue;
+        };
+        let color = read_pole_color(pole.color_idx);
+        let label = truncate_chars(&pole.label, 28);
+        spans.push(Span::styled(label, Style::default().fg(color)));
+    }
+    TuiLine::from(spans)
+}
+
+fn styled_read_line(
+    text: &str,
+    line_start: Option<usize>,
+    bead_id: Option<usize>,
+    flow: &ReadFlow,
+    focus: Option<usize>,
+) -> TuiLine<'static> {
+    if text.is_empty() {
+        return TuiLine::from("");
+    }
+    let (Some(bead_id), Some(start)) = (bead_id, line_start) else {
+        return TuiLine::from(text.to_string());
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let line_end = start + chars.len();
+    let mut hits: Vec<(usize, usize, usize, bool)> = Vec::new();
+    for (mi, mention) in flow.mentions.iter().enumerate() {
+        if mention.bead_id != bead_id {
+            continue;
+        }
+        let m_start = mention.char_start;
+        let m_end = m_start + mention.char_len;
+        let hit_start = m_start.max(start);
+        let hit_end = m_end.min(line_end);
+        if hit_start < hit_end {
+            hits.push((
+                hit_start - start,
+                hit_end - start,
+                mention.pole_idx,
+                focus == Some(mi),
+            ));
+        }
+    }
+    if hits.is_empty() {
+        return TuiLine::from(text.to_string());
+    }
+    hits.sort_by_key(|h| h.0);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor = 0usize;
+    for (s, e, pole_idx, focused) in hits {
+        if s < cursor {
+            continue;
+        }
+        if s > cursor {
+            spans.push(Span::raw(chars[cursor..s].iter().collect::<String>()));
+        }
+        let mut style = Style::default().fg(read_pole_color(pole_idx));
+        if focused {
+            style = style.add_modifier(Modifier::UNDERLINED | Modifier::BOLD);
+        }
+        spans.push(Span::styled(
+            chars[s..e].iter().collect::<String>(),
+            style,
+        ));
+        cursor = e;
+    }
+    if cursor < chars.len() {
+        spans.push(Span::raw(chars[cursor..].iter().collect::<String>()));
+    }
+    if spans.is_empty() {
+        TuiLine::from(text.to_string())
+    } else {
+        TuiLine::from(spans)
     }
 }
 
@@ -5626,6 +6464,7 @@ mod tests {
             lines: vec![ReadLine {
                 text: "hello".to_string(),
                 bead_id: Some(0),
+                char_start: Some(0),
             }],
             bead_order: vec![0],
             bead_starts: BTreeMap::from([(0, 0)]),
@@ -6186,8 +7025,10 @@ mod tests {
     fn explanation_read_buffer() -> ReadBuffer {
         let mut lines = Vec::new();
         for idx in 0..12 {
+            let text = format!("original line {}", idx);
             lines.push(ReadLine {
-                text: format!("original line {}", idx),
+                char_start: Some(idx * 20),
+                text,
                 bead_id: if idx < 6 { Some(0) } else { Some(1) },
             });
         }
@@ -6211,6 +7052,9 @@ mod tests {
     #[test]
     fn explain_prompt_rules_and_wrapping() {
         let prompt = explain::system_prompt(None);
+        assert!(prompt.contains("15-25%"));
+        assert!(prompt.contains("4-5x reduction"));
+        assert!(prompt.contains("sentence-by-sentence paraphrase"));
         assert!(prompt.contains("NEVER use bullet points"));
         assert!(prompt.contains("NEVER use meta-framing"));
         assert!(prompt.contains("NEVER invent external connections"));
@@ -6250,10 +7094,13 @@ mod tests {
         assert!(app.read_explanation.is_some());
         assert_eq!(calls.lock().unwrap().len(), 1);
         let (system, user) = calls.lock().unwrap()[0].clone();
+        assert!(system.contains("15-25%"));
         assert!(system.contains("NEVER use bullet points"));
         assert!(system.contains("NEVER use meta-framing"));
         assert!(system.contains("NEVER invent external connections"));
+        // s always explains the whole open document.
         assert!(user.contains("First bead source text"));
+        assert!(user.contains("Second bead source text"));
         assert_eq!(app.read.as_ref().unwrap().scroll_line, original_scroll);
 
         app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('j')))
@@ -6286,20 +7133,338 @@ mod tests {
             .raw_text
             .contains("call 2"));
 
-        // S explains the whole document (new scope, new cache row).
-        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('s')))
-            .unwrap();
-        assert!(!app.read_show_explained);
-        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('S')))
-            .unwrap();
-        assert!(app.read_show_explained);
-        assert!(app.read_explanation.as_ref().unwrap().whole_doc);
-        assert_eq!(calls.lock().unwrap().len(), 3);
-        let doc_user = calls.lock().unwrap()[2].1.clone();
-        assert!(doc_user.contains("First bead source text"));
-        assert!(doc_user.contains("Second bead source text"));
         assert_eq!(fs::read(&meta_path).unwrap(), meta_before);
         assert!(explain::cache_path(&dir).exists());
         assert!(explain::cache_path(&dir).metadata().unwrap().len() > 0);
+    }
+
+    fn flow_axis(i: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; 8];
+        v[i] = 1.0;
+        v
+    }
+
+    fn flow_mix(parts: &[(usize, f32)]) -> Vec<f32> {
+        let mut v = vec![0.0f32; 8];
+        for (i, w) in parts {
+            v[*i] += *w;
+        }
+        algebra::normalize(&v)
+    }
+
+    fn flow_push_doc(
+        items: &mut Vec<NewBead>,
+        doc_key: &str,
+        title: &str,
+        section: &str,
+        text: &str,
+        vector: Vec<f32>,
+    ) {
+        items.push(NewBead {
+            doc_key: doc_key.to_string(),
+            title: title.to_string(),
+            section: section.to_string(),
+            year: Some(2000),
+            source_url: format!("test://{}", doc_key),
+            snippet: text.chars().take(80).collect(),
+            full_text: text.to_string(),
+            model: "test".to_string(),
+            vector,
+        });
+    }
+
+    fn flow_push_pair(
+        items: &mut Vec<NewBead>,
+        doc_key: &str,
+        title: &str,
+        vector: Vec<f32>,
+        text: &str,
+    ) {
+        let neg: Vec<f32> = vector.iter().map(|x| -*x).collect();
+        flow_push_doc(items, doc_key, title, "Lead", text, vector);
+        flow_push_doc(
+            items,
+            &format!("neg_{}", doc_key),
+            &format!("Neg {}", title),
+            "Lead",
+            "negative calibration pair",
+            neg,
+        );
+    }
+
+    fn build_flow_fixture() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("flowcart");
+        let mut items = Vec::new();
+        let book0_text = format!(
+            "{} Concept Alpha appears beside Canon. Beta Ray is nearby. AI 12345 The Concept Alphabet is not a match.",
+            "filler ".repeat(120)
+        );
+        flow_push_doc(
+            &mut items,
+            "book",
+            "Book",
+            "Lead",
+            &book0_text,
+            flow_axis(0),
+        );
+        flow_push_doc(
+            &mut items,
+            "book",
+            "Book",
+            "Section 2",
+            "Beta Ray and Gamma share this double-rhyme bead.",
+            flow_mix(&[(1, 1.0), (2, 1.0)]),
+        );
+        flow_push_doc(
+            &mut items,
+            "book",
+            "Book",
+            "Section 3",
+            "Quiet delta block with AI and 12345 and The.",
+            flow_axis(7),
+        );
+        for vector in [
+            flow_axis(0),
+            flow_mix(&[(1, 1.0), (2, 1.0)]),
+            flow_axis(7),
+        ] {
+            let neg: Vec<f32> = vector.iter().map(|x| -*x).collect();
+            flow_push_doc(
+                &mut items,
+                "neg_book",
+                "Neg Book",
+                "Lead",
+                "negative calibration pair",
+                neg,
+            );
+        }
+        flow_push_pair(
+            &mut items,
+            "pole_alpha",
+            "Pole Alpha",
+            flow_axis(0),
+            "Pole Alpha document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "pole_beta",
+            "Pole Beta",
+            flow_axis(1),
+            "Pole Beta document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "pole_gamma",
+            "Pole Gamma",
+            flow_axis(2),
+            "Pole Gamma document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "concept_alpha",
+            "Concept Alpha",
+            flow_axis(0),
+            "Concept Alpha document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "beta_ray",
+            "Beta Ray",
+            flow_axis(1),
+            "Beta Ray document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "gamma_doc",
+            "Gamma",
+            flow_axis(2),
+            "Gamma document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "canon_music",
+            "Canon (music)",
+            flow_axis(0),
+            "Canon music document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "short_ai",
+            "AI",
+            flow_axis(0),
+            "AI document.",
+        );
+        flow_push_pair(
+            &mut items,
+            "numeric",
+            "12345",
+            flow_axis(0),
+            "numeric document.",
+        );
+        flow_push_pair(&mut items, "stop_the", "The", flow_axis(0), "the document.");
+        Cartridge::create(&dir, &items, &[]).unwrap();
+        (tmp, dir)
+    }
+
+    fn open_flow_fixture() -> (tempfile::TempDir, PathBuf, Engine, GridApp) {
+        let (tmp, dir) = build_flow_fixture();
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let source = Pos::new(0, 0);
+        let mut board = Board::new("flow");
+        board.put(
+            source,
+            Cell::source(r#"@"Pole Alpha" + @"Pole Beta" + @"Pole Gamma""#),
+        );
+        let mut app = GridApp::new(board, baseline);
+        app.cursor = source;
+        app.view_w = 100;
+        app.view_h = 20;
+        app.async_eval = false;
+        app.async_explain = false;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        let book_ids = engine.data().doc_bead_ids("book");
+        let buffer = ReadBuffer::build(&engine, "book", book_ids[0], 100).unwrap();
+        app.enter_read_buffer(buffer);
+        app.setup_read_flow(&mut engine);
+        (tmp, dir, engine, app)
+    }
+
+    #[test]
+    fn flow_selects_three_independent_poles_and_classifies_margin_bars() {
+        let (_tmp, _dir, engine, app) = open_flow_fixture();
+        let book_ids = engine.data().doc_bead_ids("book");
+        let flow = app.read_flow.as_ref().expect("flow should be active");
+        assert_eq!(flow.poles.len(), 3);
+        let labels: BTreeSet<&str> = flow.poles.iter().map(|p| p.label.as_str()).collect();
+        for expected in ["Pole Alpha", "Pole Beta", "Pole Gamma"] {
+            assert!(labels.contains(expected), "missing pole {expected}: {labels:?}");
+        }
+        let alpha_idx = flow
+            .poles
+            .iter()
+            .position(|p| p.label == "Pole Alpha")
+            .unwrap();
+        let beta_idx = flow
+            .poles
+            .iter()
+            .position(|p| p.label == "Pole Beta")
+            .unwrap();
+        let gamma_idx = flow
+            .poles
+            .iter()
+            .position(|p| p.label == "Pole Gamma")
+            .unwrap();
+        assert_eq!(
+            flow.margin_bars.get(&book_ids[0]).map(Vec::as_slice),
+            Some(&[alpha_idx][..])
+        );
+        let double = flow.margin_bars.get(&book_ids[1]).expect("double rhyme");
+        assert_eq!(double.len(), 2);
+        assert!(double.contains(&beta_idx));
+        assert!(double.contains(&gamma_idx));
+        assert!(
+            !flow.margin_bars.contains_key(&book_ids[2]),
+            "orthogonal bead should have blank delta margin"
+        );
+
+        let mention_docs: BTreeSet<&str> = flow
+            .mentions
+            .iter()
+            .map(|m| m.doc_key.as_str())
+            .collect();
+        for expected in ["concept_alpha", "canon_music", "beta_ray", "gamma_doc"] {
+            assert!(
+                mention_docs.contains(expected),
+                "missing mention doc {expected}: {mention_docs:?}"
+            );
+        }
+        for filtered in ["short_ai", "numeric", "stop_the", "book"] {
+            assert!(
+                !mention_docs.contains(filtered),
+                "noise title leaked into mentions: {filtered}"
+            );
+        }
+        assert_eq!(
+            flow.mentions
+                .iter()
+                .filter(|m| m.doc_key == "concept_alpha")
+                .count(),
+            1,
+            "word-boundary check should reject Concept Alphabet"
+        );
+        assert!(app.read_flow_visible());
+    }
+
+    #[test]
+    fn flow_focus_jump_back_h_toggle_and_explain_suppression() {
+        let (_tmp, _dir, mut engine, mut app) = open_flow_fixture();
+        app.view_h = 6;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let focus_before = app.read_mention_focus;
+        app.handle_read_key(&mut engine, key(KeyCode::Char('n')))
+            .unwrap();
+        assert!(app.read_mention_focus.is_some());
+        assert_ne!(app.read_mention_focus, focus_before);
+        assert!(
+            app.read.as_ref().unwrap().scroll_line > 0,
+            "n should auto-scroll to the mention in the long document"
+        );
+        let first = app.read_mention_focus.unwrap();
+        app.handle_read_key(&mut engine, key(KeyCode::Char('n')))
+            .unwrap();
+        assert_ne!(app.read_mention_focus, Some(first));
+        app.handle_read_key(&mut engine, key(KeyCode::Char('N')))
+            .unwrap();
+        assert_eq!(app.read_mention_focus, Some(first));
+
+        let target_idx = app
+            .read_flow
+            .as_ref()
+            .unwrap()
+            .mentions
+            .iter()
+            .position(|m| m.doc_key == "concept_alpha")
+            .unwrap();
+        let target = app.read_flow.as_ref().unwrap().mentions[target_idx].clone();
+        app.read_mention_focus = Some(target_idx);
+        app.scroll_to_mention(target_idx);
+        let previous_doc = app.read.as_ref().unwrap().doc_key.clone();
+        let previous_scroll = app.read.as_ref().unwrap().scroll_line;
+        let previous_focus = app.read_mention_focus;
+        app.handle_read_key(&mut engine, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().doc_key, target.doc_key);
+        assert_eq!(app.read_jumps.len(), 1);
+        app.handle_read_key(&mut engine, key(KeyCode::Backspace))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().doc_key, previous_doc);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, previous_scroll);
+        assert_eq!(app.read_mention_focus, previous_focus);
+        assert!(app.read_flow_visible());
+
+        app.handle_read_key(&mut engine, key(KeyCode::Char('h')))
+            .unwrap();
+        assert!(!app.read_highlight_enabled);
+        assert!(!app.read_flow_visible());
+        app.handle_read_key(&mut engine, key(KeyCode::Char('h')))
+            .unwrap();
+        assert!(app.read_flow_visible());
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        app.explain_client = Some(Arc::new(MockExplainClient {
+            calls: calls.clone(),
+        }));
+        app.handle_read_key(&mut engine, key(KeyCode::Char('s')))
+            .unwrap();
+        assert!(app.read_show_explained);
+        assert!(!app.read_flow_visible());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('s')))
+            .unwrap();
+        assert!(!app.read_show_explained);
+        assert!(app.read_flow_visible());
     }
 }

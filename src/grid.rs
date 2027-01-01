@@ -2028,7 +2028,7 @@ pub fn run_crawler_fetch_with_fetcher(
     let rejected = staging_dir.join("rejected.jsonl");
     let opts = CrawlOptions {
         out: out.clone(),
-        rejected_out: Some(rejected),
+        rejected_out: Some(rejected.clone()),
         cartridge: Some(cartridge_dir.to_path_buf()),
         depth,
         max_pages,
@@ -2041,16 +2041,117 @@ pub fn run_crawler_fetch_with_fetcher(
         steer,
         cache_dir: Some(cache_dir),
     };
-    let _summary = crawl::crawl_urls_with_fetcher(&[seed], &opts, fetcher, None)?;
+    let summary = crawl::crawl_urls_with_fetcher(&[seed], &opts, fetcher, None)?;
     let rows = crawl::parse_rejected_rows(&out).unwrap_or_default();
     let kept_chunks = rows.len();
     let docs = group_staged_docs(rows);
+    if docs.is_empty() {
+        let rejected_rows = crawl::parse_rejected_rows(&rejected).unwrap_or_default();
+        return Err(GlasError::msg(format_crawler_empty_error(
+            &summary,
+            &rejected_rows,
+        )));
+    }
     Ok(CrawlerFetchResult {
         staging_dir: staging_dir.to_path_buf(),
         kept_docs: docs.len(),
         kept_chunks,
         docs,
     })
+}
+
+fn format_crawler_empty_error(
+    summary: &crawl::CrawlSummary,
+    rejected_rows: &[serde_json::Value],
+) -> String {
+    if rejected_rows.is_empty() {
+        return format!(
+            "crawler: nothing staged (fetched {} page(s), rejected {})",
+            summary.pages_fetched, summary.rejected
+        );
+    }
+    let mut reasons: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for row in rejected_rows {
+        let reason = row
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let detail = row
+            .get("full_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let entry = reasons.entry(reason).or_insert((0, String::new()));
+        entry.0 += 1;
+        if entry.1.is_empty() && !detail.is_empty() {
+            entry.1 = detail;
+        }
+    }
+    let describe = |reason: &str, detail: &str| -> String {
+        let text = match reason {
+            "http_status_403" => "HTTP 403 (access blocked / bot protection)".to_string(),
+            "http_status_404" => "HTTP 404 (not found)".to_string(),
+            "fetch_error" => {
+                if detail.is_empty() {
+                    "fetch failed (network/HTTP error)".to_string()
+                } else {
+                    format!("fetch failed: {}", truncate_chars(detail, 120))
+                }
+            }
+            "existing_source_url" | "existing_doc_key" => {
+                "already in cartridge".to_string()
+            }
+            "too_short_or_js_stub" => "page too short / JS stub".to_string(),
+            "unsupported_content_type" => "unsupported content type".to_string(),
+            "scanned_or_unreadable_pdf" => "scanned or unreadable PDF".to_string(),
+            "filtered_url" => "URL filtered".to_string(),
+            "duplicate_in_batch" => "duplicate in batch".to_string(),
+            "jev_below_threshold" => "below Jev threshold".to_string(),
+            other if other.starts_with("http_status_") => {
+                format!("HTTP {}", &other["http_status_".len()..])
+            }
+            other => other.to_string(),
+        };
+        text
+    };
+    let mut items: Vec<(usize, usize, String)> = reasons
+        .iter()
+        .map(|(reason, (count, detail))| {
+            let priority = match reason.as_str() {
+                "http_status_403" => 0,
+                "fetch_error" => 1,
+                "http_status_404" => 2,
+                "existing_source_url" | "existing_doc_key" => 3,
+                _ => 10,
+            };
+            (priority, *count, describe(reason, detail))
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    let parts: Vec<String> = items
+        .into_iter()
+        .take(3)
+        .map(|(_, count, text)| {
+            if count > 1 {
+                format!("{} ×{}", text, count)
+            } else {
+                text
+            }
+        })
+        .collect();
+    format!("crawler: {}", parts.join(" · "))
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn eval_sink(
@@ -2279,6 +2380,7 @@ struct GridApp {
     active_stepper: Option<Pos>,
     baseline_symbols: SymbolStateExport,
     committed_sandbox: bool,
+    status_notice: Option<String>,
     view: ViewMode,
     read: Option<ReadBuffer>,
     read_input: Option<String>,
@@ -2316,6 +2418,7 @@ impl GridApp {
             active_stepper: None,
             baseline_symbols,
             committed_sandbox: false,
+            status_notice: None,
             view: ViewMode::Grid,
             read: None,
             read_input: None,
@@ -2895,8 +2998,10 @@ impl GridApp {
                 entry.staging_dir = Some(res.staging_dir);
                 entry.docs = res.docs;
                 entry.index = 0;
+                self.status_notice = None;
             }
             Err(e) => {
+                self.status_notice = Some(format!("! {}", e));
                 entry.status = CrawlerFetchStatus::Error(e);
             }
         }
@@ -3033,6 +3138,7 @@ impl GridApp {
         entry.staging_dir = Some(staging.clone());
         entry.docs.clear();
         entry.index = 0;
+        self.status_notice = None;
         self.invalidate_all(engine)?;
         let tx = self.crawler_tx.clone();
         std::thread::spawn(move || {
@@ -3873,6 +3979,7 @@ impl GridApp {
                         }
                         if self.view == ViewMode::Grid {
                             ui.message = None;
+                            self.status_notice = None;
                         }
                         self.handle_key(engine, &mut ui, key)?;
                     }
@@ -3891,6 +3998,11 @@ impl GridApp {
             if let Some(err) = &ev.error {
                 return format!("! {}", err);
             }
+        }
+        if let Some(notice) = &self.status_notice {
+            return notice.clone();
+        }
+        if let Some(ev) = self.cache.get(&self.cursor) {
             if !ev.compiled.is_empty() {
                 let mut out = ev.compiled.clone();
                 if !ev.top_title.is_empty() {
@@ -4834,6 +4946,67 @@ mod tests {
         let after_keep = app.cache.get(&sink).unwrap();
         assert!(after_keep.staged.is_none());
         assert!(after_keep.top_bead.is_some());
+    }
+
+    #[test]
+    fn crawler_empty_result_reports_http_403_in_cell_and_status_bar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 1);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+
+        let url = "https://example.com/blocked";
+        let source = Pos::new(0, 0);
+        let crawler = Pos::new(1, 0);
+        let mut board = Board::new("blocked");
+        board.put(source, Cell::source(format!("\"{}\"", url)));
+        board.put(crawler, Cell::crawler());
+        let mut app = GridApp::new(board, baseline);
+        app.reset_eval_state(&mut engine, true).unwrap();
+
+        let fetcher = MockPageFetcher {
+            pages: HashMap::from([(
+                url.to_string(),
+                crawl::FetchedPage {
+                    status: 403,
+                    content_type: "text/html".to_string(),
+                    final_url: url.to_string(),
+                    body: "<html><body>Forbidden</body></html>".to_string(),
+                    body_bytes: None,
+                    extra_anchors: Vec::new(),
+                    page_title: None,
+                },
+            )]),
+        };
+        let staging = tmp.path().join("stage-403");
+        let err = run_crawler_fetch_with_fetcher(url, None, &dir, &staging, 1, 2, &fetcher)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("HTTP 403"),
+            "expected clear HTTP 403 reason, got: {}",
+            err
+        );
+        app.apply_crawler_result(&mut engine, crawler, Err(err));
+        let rt = app.board.crawler_runtime.get(&crawler).unwrap();
+        assert!(
+            matches!(&rt.status, CrawlerFetchStatus::Error(e) if e.contains("HTTP 403")),
+            "crawler status should retain error: {:?}",
+            rt.status
+        );
+        let ev = app.cache.get(&crawler).unwrap();
+        assert!(
+            ev.error.as_deref().unwrap_or("").contains("HTTP 403"),
+            "crawler cell should show ! error, got: {:?}",
+            ev.error
+        );
+        app.cursor = source;
+        assert!(
+            app.status_line().contains("HTTP 403"),
+            "status bar must show crawler error away from cell: {}",
+            app.status_line()
+        );
     }
 
     #[test]

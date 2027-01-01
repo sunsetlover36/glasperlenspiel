@@ -3302,9 +3302,148 @@ impl CrawlerSettings {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DocCompletion {
+    start: usize,
+    matches: Vec<String>,
+    selected: Option<usize>,
+}
+
+const MAX_DOC_COMPLETIONS: usize = 6;
+
+fn active_doc_quote(input: &str) -> Option<(usize, String)> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote = false;
+    let mut quote_start: Option<usize> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            if in_quote {
+                in_quote = false;
+                quote_start = None;
+            } else {
+                in_quote = true;
+                quote_start = if i > 0 && bytes[i - 1] == b'@' {
+                    Some(i - 1)
+                } else {
+                    None
+                };
+            }
+        }
+        i += 1;
+    }
+    if in_quote {
+        let start = quote_start?;
+        let prefix = input.get(start + 2..).unwrap_or("").to_string();
+        Some((start, prefix))
+    } else {
+        None
+    }
+}
+
+fn doc_title_matches(engine: &Engine, prefix: &str) -> Vec<String> {
+    if prefix.trim().is_empty() {
+        return Vec::new();
+    }
+    let needle = prefix.to_lowercase();
+    let data = engine.data();
+    let mut titles: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for doc_key in &data.centroid_order {
+        let Some(doc) = data.centroids.get(doc_key) else {
+            continue;
+        };
+        let Some(&lead) = doc.bead_ids.first() else {
+            continue;
+        };
+        let Some(bead) = data.beads.get(lead) else {
+            continue;
+        };
+        let title = clean_title_ws(&bead.title);
+        if title.is_empty() {
+            continue;
+        }
+        let key = title.to_lowercase();
+        if seen.insert(key) {
+            titles.push(title);
+        }
+    }
+    let mut ranked: Vec<(u8, String, String)> = Vec::new();
+    for title in titles {
+        let lower = title.to_lowercase();
+        let rank = if lower.starts_with(&needle) {
+            0
+        } else if lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| !word.is_empty() && word.starts_with(&needle))
+        {
+            1
+        } else if lower.contains(&needle) {
+            2
+        } else {
+            continue;
+        };
+        ranked.push((rank, lower, title));
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked
+        .into_iter()
+        .take(MAX_DOC_COMPLETIONS)
+        .map(|(_, _, title)| title)
+        .collect()
+}
+
+fn refresh_grid_doc_completion(engine: &Engine, ui: &mut GridUi) {
+    ui.doc_completion = active_doc_quote(&ui.input).and_then(|(start, prefix)| {
+        let matches = doc_title_matches(engine, &prefix);
+        if matches.is_empty() {
+            None
+        } else {
+            Some(DocCompletion {
+                start,
+                matches,
+                selected: None,
+            })
+        }
+    });
+}
+
+fn cycle_grid_doc_completion(engine: &Engine, ui: &mut GridUi, dir: i32) {
+    if ui.doc_completion.is_none() {
+        refresh_grid_doc_completion(engine, ui);
+    }
+    let Some(completion) = ui.doc_completion.as_mut() else {
+        return;
+    };
+    if completion.matches.is_empty() {
+        return;
+    }
+    let len = completion.matches.len() as i32;
+    let next = match completion.selected {
+        None if dir >= 0 => 0usize,
+        None => (len - 1) as usize,
+        Some(idx) => (idx as i32 + dir).rem_euclid(len) as usize,
+    };
+    let title = completion.matches[next].clone();
+    let escaped = title.replace('"', "\\\"");
+    let replacement = format!("@\"{}\"", escaped);
+    ui.input.truncate(completion.start);
+    ui.input.push_str(&replacement);
+    completion.selected = Some(next);
+}
+
 struct GridUi {
     mode: GridMode,
     input: String,
+    doc_completion: Option<DocCompletion>,
     accum_mode: Option<ValveMode>,
     picker: Option<GridPicker>,
     inspect: Option<GridInspect>,
@@ -3319,6 +3458,7 @@ impl Default for GridUi {
         Self {
             mode: GridMode::Normal,
             input: String::new(),
+            doc_completion: None,
             accum_mode: None,
             picker: None,
             inspect: None,
@@ -5550,6 +5690,7 @@ impl GridApp {
             }
             KeyCode::Char(':') => {
                 ui.input.clear();
+                ui.doc_completion = None;
                 ui.accum_mode = None;
                 ui.mode = GridMode::Input;
             }
@@ -5698,14 +5839,31 @@ impl GridApp {
                 KeyCode::Esc => {
                     ui.mode = GridMode::Normal;
                     ui.input.clear();
+                    ui.doc_completion = None;
                     ui.accum_mode = None;
                 }
                 KeyCode::Backspace => {
                     ui.input.pop();
+                    refresh_grid_doc_completion(engine, ui);
                 }
-                KeyCode::Char(c) => ui.input.push(c),
+                KeyCode::Char(c) => {
+                    ui.input.push(c);
+                    refresh_grid_doc_completion(engine, ui);
+                }
+                KeyCode::Tab => {
+                    let dir = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        -1
+                    } else {
+                        1
+                    };
+                    cycle_grid_doc_completion(engine, ui, dir);
+                }
+                KeyCode::BackTab => {
+                    cycle_grid_doc_completion(engine, ui, -1);
+                }
                 KeyCode::Enter => {
                     let line = std::mem::take(&mut ui.input);
+                    ui.doc_completion = None;
                     ui.mode = GridMode::Normal;
                     if let Some(mode) = ui.accum_mode.take() {
                         let bead = self.cache.get(&self.cursor).and_then(|e| e.top_bead);
@@ -5882,6 +6040,51 @@ fn wire_glyph(board: &Board, pos: Pos) -> &'static str {
         0 => "┼",
         _ => "┼",
     }
+}
+
+fn draw_doc_completion_strip(frame: &mut Frame<'_>, area: Rect, completion: &DocCompletion) {
+    if area.height < 2 || completion.matches.is_empty() {
+        return;
+    }
+    let strip_area = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(2),
+        width: area.width,
+        height: 1,
+    };
+    let total = completion.matches.len();
+    let window_len = total.min(5);
+    let start_idx = match completion.selected {
+        Some(idx) if idx + 1 > window_len => idx + 1 - window_len,
+        _ => 0,
+    };
+    let visible_len = (total - start_idx).min(window_len).max(1);
+    let per_title = ((area.width as usize).saturating_sub(6) / visible_len)
+        .saturating_sub(4)
+        .clamp(10, 32);
+    let mut spans: Vec<Span> = Vec::new();
+    for (pos, idx) in (start_idx..start_idx + visible_len).enumerate() {
+        if pos > 0 {
+            spans.push(Span::styled(
+                "  ·  ",
+                Style::default().add_modifier(Modifier::DIM),
+            ));
+        }
+        let title = truncate_with_ellipsis(&completion.matches[idx], per_title);
+        let selected = completion.selected == Some(idx);
+        let text = if selected {
+            format!("▸ {}", title)
+        } else {
+            title
+        };
+        let style = if selected {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        };
+        spans.push(Span::styled(text, style));
+    }
+    frame.render_widget(Paragraph::new(TuiLine::from(spans)), strip_area);
 }
 
 fn draw_grid(
@@ -6081,6 +6284,11 @@ fn draw_grid(
         Paragraph::new(Span::styled(status_text, status_style)),
         status_area,
     );
+    if ui.mode == GridMode::Input {
+        if let Some(completion) = &ui.doc_completion {
+            draw_doc_completion_strip(frame, area, completion);
+        }
+    }
 
     match ui.mode {
         GridMode::Picker => {
@@ -6837,6 +7045,49 @@ mod tests {
             }
         }
         out
+    }
+
+    fn autocomplete_cartridge(path: &Path) -> PathBuf {
+        let dir = path.join("autocart");
+        let dim = ingest::LOCAL_DIM;
+        let titles = [
+            "War in the Age of Intelligent Machines",
+            "War of the Worlds",
+            "The Art of War",
+            "Total War",
+            "Borges and I",
+            "Jorge Luis Borges",
+            "The Total Library",
+        ];
+        let mut items = Vec::new();
+        for (i, title) in titles.iter().enumerate() {
+            let mut vector = vec![0.0f32; dim];
+            vector[i % dim] = 1.0;
+            items.push(NewBead {
+                doc_key: format!("doc_{}", i),
+                title: (*title).to_string(),
+                section: "Lead".to_string(),
+                year: Some(2000 + i as i32),
+                source_url: format!("https://example.com/doc/{}", i),
+                snippet: format!("{} snippet", title),
+                full_text: format!("{} full text for autocomplete tests.", title),
+                model: format!("local-hash-{}", dim),
+                vector,
+            });
+        }
+        Cartridge::create(&dir, &items, &[]).unwrap();
+        dir
+    }
+
+    fn type_grid_input(app: &mut GridApp, engine: &mut Engine, ui: &mut GridUi, text: &str) {
+        for ch in text.chars() {
+            app.handle_key(
+                engine,
+                ui,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            )
+            .unwrap();
+        }
     }
 
     fn tiny_cartridge(path: &Path, count: usize) -> PathBuf {
@@ -8259,6 +8510,134 @@ mod tests {
             .read_message
             .as_ref()
             .is_some_and(|m| m.contains("yanked 1 bead")));
+    }
+
+    #[test]
+    fn grid_input_doc_title_completion_ranks_and_cycles_with_tab_and_backtab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = autocomplete_cartridge(tmp.path());
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        let mut app = GridApp::new(Board::new("autocomplete"), baseline);
+        let mut ui = GridUi::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char(':')))
+            .unwrap();
+        type_grid_input(&mut app, &mut engine, &mut ui, "@\"war");
+        assert_eq!(ui.mode, GridMode::Input);
+        let completion = ui
+            .doc_completion
+            .as_ref()
+            .expect("unclosed @\"war must suggest document titles");
+        assert_eq!(
+            completion.matches,
+            vec![
+                "War in the Age of Intelligent Machines".to_string(),
+                "War of the Worlds".to_string(),
+                "The Art of War".to_string(),
+                "Total War".to_string(),
+            ]
+        );
+
+        // Suggestion strip is shown quietly above the prompt.
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_grid(frame, &app, &ui, &engine))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut screen = String::new();
+        for y in 0..24 {
+            for x in 0..120 {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    screen.push_str(cell.symbol());
+                }
+            }
+        }
+        assert!(
+            screen.contains("War in the Age"),
+            "completion strip missing top suggestion: {screen:?}"
+        );
+
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"War in the Age of Intelligent Machines\"");
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"War of the Worlds\"");
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"The Art of War\"");
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"Total War\"");
+        // Forward wraps.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"War in the Age of Intelligent Machines\"");
+        // BackTab steps backward and wraps.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::BackTab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"Total War\"");
+        app.handle_key(
+            &mut engine,
+            &mut ui,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+        )
+        .unwrap();
+        assert_eq!(ui.input, "@\"The Art of War\"");
+
+        // Any normal character resets the cycle and refreshes from the new input.
+        type_grid_input(&mut app, &mut engine, &mut ui, " + @\"bor");
+        let completion = ui.doc_completion.as_ref().unwrap();
+        assert_eq!(
+            completion.matches,
+            vec![
+                "Borges and I".to_string(),
+                "Jorge Luis Borges".to_string(),
+            ]
+        );
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"The Art of War\" + @\"Borges and I\"");
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"The Art of War\" + @\"Jorge Luis Borges\"");
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::BackTab))
+            .unwrap();
+        assert_eq!(ui.input, "@\"The Art of War\" + @\"Borges and I\"");
+    }
+
+    #[test]
+    fn grid_input_completion_works_inside_expression_and_ignores_plain_quotes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = autocomplete_cartridge(tmp.path());
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        let mut app = GridApp::new(Board::new("autocomplete"), baseline);
+        let mut ui = GridUi::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char(':')))
+            .unwrap();
+        type_grid_input(&mut app, &mut engine, &mut ui, "me + @\"bor");
+        assert!(ui.doc_completion.is_some());
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "me + @\"Borges and I\"");
+
+        ui.input.clear();
+        ui.doc_completion = None;
+        type_grid_input(&mut app, &mut engine, &mut ui, "\"war");
+        assert!(
+            ui.doc_completion.is_none(),
+            "plain string literal without @ must not trigger document autocomplete"
+        );
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Tab))
+            .unwrap();
+        assert_eq!(ui.input, "\"war");
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::BackTab))
+            .unwrap();
+        assert_eq!(ui.input, "\"war");
     }
 
     #[test]

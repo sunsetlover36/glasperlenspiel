@@ -4483,43 +4483,16 @@ impl GridApp {
     }
 
     fn sync_read_legend(&mut self) {
-        let should_insert = self.should_use_flow_gutter();
-        let width = if self.read_width > 0 {
-            self.read_width
-        } else {
-            read_wrap_width(self.view_w as usize)
-        };
-        let legend_lines = if should_insert {
-            self.read_flow
-                .as_ref()
-                .map(|flow| flow_legend_plain_lines(flow, width))
-        } else {
-            None
-        };
-        let Some(read) = self.read.as_mut() else {
-            return;
-        };
-        let old_legend = read.legend_count;
-        let content_scroll = if old_legend > 0 {
-            read.scroll_line.saturating_sub(old_legend)
-        } else {
-            read.scroll_line
-        };
-        read.remove_legend_at_top();
-        if let Some(lines) = legend_lines {
-            read.insert_legend_at_top(&lines);
-        }
-        let new_legend = read.legend_count;
-        read.scroll_line = if new_legend > 0 {
-            if content_scroll == 0 {
-                0
-            } else {
-                content_scroll + new_legend
+        // The pole legend is pinned under the title during rendering, so it
+        // never lives inside the scrollable ReadBuffer lines.
+        if let Some(read) = self.read.as_mut() {
+            if read.legend_count > 0 {
+                let old_legend = read.legend_count;
+                read.remove_legend_at_top();
+                read.scroll_line = read.scroll_line.saturating_sub(old_legend);
             }
-        } else {
-            content_scroll
-        };
-        read.scroll_line = read.scroll_line.min(read.lines.len().saturating_sub(1));
+            read.scroll_line = read.scroll_line.min(read.lines.len().saturating_sub(1));
+        }
     }
 
     fn read_flow_visible(&self) -> bool {
@@ -5032,8 +5005,21 @@ impl GridApp {
         Ok(true)
     }
 
+    fn pinned_legend_height(&self) -> usize {
+        if !self.read_flow_visible() || self.view_w < READ_MIN_FLOW_WIDTH {
+            return 0;
+        }
+        let width = flow_text_width(self.view_w, self.flow_bar_width()) as usize;
+        self.read_flow
+            .as_ref()
+            .map(|flow| flow_legend_plain_lines(flow, width).len())
+            .unwrap_or(0)
+    }
+
     fn read_body_height(&self) -> usize {
-        (self.view_h as usize).saturating_sub(2).max(1)
+        (self.view_h as usize)
+            .saturating_sub(2 + self.pinned_legend_height())
+            .max(1)
     }
 
     fn handle_read_key(&mut self, engine: &mut Engine, key: KeyEvent) -> crate::Result<()> {
@@ -6398,8 +6384,29 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
     }
 
     let flow_active = use_gutter;
-    let body_y = area.y + 1;
-    let body_h = area.height.saturating_sub(2) as usize;
+    let flow = if flow_active && !explained {
+        app.read_flow.as_ref()
+    } else {
+        None
+    };
+    let pinned_legend = flow
+        .map(|f| flow_legend_tui_lines(f, col_w as usize))
+        .unwrap_or_default();
+    let legend_h = pinned_legend.len() as u16;
+    if legend_h > 0 {
+        let legend_y = area.y + 1;
+        let legend_area = Rect {
+            x: col_x,
+            y: legend_y,
+            width: col_w,
+            height: legend_h,
+        };
+        frame.render_widget(Paragraph::new(pinned_legend), legend_area);
+    }
+    let body_y = (area.y + 1 + legend_h).min(area.y + area.height.saturating_sub(1));
+    let body_h = area
+        .height
+        .saturating_sub(2 + legend_h) as usize;
     let body_area = Rect {
         x: col_x,
         y: body_y,
@@ -6416,12 +6423,6 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         }
         frame.render_widget(Paragraph::new(lines), body_area);
     } else {
-        let flow = if flow_active {
-            app.read_flow.as_ref()
-        } else {
-            None
-        };
-        let legend_rows = flow.map(|f| flow_legend_tui_lines(f, col_w as usize));
         let start = read.scroll_line;
         let mut margin_rows: Vec<(u16, Vec<usize>)> = Vec::new();
         let mut gutter_labels: Vec<(u16, String, Color, u16)> = Vec::new();
@@ -6434,15 +6435,6 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             .take(body_h)
             .enumerate()
         {
-            if idx < read.legend_count {
-                let rendered = legend_rows
-                    .as_ref()
-                    .and_then(|rows| rows.get(idx))
-                    .cloned()
-                    .unwrap_or_else(|| TuiLine::from(""));
-                lines.push(rendered);
-                continue;
-            }
             let marked_start = line
                 .bead_id
                 .map(|id| {
@@ -8191,7 +8183,9 @@ mod tests {
                 .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol().to_string()))
                 .collect()
         };
-        let body_y = 1u16;
+        // Row 0 title, rows 1..=legend pinned, then body starts below.
+        let legend_plain = flow_legend_plain_lines(flow, layout.text_w as usize);
+        let body_y = 1u16 + legend_plain.len() as u16;
         let first_row = row_text(body_y);
         let second_row = row_text(body_y + 1);
         let gutter_end = layout.text_x;
@@ -8231,9 +8225,19 @@ mod tests {
         app.view_h = 24;
         app.reflow_read_if_needed(&engine);
         app.read.as_mut().unwrap().scroll_line = 0;
+        assert_eq!(
+            app.read.as_ref().unwrap().legend_count,
+            0,
+            "pinned legend must not live inside scrollable buffer lines"
+        );
         assert!(
-            app.read.as_ref().unwrap().legend_count > 0,
-            "flow legend must be inserted above bead 1"
+            !app.read
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.text.contains('●')),
+            "scrollable lines must not contain the legend"
         );
         let flow = app.read_flow.as_ref().unwrap();
         let narrow_lines = flow_legend_plain_lines(flow, 20);
@@ -8291,7 +8295,11 @@ mod tests {
 
         app.handle_read_key(&mut engine, key(KeyCode::Char('h')))
             .unwrap();
-        assert!(app.read.as_ref().unwrap().legend_count > 0);
+        let reappeared_legend = draw_and_row(&app, &engine, 1, &mut terminal);
+        assert!(
+            reappeared_legend.contains("● Pole Alpha"),
+            "legend must reappear when h is turned back on: {reappeared_legend:?}"
+        );
         let calls = Arc::new(Mutex::new(Vec::new()));
         app.explain_client = Some(Arc::new(MockExplainClient {
             calls: calls.clone(),
@@ -8311,6 +8319,22 @@ mod tests {
         assert!(
             restored_row.contains("● Pole Alpha"),
             "legend must return when leaving Explained view: {restored_row:?}"
+        );
+
+        // Pinning: after scrolling deep into the document the title and
+        // legend stay fixed at the top while body rows move.
+        app.read.as_mut().unwrap().scroll_line =
+            app.read.as_ref().unwrap().max_scroll(app.read_body_height());
+        let scrolled_legend_row = draw_and_row(&app, &engine, 1, &mut terminal);
+        assert!(
+            scrolled_legend_row.contains("● Pole Alpha")
+                && scrolled_legend_row.contains("● Pole Delta"),
+            "legend must remain pinned after scrolling: {scrolled_legend_row:?}"
+        );
+        let scrolled_body_row = draw_and_row(&app, &engine, 3, &mut terminal);
+        assert!(
+            !scrolled_body_row.contains('●'),
+            "body at row 3 must contain document text, not the legend: {scrolled_body_row:?}"
         );
     }
 

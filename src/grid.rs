@@ -102,8 +102,88 @@ pub struct ReadBuffer {
     pub staged: bool,
 }
 
+pub const READ_GUTTER_WIDTH: u16 = 18;
+pub const READ_MIN_FLOW_WIDTH: u16 = 96;
+pub const READ_MAX_TEXT_WIDTH: usize = 78;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadColumnLayout {
+    text_x: u16,
+    text_w: u16,
+    gutter_x: u16,
+    gutter_w: u16,
+    bar_x: u16,
+    bar_w: u16,
+}
+
 pub fn read_wrap_width(terminal_width: usize) -> usize {
     terminal_width.saturating_sub(6).min(78).max(20)
+}
+
+fn flow_text_width(terminal_width: u16, bar_w: u16) -> u16 {
+    terminal_width
+        .saturating_sub(READ_GUTTER_WIDTH + bar_w + 1)
+        .min(READ_MAX_TEXT_WIDTH as u16)
+        .max(20)
+}
+
+fn truncate_with_ellipsis(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+fn gutter_label_placement(
+    layout: ReadColumnLayout,
+    label: &str,
+) -> Option<(u16, u16, String)> {
+    if layout.gutter_w < 2 || layout.gutter_x >= layout.bar_x {
+        return None;
+    }
+    // Keep one quiet space between the right-aligned label and the bar.
+    let max_chars = layout.gutter_w.saturating_sub(1) as usize;
+    let text = truncate_with_ellipsis(label, max_chars);
+    let len = text.chars().count() as u16;
+    if len == 0 || len > max_chars as u16 {
+        return None;
+    }
+    let x = layout.gutter_x + max_chars as u16 - len;
+    Some((x, len, text))
+}
+
+fn read_column_layout(area: Rect, use_gutter: bool, bar_w: u16) -> ReadColumnLayout {
+    if use_gutter && area.width >= READ_MIN_FLOW_WIDTH {
+        let gutter_w = READ_GUTTER_WIDTH;
+        let bar_w = bar_w.clamp(1, 2);
+        let text_w = flow_text_width(area.width, bar_w);
+        let block_w = gutter_w + bar_w + 1 + text_w;
+        let block_x = area.x + area.width.saturating_sub(block_w) / 2;
+        ReadColumnLayout {
+            text_x: block_x + gutter_w + bar_w + 1,
+            text_w,
+            gutter_x: block_x,
+            gutter_w,
+            bar_x: block_x + gutter_w,
+            bar_w,
+        }
+    } else {
+        let text_w = read_wrap_width(area.width as usize) as u16;
+        let text_x = area.x + area.width.saturating_sub(text_w) / 2;
+        ReadColumnLayout {
+            text_x,
+            text_w,
+            gutter_x: text_x,
+            gutter_w: 0,
+            bar_x: text_x,
+            bar_w: 0,
+        }
+    }
 }
 
 pub fn wrap_read_paragraph(paragraph: &str, width: usize) -> Vec<String> {
@@ -158,6 +238,20 @@ impl ReadBuffer {
         initial_bead: usize,
         terminal_width: usize,
     ) -> crate::Result<Self> {
+        Self::build_wrapped(
+            engine,
+            doc_key,
+            initial_bead,
+            read_wrap_width(terminal_width),
+        )
+    }
+
+    pub fn build_wrapped(
+        engine: &Engine,
+        doc_key: &str,
+        initial_bead: usize,
+        width: usize,
+    ) -> crate::Result<Self> {
         let data = engine.data();
         let ids = data.doc_bead_ids(doc_key);
         if ids.is_empty() {
@@ -169,7 +263,6 @@ impl ReadBuffer {
         let first = data.bead(ids[0]);
         let title = first.title.clone();
         let year = first.year;
-        let width = read_wrap_width(terminal_width);
         let mut lines: Vec<ReadLine> = Vec::new();
         let mut bead_starts = BTreeMap::new();
         let mut bead_texts = BTreeMap::new();
@@ -380,9 +473,9 @@ struct SelectedFlowPole {
 
 fn read_pole_color(idx: usize) -> Color {
     match idx {
-        0 => Color::Yellow,
-        1 => Color::Cyan,
-        _ => Color::Magenta,
+        0 => Color::LightRed,
+        1 => Color::Magenta,
+        _ => Color::Green,
     }
 }
 
@@ -4075,6 +4168,36 @@ impl GridApp {
             && self.read_flow.is_some()
     }
 
+    fn flow_bar_width(&self) -> u16 {
+        self.read_flow
+            .as_ref()
+            .map(|flow| {
+                flow.margin_bars
+                    .values()
+                    .map(|bars| bars.len())
+                    .max()
+                    .unwrap_or(1)
+                    .clamp(1, 2) as u16
+            })
+            .unwrap_or(2)
+    }
+
+    fn should_use_flow_gutter(&self) -> bool {
+        self.view == ViewMode::Read
+            && self.view_w >= READ_MIN_FLOW_WIDTH
+            && self.read_highlight_enabled
+            && self.read_flow.is_some()
+            && !self.read.as_ref().map(|r| r.staged).unwrap_or(true)
+    }
+
+    fn desired_read_wrap_width(&self) -> usize {
+        if self.should_use_flow_gutter() {
+            flow_text_width(self.view_w, self.flow_bar_width()) as usize
+        } else {
+            read_wrap_width(self.view_w as usize)
+        }
+    }
+
     fn setup_read_flow(&mut self, engine: &mut Engine) {
         if self.read.as_ref().map(|r| r.staged).unwrap_or(true) {
             self.read_flow = None;
@@ -4084,6 +4207,7 @@ impl GridApp {
         }
         self.read_lens_groups = self.resolve_read_lens_groups(engine);
         self.rebuild_read_flow(engine);
+        self.reflow_read_if_needed(engine);
     }
 
     fn scroll_to_mention(&mut self, mention_idx: usize) {
@@ -4171,7 +4295,12 @@ impl GridApp {
         let Some(&lead) = doc.bead_ids.first() else {
             return Ok(());
         };
-        let buffer = ReadBuffer::build(engine, &mention.doc_key, lead, self.view_w as usize)?;
+        let buffer = ReadBuffer::build_wrapped(
+            engine,
+            &mention.doc_key,
+            lead,
+            self.desired_read_wrap_width(),
+        )?;
         let Some(previous_read) = self.read.clone() else {
             return Ok(());
         };
@@ -4188,7 +4317,9 @@ impl GridApp {
         self.read_width = read_wrap_width(self.view_w as usize);
         self.read = Some(buffer);
         self.view = ViewMode::Read;
+        self.read_width = self.desired_read_wrap_width();
         self.rebuild_read_flow(engine);
+        self.reflow_read_if_needed(engine);
         Ok(())
     }
 
@@ -4207,7 +4338,7 @@ impl GridApp {
         self.read = Some(snapshot.read);
         self.read_flow = snapshot.flow;
         self.read_mention_focus = snapshot.mention_focus;
-        self.read_width = read_wrap_width(self.view_w as usize);
+        self.read_width = self.desired_read_wrap_width();
         self.view = ViewMode::Read;
     }
 
@@ -4215,14 +4346,15 @@ impl GridApp {
         if self.view != ViewMode::Read {
             return;
         }
-        let wrap = read_wrap_width(self.view_w as usize);
-        if wrap == self.read_width {
-            return;
-        }
+        let wrap = self.desired_read_wrap_width();
+        let explain_wrap = read_wrap_width(self.view_w as usize);
         let body_h = self.read_body_height();
         if let Some(ex) = self.read_explanation.as_mut() {
-            ex.lines = wrap_explanation_text(&ex.raw_text, wrap);
+            ex.lines = wrap_explanation_text(&ex.raw_text, explain_wrap);
             ex.scroll_line = ex.scroll_line.min(ex.lines.len().saturating_sub(body_h));
+        }
+        if wrap == self.read_width {
+            return;
         }
         let Some(old) = self.read.take() else {
             self.read_width = wrap;
@@ -4238,7 +4370,7 @@ impl GridApp {
             .get(old.scroll_line)
             .and_then(|l| l.bead_id)
             .unwrap_or(old.target_bead);
-        match ReadBuffer::build(engine, &old.doc_key, anchor_bead, self.view_w as usize) {
+        match ReadBuffer::build_wrapped(engine, &old.doc_key, anchor_bead, wrap) {
             Ok(mut next) => {
                 next.scroll_line = *next.bead_starts.get(&anchor_bead).unwrap_or(&0);
                 self.read = Some(next);
@@ -4586,6 +4718,7 @@ impl GridApp {
             KeyCode::Char('h') => {
                 self.read_highlight_enabled = !self.read_highlight_enabled;
                 self.read_message = None;
+                self.reflow_read_if_needed(engine);
             }
             KeyCode::Char('n') => self.focus_mention_step(true),
             KeyCode::Char('N') => self.focus_mention_step(false),
@@ -5710,8 +5843,12 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let col_w = read_wrap_width(area.width as usize) as u16;
-    let col_x = area.x + area.width.saturating_sub(col_w) / 2;
+    let flow_visible = app.read_flow_visible();
+    let use_gutter = flow_visible && area.width >= READ_MIN_FLOW_WIDTH;
+    let bar_w = app.flow_bar_width();
+    let layout = read_column_layout(area, use_gutter, bar_w);
+    let col_w = layout.text_w;
+    let col_x = layout.text_x;
 
     // 1 quiet title line
     let title_area = Rect {
@@ -5747,7 +5884,7 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         );
     }
 
-    let flow_active = app.read_flow_visible();
+    let flow_active = use_gutter;
     let body_y = area.y + 1;
     let body_h = area.height.saturating_sub(2) as usize;
     let body_area = Rect {
@@ -5773,26 +5910,32 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         };
         let start = read.scroll_line;
         let mut margin_rows: Vec<(u16, Vec<usize>)> = Vec::new();
-        if let Some(flow) = flow {
-            let mut source_idx = start;
-            let mut rendered = 0usize;
-            while source_idx < read.lines.len() && rendered < body_h {
-                let line = &read.lines[source_idx];
-                let bead_bars = line
-                    .bead_id
-                    .and_then(|bead_id| flow.margin_bars.get(&bead_id));
-                let is_bead_start = line
-                    .bead_id
-                    .map(|id| read.bead_starts.get(&id) == Some(&source_idx))
-                    .unwrap_or(false);
-                if is_bead_start {
-                    if let Some(bars) = bead_bars {
+        let mut gutter_labels: Vec<(u16, String, Color, u16)> = Vec::new();
+        for (row, (idx, line)) in read
+            .lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(body_h)
+            .enumerate()
+        {
+            if let Some(flow) = flow {
+                if let Some(bead_id) = line.bead_id {
+                    if let Some(bars) = flow.margin_bars.get(&bead_id) {
                         if !bars.is_empty() {
-                            lines.push(build_bead_label_line(flow, bars));
-                            margin_rows.push((rendered as u16, bars.clone()));
-                            rendered += 1;
-                            if rendered >= body_h {
-                                break;
+                            margin_rows.push((row as u16, bars.clone()));
+                            if let Some(&bead_start) = read.bead_starts.get(&bead_id) {
+                                let line_in_bead = idx.saturating_sub(bead_start);
+                                if let Some(&pole_idx) = bars.get(line_in_bead) {
+                                    if let Some(pole) = flow.poles.get(pole_idx) {
+                                        gutter_labels.push((
+                                            row as u16,
+                                            pole.label.clone(),
+                                            read_pole_color(pole.color_idx),
+                                            bars.len() as u16,
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -5808,23 +5951,7 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
                         app.read_mention_focus,
                     ));
                 }
-                if let Some(bars) = bead_bars {
-                    if !bars.is_empty() {
-                        margin_rows.push((rendered as u16, bars.clone()));
-                    }
-                }
-                rendered += 1;
-                source_idx += 1;
-            }
-        } else {
-            for (row, (idx, line)) in read
-                .lines
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(body_h)
-                .enumerate()
-            {
+            } else {
                 let is_target_start = line
                     .bead_id
                     .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
@@ -5850,7 +5977,7 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         if let Some(flow) = flow {
             for (row, bars) in margin_rows {
                 let width = bars.len() as u16;
-                if width == 0 || col_x < area.x + width + 1 {
+                if width == 0 || layout.bar_w == 0 {
                     continue;
                 }
                 let spans: Vec<Span> = bars
@@ -5867,9 +5994,23 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
                 frame.render_widget(
                     Paragraph::new(TuiLine::from(spans)),
                     Rect {
-                        x: col_x - width - 1,
+                        x: layout.bar_x,
                         y: body_y + row,
                         width,
+                        height: 1,
+                    },
+                );
+            }
+            for (row, label, color, _bars_width) in gutter_labels {
+                let Some((x, len, text)) = gutter_label_placement(layout, &label) else {
+                    continue;
+                };
+                frame.render_widget(
+                    Paragraph::new(Span::styled(text, Style::default().fg(color))),
+                    Rect {
+                        x,
+                        y: body_y + row,
+                        width: len,
                         height: 1,
                     },
                 );
@@ -5964,25 +6105,6 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             bottom_area,
         );
     }
-}
-
-fn build_bead_label_line(flow: &ReadFlow, bars: &[usize]) -> TuiLine<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    for (pos, idx) in bars.iter().enumerate() {
-        if pos > 0 {
-            spans.push(Span::styled(
-                ", ",
-                Style::default().add_modifier(Modifier::DIM),
-            ));
-        }
-        let Some(pole) = flow.poles.get(*idx) else {
-            continue;
-        };
-        let color = read_pole_color(pole.color_idx);
-        let label = truncate_chars(&pole.label, 28);
-        spans.push(Span::styled(label, Style::default().fg(color)));
-    }
-    TuiLine::from(spans)
 }
 
 fn styled_read_line(
@@ -7213,7 +7335,10 @@ mod tests {
             "book",
             "Book",
             "Section 2",
-            "Beta Ray and Gamma share this double-rhyme bead.",
+            &format!(
+                "Beta Ray and Gamma share this double-rhyme bead. {}",
+                "additional prose to wrap this bead across multiple lines ".repeat(3)
+            ),
             flow_mix(&[(1, 1.0), (2, 1.0)]),
         );
         flow_push_doc(
@@ -7396,6 +7521,104 @@ mod tests {
             "word-boundary check should reject Concept Alphabet"
         );
         assert!(app.read_flow_visible());
+        assert_eq!(read_pole_color(0), Color::LightRed);
+        assert_eq!(read_pole_color(1), Color::Magenta);
+        assert_eq!(read_pole_color(2), Color::Green);
+    }
+
+    #[test]
+    fn flow_gutter_layout_centers_labels_left_of_bars_without_extra_header_lines() {
+        let area = Rect::new(0, 0, 120, 20);
+        let layout = read_column_layout(area, true, 2);
+        assert_eq!(layout.gutter_w, READ_GUTTER_WIDTH);
+        assert_eq!(layout.gutter_w, 18);
+        assert_eq!(layout.bar_w, 2);
+        assert_eq!(layout.text_w, 78);
+        assert_eq!(layout.bar_x, layout.gutter_x + 18);
+        assert_eq!(layout.text_x, layout.bar_x + 2 + 1);
+        let block_w = layout.text_x + layout.text_w - layout.gutter_x;
+        assert_eq!(block_w, 99);
+        assert_eq!(layout.gutter_x, area.x + (area.width - block_w) / 2);
+
+        let (x, len, text) = gutter_label_placement(layout, "Hermeticism").unwrap();
+        assert_eq!(text, "Hermeticism");
+        assert!(x + len < layout.bar_x);
+        assert_eq!(x + len + 1, layout.bar_x);
+        let (_, len, truncated) =
+            gutter_label_placement(layout, "A very very very long pole title").unwrap();
+        assert_eq!(len, 17);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 17);
+
+        let narrow = read_column_layout(Rect::new(0, 0, 80, 20), true, 2);
+        assert_eq!(narrow.gutter_w, 0);
+        assert_eq!(narrow.bar_w, 0);
+        assert!(gutter_label_placement(narrow, "Hermeticism").is_none());
+
+        let (_tmp, _dir, engine, mut app) = open_flow_fixture();
+        app.view_w = 120;
+        app.view_h = 20;
+        app.reflow_read_if_needed(&engine);
+        let book_ids = engine.data().doc_bead_ids("book");
+        let double_bead = book_ids[1];
+        let start = *app
+            .read
+            .as_ref()
+            .unwrap()
+            .bead_starts
+            .get(&double_bead)
+            .unwrap();
+        app.read.as_mut().unwrap().scroll_line = start;
+        let flow = app.read_flow.as_ref().unwrap();
+        let bars = flow.margin_bars.get(&double_bead).unwrap().clone();
+        assert_eq!(bars.len(), 2);
+        let labels: Vec<String> = bars
+            .iter()
+            .map(|idx| flow.poles[*idx].label.clone())
+            .collect();
+
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_read(frame, &app, &engine))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row_text = |y: u16| -> String {
+            (0..120)
+                .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol().to_string()))
+                .collect()
+        };
+        let body_y = 1u16;
+        let first_row = row_text(body_y);
+        let second_row = row_text(body_y + 1);
+        let gutter_end = layout.text_x;
+        let first_gutter = &first_row[layout.gutter_x as usize..gutter_end as usize];
+        let second_gutter = &second_row[layout.gutter_x as usize..gutter_end as usize];
+        assert!(
+            first_gutter.contains(&labels[0]),
+            "line 0 gutter missing first pole label: {first_gutter:?}"
+        );
+        assert!(
+            second_gutter.contains(&labels[1]),
+            "line 1 gutter missing second pole label: {second_gutter:?}"
+        );
+        assert_eq!(
+            buffer.cell((layout.bar_x, body_y)).unwrap().symbol(),
+            "│"
+        );
+        assert_eq!(
+            buffer.cell((layout.bar_x + 1, body_y)).unwrap().symbol(),
+            "│"
+        );
+        let text_start: String = row_text(body_y)
+            .chars()
+            .skip(layout.text_x as usize)
+            .take(8)
+            .collect();
+        assert!(
+            text_start.starts_with("Beta Ray"),
+            "bead text must start immediately on line 0 without an extra header row: {text_start:?}"
+        );
     }
 
     #[test]

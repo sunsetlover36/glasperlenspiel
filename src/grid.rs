@@ -98,6 +98,7 @@ pub struct ReadBuffer {
     pub bead_starts: BTreeMap<usize, usize>,
     pub bead_texts: BTreeMap<usize, String>,
     pub target_bead: usize,
+    pub cursor_line: usize,
     pub scroll_line: usize,
     pub staged: bool,
     /// Number of leading lines in `lines` that belong to the scrollable flow
@@ -126,7 +127,7 @@ pub fn read_wrap_width(terminal_width: usize) -> usize {
 
 fn flow_text_width(terminal_width: u16, bar_w: u16) -> u16 {
     terminal_width
-        .saturating_sub(READ_GUTTER_WIDTH + bar_w + 1)
+        .saturating_sub(READ_GUTTER_WIDTH + bar_w + 2)
         .min(READ_MAX_TEXT_WIDTH as u16)
         .max(20)
 }
@@ -166,10 +167,10 @@ fn read_column_layout(area: Rect, use_gutter: bool, bar_w: u16) -> ReadColumnLay
         let gutter_w = READ_GUTTER_WIDTH;
         let bar_w = bar_w.clamp(1, 2);
         let text_w = flow_text_width(area.width, bar_w);
-        let block_w = gutter_w + bar_w + 1 + text_w;
+        let block_w = gutter_w + bar_w + 2 + text_w;
         let block_x = area.x + area.width.saturating_sub(block_w) / 2;
         ReadColumnLayout {
-            text_x: block_x + gutter_w + bar_w + 1,
+            text_x: block_x + gutter_w + bar_w + 2,
             text_w,
             gutter_x: block_x,
             gutter_w,
@@ -327,6 +328,7 @@ impl ReadBuffer {
             bead_starts,
             bead_texts,
             target_bead,
+            cursor_line: scroll_line,
             scroll_line,
             staged: false,
             legend_count: 0,
@@ -389,6 +391,7 @@ impl ReadBuffer {
             bead_starts,
             bead_texts,
             target_bead: 0,
+            cursor_line: 0,
             scroll_line: 0,
             staged: true,
             legend_count: 0,
@@ -432,27 +435,83 @@ impl ReadBuffer {
     }
 
     pub fn scroll(&mut self, delta: isize, body_h: usize) {
-        let max = self.max_scroll(body_h) as isize;
-        self.scroll_line = (self.scroll_line as isize + delta).clamp(0, max) as usize;
+        self.move_cursor(delta, body_h);
+    }
+
+    pub fn ensure_cursor_visible(&mut self, body_h: usize) {
+        if self.lines.is_empty() {
+            self.cursor_line = 0;
+            self.scroll_line = 0;
+            return;
+        }
+        let last = self.lines.len().saturating_sub(1);
+        self.cursor_line = self.cursor_line.min(last);
+        let h = body_h.max(1);
+        let max_scroll = self.max_scroll(h);
+        if self.cursor_line < self.scroll_line {
+            self.scroll_line = self.cursor_line;
+        } else if self.cursor_line >= self.scroll_line.saturating_add(h) {
+            self.scroll_line = self.cursor_line.saturating_add(1).saturating_sub(h);
+        }
+        self.scroll_line = self.scroll_line.min(max_scroll);
+    }
+
+    pub fn move_cursor(&mut self, delta: isize, body_h: usize) {
+        if self.lines.is_empty() {
+            self.cursor_line = 0;
+            self.scroll_line = 0;
+            return;
+        }
+        let last = self.lines.len().saturating_sub(1) as isize;
+        self.cursor_line = (self.cursor_line as isize + delta).clamp(0, last) as usize;
+        self.ensure_cursor_visible(body_h);
     }
 
     pub fn jump_bead(&mut self, dir: i32, body_h: usize) {
-        let Some(pos) = self.bead_order.iter().position(|&id| id == self.target_bead) else {
+        if self.bead_order.is_empty() {
+            return;
+        }
+        let current = self.bead_at_cursor().unwrap_or(self.target_bead);
+        let Some(pos) = self.bead_order.iter().position(|&id| id == current) else {
             return;
         };
         let next = (pos as i32 + dir).clamp(0, self.bead_order.len().saturating_sub(1) as i32) as usize;
         let id = self.bead_order[next];
         self.target_bead = id;
         let line = *self.bead_starts.get(&id).unwrap_or(&0);
-        let max = self.max_scroll(body_h);
-        self.scroll_line = line.min(max);
+        self.cursor_line = line.min(self.lines.len().saturating_sub(1));
+        self.ensure_cursor_visible(body_h);
+    }
+
+    pub fn bead_at_cursor(&self) -> Option<usize> {
+        if self.lines.is_empty() {
+            return Some(self.target_bead);
+        }
+        let idx = self.cursor_line.min(self.lines.len() - 1);
+        if let Some(id) = self.lines[idx].bead_id {
+            return Some(id);
+        }
+        for distance in 1..self.lines.len() {
+            if let Some(line) = self.lines.get(idx + distance) {
+                if let Some(id) = line.bead_id {
+                    return Some(id);
+                }
+            }
+            if idx >= distance {
+                if let Some(id) = self.lines[idx - distance].bead_id {
+                    return Some(id);
+                }
+            }
+        }
+        Some(self.target_bead)
     }
 
     pub fn position_label(&self) -> String {
+        let active = self.bead_at_cursor().unwrap_or(self.target_bead);
         let idx = self
             .bead_order
             .iter()
-            .position(|&id| id == self.target_bead)
+            .position(|&id| id == active)
             .unwrap_or(0);
         format!("{}/{}", idx + 1, self.bead_order.len())
     }
@@ -4443,6 +4502,10 @@ impl GridApp {
         self.read_message = None;
         self.read_width = read_wrap_width(self.view_w as usize);
         self.view = ViewMode::Read;
+        let h = self.read_body_height();
+        if let Some(read) = self.read.as_mut() {
+            read.ensure_cursor_visible(h);
+        }
     }
 
     fn resolve_read_lens_groups(&mut self, engine: &mut Engine) -> Option<frontier::LensPoles> {
@@ -4576,6 +4639,7 @@ impl GridApp {
                     .position(|line| line.bead_id == Some(mention.bead_id))
             })
             .unwrap_or(0);
+        read.cursor_line = line_idx.min(read.lines.len().saturating_sub(1));
         let max = read.max_scroll(body_h);
         if line_idx < read.scroll_line {
             read.scroll_line = line_idx.min(max);
@@ -4583,6 +4647,7 @@ impl GridApp {
             read.scroll_line = line_idx.saturating_sub(body_h / 2).min(max);
         }
         read.target_bead = mention.bead_id;
+        read.ensure_cursor_visible(body_h);
         self.read_message = None;
     }
 
@@ -4674,6 +4739,10 @@ impl GridApp {
         self.read_width = self.desired_read_wrap_width();
         self.rebuild_read_flow(engine);
         self.reflow_read_if_needed(engine);
+        let h = self.read_body_height();
+        if let Some(read) = self.read.as_mut() {
+            read.ensure_cursor_visible(h);
+        }
         Ok(())
     }
 
@@ -4732,9 +4801,17 @@ impl GridApp {
             .get(content_scroll.saturating_add(old_legend))
             .and_then(|l| l.bead_id)
             .unwrap_or(old.target_bead);
+        let cursor_bead = old.bead_at_cursor().unwrap_or(old.target_bead);
+        let cursor_offset = old
+            .cursor_line
+            .saturating_sub(*old.bead_starts.get(&cursor_bead).unwrap_or(&0));
         match ReadBuffer::build_wrapped(engine, &old.doc_key, anchor_bead, wrap) {
             Ok(mut next) => {
                 next.scroll_line = *next.bead_starts.get(&anchor_bead).unwrap_or(&0);
+                next.cursor_line = (*next.bead_starts.get(&cursor_bead).unwrap_or(&0)
+                    + cursor_offset)
+                    .min(next.lines.len().saturating_sub(1));
+                next.ensure_cursor_visible(body_h);
                 self.read = Some(next);
                 self.sync_read_legend();
             }
@@ -4947,7 +5024,7 @@ impl GridApp {
                 ex.scroll_line = (ex.scroll_line as isize + delta).clamp(0, max) as usize;
             }
         } else if let Some(read) = self.read.as_mut() {
-            read.scroll(delta, h);
+            read.move_cursor(delta, h);
         }
         self.read_message = None;
     }
@@ -4963,7 +5040,17 @@ impl GridApp {
                 };
             }
         } else if let Some(read) = self.read.as_mut() {
-            read.scroll_line = if end { read.max_scroll(h) } else { 0 };
+            if read.lines.is_empty() {
+                read.cursor_line = 0;
+                read.scroll_line = 0;
+            } else {
+                read.cursor_line = if end {
+                    read.lines.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                read.ensure_cursor_visible(h);
+            }
         }
         self.read_message = None;
     }
@@ -5140,16 +5227,7 @@ impl GridApp {
 
     fn read_active_bead(&self) -> Option<usize> {
         let read = self.read.as_ref()?;
-        if read.lines.is_empty() {
-            return Some(read.target_bead);
-        }
-        let start = read.scroll_line.min(read.lines.len().saturating_sub(1));
-        for line in read.lines.iter().skip(start) {
-            if let Some(id) = line.bead_id {
-                return Some(id);
-            }
-        }
-        Some(read.target_bead)
+        read.bead_at_cursor()
     }
 
     fn toggle_read_mark(&mut self) {
@@ -6414,7 +6492,6 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         height: body_h as u16,
     };
     let mut lines: Vec<TuiLine> = Vec::with_capacity(body_h);
-    let mut marker_row: Option<u16> = None;
     if explained {
         let ex = app.read_explanation.as_ref().unwrap();
         for line in ex.lines.iter().skip(ex.scroll_line).take(body_h) {
@@ -6478,28 +6555,42 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
                     ));
                 }
             } else {
-                let is_target_start = line
-                    .bead_id
-                    .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
-                    .unwrap_or(false)
-                    && line.bead_id == Some(read.target_bead);
-                if is_target_start && !line.text.is_empty() {
-                    marker_row = Some(row as u16);
-                }
                 let text = read_visible_line(&line.text, col_w as usize);
                 lines.push(TuiLine::from(if line.text.is_empty() {
                     TuiLine::from("")
-                } else if is_target_start {
-                    TuiLine::from(Span::styled(
-                        text,
-                        Style::default().add_modifier(Modifier::DIM),
-                    ))
                 } else {
                     TuiLine::from(text)
                 }));
             }
         }
         frame.render_widget(Paragraph::new(lines), body_area);
+        // Single-character line-cursor slot: immediately right of the pole
+        // margin bars in full mode; replacing the old gray bar in compact mode.
+        if let Some(row) = read
+            .cursor_line
+            .checked_sub(start)
+            .filter(|&row| row < body_h)
+        {
+            let cursor_x = if layout.bar_w > 0 {
+                layout.bar_x + layout.bar_w
+            } else {
+                col_x.saturating_sub(2)
+            };
+            if cursor_x >= area.x && cursor_x < area.x + area.width {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "[",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    Rect {
+                        x: cursor_x,
+                        y: body_y + row as u16,
+                        width: 1,
+                        height: 1,
+                    },
+                );
+            }
+        }
         if let Some(flow) = flow {
             for (row, bars) in margin_rows {
                 let width = bars.len() as u16;
@@ -6541,26 +6632,10 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
                     },
                 );
             }
-        } else if let Some(row) = marker_row {
-            let marker_x = col_x.saturating_sub(2);
-            if marker_x >= area.x {
-                frame.render_widget(
-                    Paragraph::new(Span::styled(
-                        "│",
-                        Style::default().add_modifier(Modifier::DIM),
-                    )),
-                    Rect {
-                        x: marker_x,
-                        y: body_y + row,
-                        width: 1,
-                        height: 1,
-                    },
-                );
-            }
         }
         for row in marked_rows {
             let x = if layout.bar_w > 0 {
-                layout.bar_x + layout.bar_w
+                layout.bar_x.saturating_sub(1)
             } else {
                 col_x.saturating_sub(1)
             };
@@ -7175,6 +7250,7 @@ mod tests {
             bead_starts: BTreeMap::from([(0, 0)]),
             bead_texts: BTreeMap::from([(0, "hello".to_string())]),
             target_bead: 0,
+            cursor_line: 0,
             scroll_line: 0,
             staged: false,
             legend_count: 0,
@@ -7750,6 +7826,7 @@ mod tests {
                 (1, "Second bead source text for explanation.".to_string()),
             ]),
             target_bead: 0,
+            cursor_line: 3,
             scroll_line: 3,
             staged: false,
             legend_count: 0,
@@ -7788,6 +7865,7 @@ mod tests {
             calls: calls.clone(),
         }));
         app.async_explain = false;
+        app.view_h = 8;
         app.enter_read_buffer(explanation_read_buffer());
         let mut ui = GridUi::default();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -8130,9 +8208,9 @@ mod tests {
         assert_eq!(layout.bar_w, 2);
         assert_eq!(layout.text_w, 78);
         assert_eq!(layout.bar_x, layout.gutter_x + 18);
-        assert_eq!(layout.text_x, layout.bar_x + 2 + 1);
+        assert_eq!(layout.text_x, layout.bar_x + 2 + 2);
         let block_w = layout.text_x + layout.text_w - layout.gutter_x;
-        assert_eq!(block_w, 99);
+        assert_eq!(block_w, 100);
         assert_eq!(layout.gutter_x, area.x + (area.width - block_w) / 2);
 
         let (x, len, text) = gutter_label_placement(layout, "Hermeticism").unwrap();
@@ -8164,6 +8242,7 @@ mod tests {
             .get(&double_bead)
             .unwrap();
         app.read.as_mut().unwrap().scroll_line = start;
+        app.read.as_mut().unwrap().cursor_line = start;
         let flow = app.read_flow.as_ref().unwrap();
         let bars = flow.margin_bars.get(&double_bead).unwrap().clone();
         assert_eq!(bars.len(), 2);
@@ -8186,17 +8265,20 @@ mod tests {
         // Row 0 title, rows 1..=legend pinned, then body starts below.
         let legend_plain = flow_legend_plain_lines(flow, layout.text_w as usize);
         let body_y = 1u16 + legend_plain.len() as u16;
-        let first_row = row_text(body_y);
-        let second_row = row_text(body_y + 1);
         let gutter_end = layout.text_x;
-        let first_gutter = &first_row[layout.gutter_x as usize..gutter_end as usize];
-        let second_gutter = &second_row[layout.gutter_x as usize..gutter_end as usize];
+        let cells_text = |y: u16, x0: u16, x1: u16| -> String {
+            (x0..x1)
+                .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol().to_string()))
+                .collect()
+        };
+        let first_gutter = cells_text(body_y, layout.gutter_x, gutter_end);
+        let second_gutter = cells_text(body_y + 1, layout.gutter_x, gutter_end);
         assert!(
-            first_gutter.contains(&labels[0]),
+            first_gutter.contains(labels[0].as_str()),
             "line 0 gutter missing first pole label: {first_gutter:?}"
         );
         assert!(
-            second_gutter.contains(&labels[1]),
+            second_gutter.contains(labels[1].as_str()),
             "line 1 gutter missing second pole label: {second_gutter:?}"
         );
         assert_eq!(
@@ -8206,6 +8288,15 @@ mod tests {
         assert_eq!(
             buffer.cell((layout.bar_x + 1, body_y)).unwrap().symbol(),
             "│"
+        );
+        // Cursor slot sits immediately right of the bars, before the space
+        // that separates it from the text column.
+        assert_eq!(
+            buffer
+                .cell((layout.bar_x + layout.bar_w, body_y))
+                .unwrap()
+                .symbol(),
+            "["
         );
         let text_start: String = row_text(body_y)
             .chars()
@@ -8407,7 +8498,9 @@ mod tests {
         let previous_doc = app.read.as_ref().unwrap().doc_key.clone();
         let previous_focus = app.read_mention_focus;
         app.read.as_mut().unwrap().scroll_line = 2;
+        app.read.as_mut().unwrap().cursor_line = 2;
         let previous_scroll = app.read.as_ref().unwrap().scroll_line;
+        let previous_cursor = app.read.as_ref().unwrap().cursor_line;
         let pole_doc = app
             .read_flow
             .as_ref()
@@ -8437,8 +8530,144 @@ mod tests {
             app.read.as_ref().unwrap().scroll_line,
             previous_scroll
         );
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, previous_cursor);
         assert_eq!(app.read_mention_focus, previous_focus);
         assert!(app.read_jumps.is_empty());
+    }
+
+    #[test]
+    fn read_cursor_moves_with_edge_scroll_jumps_beads_and_renders_bracket() {
+        let (_tmp, _dir, mut engine, mut app) = open_flow_fixture();
+        app.view_w = 120;
+        app.view_h = 8;
+        app.reflow_read_if_needed(&engine);
+        let body_h = app.read_body_height();
+        assert!(body_h >= 2, "viewport must leave room for text: {body_h}");
+        {
+            let read = app.read.as_mut().unwrap();
+            read.cursor_line = 0;
+            read.scroll_line = 0;
+        }
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // j/k move a line cursor without touching the viewport until edge.
+        app.handle_read_key(&mut engine, key(KeyCode::Char('j')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, 1);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, 0);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('k')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, 0);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, 0);
+
+        for _ in 0..body_h {
+            app.handle_read_key(&mut engine, key(KeyCode::Char('j')))
+                .unwrap();
+        }
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, body_h);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, 1);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('k')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, body_h - 1);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, 1);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('k')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, body_h - 2);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, 1);
+        for _ in 0..body_h.saturating_sub(2) {
+            app.handle_read_key(&mut engine, key(KeyCode::Char('k')))
+                .unwrap();
+        }
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, 0);
+        assert_eq!(app.read.as_ref().unwrap().scroll_line, 0);
+
+        // ] / [ jump cursor to the first line of next/previous bead and
+        // read_active_bead follows cursor_line.
+        let ids = engine.data().doc_bead_ids("book");
+        let second_start = *app.read.as_ref().unwrap().bead_starts.get(&ids[1]).unwrap();
+        app.handle_read_key(&mut engine, key(KeyCode::Char(']')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, second_start);
+        assert_eq!(app.read_active_bead(), Some(ids[1]));
+        app.handle_read_key(&mut engine, key(KeyCode::Char(' ')))
+            .unwrap();
+        assert!(app.read_marked_beads.contains(&ids[1]));
+        assert!(!app.read_marked_beads.contains(&ids[0]));
+        app.handle_read_key(&mut engine, key(KeyCode::Char('[')))
+            .unwrap();
+        let first_start = *app.read.as_ref().unwrap().bead_starts.get(&ids[0]).unwrap();
+        assert_eq!(app.read.as_ref().unwrap().cursor_line, first_start);
+        assert_eq!(app.read_active_bead(), Some(ids[0]));
+
+        // Full mode: '[' appears in the dedicated slot right of the bars on
+        // cursor_line only; all other rows leave the slot blank. Put the
+        // cursor on the marked bead so both glyphs are visible together.
+        {
+            let read = app.read.as_mut().unwrap();
+            read.cursor_line = second_start;
+            read.scroll_line = second_start.saturating_sub(1);
+        }
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_read(frame, &app, &engine))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let area = Rect::new(0, 0, 120, 20);
+        let layout = read_column_layout(area, true, app.flow_bar_width());
+        let legend_h = app.pinned_legend_height() as u16;
+        let body_y = 1 + legend_h;
+        let cursor_x = layout.bar_x + layout.bar_w;
+        let cursor_row = second_start
+            .saturating_sub(app.read.as_ref().unwrap().scroll_line) as u16
+            + body_y;
+        assert_eq!(
+            buffer.cell((cursor_x, cursor_row)).unwrap().symbol(),
+            "["
+        );
+        let other_row = if cursor_row == body_y { body_y + 1 } else { body_y };
+        assert_eq!(
+            buffer.cell((cursor_x, other_row)).unwrap().symbol(),
+            " "
+        );
+        // Marked glyph stays left of the bar, clear of the cursor slot.
+        assert_eq!(
+            buffer
+                .cell((layout.bar_x - 1, cursor_row))
+                .unwrap()
+                .symbol(),
+            "◆"
+        );
+        assert_ne!(
+            buffer.cell((cursor_x, cursor_row)).unwrap().symbol(),
+            "◆"
+        );
+
+        // Compact width: no gutter/bars, cursor replaces old gray bar at
+        // col_x - 2, still on cursor_line only.
+        app.view_w = 80;
+        app.view_h = 12;
+        app.reflow_read_if_needed(&engine);
+        {
+            let read = app.read.as_mut().unwrap();
+            read.cursor_line = 0;
+            read.scroll_line = 0;
+        }
+        let mut compact = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        compact
+            .draw(|frame| draw_read(frame, &app, &engine))
+            .unwrap();
+        let cbuf = compact.backend().buffer().clone();
+        let compact_layout = read_column_layout(Rect::new(0, 0, 80, 12), false, 0);
+        let compact_cursor_x = compact_layout.text_x.saturating_sub(2);
+        assert_eq!(
+            cbuf.cell((compact_cursor_x, 1)).unwrap().symbol(),
+            "["
+        );
+        assert_eq!(
+            cbuf.cell((compact_cursor_x, 2)).unwrap().symbol(),
+            " "
+        );
     }
 
     #[test]

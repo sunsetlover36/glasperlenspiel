@@ -507,6 +507,7 @@ const MAX_MENTIONS_PER_BEAD: usize = 8;
 struct SelectedFlowPole {
     label: String,
     vector: Vec<f32>,
+    doc_key: Option<String>,
 }
 
 fn read_pole_color(idx: usize) -> Color {
@@ -523,8 +524,8 @@ fn flow_legend_layout(flow: &ReadFlow, width: usize) -> Vec<Vec<(String, Option<
     let mut out: Vec<Vec<(String, Option<Color>)>> = Vec::new();
     let mut current: Vec<(String, Option<Color>)> = Vec::new();
     let mut current_len = 0usize;
-    for pole in &flow.poles {
-        let raw = format!("● {}", pole.label);
+    for (idx, pole) in flow.poles.iter().enumerate() {
+        let raw = format!("{}● {}", idx + 1, pole.label);
         let item = if raw.chars().count() > width {
             truncate_with_ellipsis(&raw, width)
         } else {
@@ -686,23 +687,99 @@ fn select_flow_poles(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.1.cmp(&b.1))
     });
+    let doc_vec = data
+        .centroids
+        .get(&read.doc_key)
+        .map(|doc| algebra::center_and_normalize(&doc.vector, &data.corpus_mean));
+    let mut used_docs: HashSet<String> = HashSet::new();
     let mut selected: Vec<SelectedFlowPole> = Vec::new();
     for (_, idx) in scored {
         if selected.len() >= 4 {
             break;
         }
         let group = &groups[idx];
-        if selected
+        if !selected
             .iter()
             .all(|p| algebra::dot(&group.vector, &p.vector) < READ_POLE_INDEPENDENCE)
         {
-            selected.push(SelectedFlowPole {
-                label: group.label.clone(),
-                vector: group.vector.clone(),
-            });
+            continue;
         }
+        let mut label = group.label.clone();
+        let mut doc_key = group.doc_key.clone();
+        if doc_key.is_none() {
+            if let Some(dv) = doc_vec.as_deref() {
+                if let Some((nearest_key, nearest_title)) = nearest_document_for_pole(
+                    data,
+                    &group.vector,
+                    dv,
+                    &read.doc_key,
+                    &used_docs,
+                ) {
+                    label = format!("~{}", nearest_title);
+                    doc_key = Some(nearest_key);
+                }
+            }
+        }
+        if let Some(dk) = &doc_key {
+            used_docs.insert(dk.clone());
+        }
+        selected.push(SelectedFlowPole {
+            label,
+            vector: group.vector.clone(),
+            doc_key,
+        });
     }
     selected
+}
+
+fn nearest_document_for_pole(
+    data: &CartridgeData,
+    pole_vec: &[f32],
+    doc_vec: &[f32],
+    current_doc_key: &str,
+    used_docs: &HashSet<String>,
+) -> Option<(String, String)> {
+    let dim = data.dim;
+    if pole_vec.len() != dim || doc_vec.len() != dim {
+        return None;
+    }
+    let mut blended = vec![0.0f32; dim];
+    for d in 0..dim {
+        blended[d] = 0.7 * pole_vec[d] + 0.3 * doc_vec[d];
+    }
+    let query = algebra::normalize(&blended);
+    if algebra::norm(&query) <= 1e-6 {
+        return None;
+    }
+    let mut best: Option<(f32, String, String)> = None;
+    for doc_key in &data.centroid_order {
+        if doc_key == current_doc_key || used_docs.contains(doc_key) {
+            continue;
+        }
+        let Some(doc) = data.centroids.get(doc_key) else {
+            continue;
+        };
+        let centered = algebra::center_and_normalize(&doc.vector, &data.corpus_mean);
+        let score = algebra::dot(&query, &centered);
+        if !score.is_finite() {
+            continue;
+        }
+        let title = doc
+            .bead_ids
+            .first()
+            .and_then(|&id| data.beads.get(id))
+            .map(|b| clean_title_ws(&b.title))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| doc_key.clone());
+        let better = match &best {
+            None => true,
+            Some((bs, bd, _)) => score > *bs || (score == *bs && doc_key < bd),
+        };
+        if better {
+            best = Some((score, doc_key.clone(), title));
+        }
+    }
+    best.map(|(_, dk, title)| (dk, title))
 }
 
 fn compute_margin_bars(
@@ -982,6 +1059,7 @@ fn build_read_flow(
         .map(|(idx, pole)| FlowPole {
             label: pole.label.clone(),
             color_idx: idx,
+            doc_key: pole.doc_key.clone(),
         })
         .collect();
     Some(ReadFlow {
@@ -3293,6 +3371,7 @@ struct ExplainPending {
 struct FlowPole {
     label: String,
     color_idx: usize,
+    doc_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -4430,7 +4509,26 @@ impl GridApp {
         else {
             return Ok(());
         };
-        let Some(doc) = engine.data().centroids.get(&mention.doc_key) else {
+        self.jump_to_document(engine, &mention.doc_key)
+    }
+
+    fn jump_to_legend_pole(&mut self, engine: &Engine, slot: usize) -> crate::Result<()> {
+        if self.read_show_explained || !self.read_highlight_enabled {
+            return Ok(());
+        }
+        let Some(doc_key) = self
+            .read_flow
+            .as_ref()
+            .and_then(|flow| flow.poles.get(slot))
+            .and_then(|pole| pole.doc_key.clone())
+        else {
+            return Ok(());
+        };
+        self.jump_to_document(engine, &doc_key)
+    }
+
+    fn jump_to_document(&mut self, engine: &Engine, doc_key: &str) -> crate::Result<()> {
+        let Some(doc) = engine.data().centroids.get(doc_key) else {
             return Ok(());
         };
         let Some(&lead) = doc.bead_ids.first() else {
@@ -4438,7 +4536,7 @@ impl GridApp {
         };
         let buffer = ReadBuffer::build_wrapped(
             engine,
-            &mention.doc_key,
+            doc_key,
             lead,
             self.desired_read_wrap_width(),
         )?;
@@ -4481,7 +4579,6 @@ impl GridApp {
         self.read_mention_focus = snapshot.mention_focus;
         self.read_width = self.desired_read_wrap_width();
         self.view = ViewMode::Read;
-        self.sync_read_legend();
     }
 
     fn reflow_read_if_needed(&mut self, engine: &Engine) {
@@ -4907,6 +5004,10 @@ impl GridApp {
                         self.read_message = None;
                     }
                 }
+            }
+            KeyCode::Char(c @ '1'..='4') => {
+                let slot = (c as u8).saturating_sub(b'1') as usize;
+                self.jump_to_legend_pole(engine, slot)?;
             }
             KeyCode::Char(':') => {
                 self.read_input = Some(String::new());
@@ -7832,7 +7933,9 @@ mod tests {
         };
         let legend_row = draw_and_row(&app, &engine, 1, &mut terminal);
         assert!(
-            legend_row.contains("● Pole Alpha")
+            legend_row.contains("1● Pole Alpha")
+                && legend_row.contains("4●")
+                && legend_row.contains("● Pole Alpha")
                 && legend_row.contains("● Pole Beta")
                 && legend_row.contains("● Pole Gamma")
                 && legend_row.contains("● Pole Delta"),
@@ -7883,6 +7986,109 @@ mod tests {
             restored_row.contains("● Pole Alpha"),
             "legend must return when leaving Explained view: {restored_row:?}"
         );
+    }
+
+    #[test]
+    fn anonymous_flow_pole_resolves_to_nearest_contextual_document() {
+        let (_tmp, _dir, engine, app) = open_flow_fixture();
+        let read = app.read.as_ref().unwrap().clone();
+        let data = engine.data();
+        let groups = vec![frontier::PoleGroup {
+            label: "text #1".to_string(),
+            doc_key: None,
+            vector: flow_axis(1),
+            member_beads: Vec::new(),
+        }];
+        let selected = select_flow_poles(data, &groups, &read);
+        assert_eq!(selected.len(), 1);
+        let pole = &selected[0];
+        assert!(
+            pole.label.starts_with('~'),
+            "anonymous pole must resolve to ~Title, got {}",
+            pole.label
+        );
+        assert!(!pole.label.starts_with("text #"));
+        let resolved_key = pole.doc_key.clone().expect("resolved doc_key");
+        assert_ne!(resolved_key, read.doc_key);
+        assert!(data.centroids.contains_key(&resolved_key));
+        let expected_title = {
+            let lead = *data.centroids[&resolved_key].bead_ids.first().unwrap();
+            clean_title_ws(&data.beads[lead].title)
+        };
+        assert_eq!(pole.label, format!("~{}", expected_title));
+
+        // Known poles keep their exact title (no ~ prefix).
+        let known = vec![frontier::PoleGroup {
+            label: "Pole Alpha".to_string(),
+            doc_key: Some("pole_alpha".to_string()),
+            vector: flow_axis(0),
+            member_beads: Vec::new(),
+        }];
+        let known_selected = select_flow_poles(data, &known, &read);
+        assert_eq!(known_selected.len(), 1);
+        assert_eq!(known_selected[0].label, "Pole Alpha");
+        assert_eq!(known_selected[0].doc_key.as_deref(), Some("pole_alpha"));
+
+        // Even when P equals the current document centroid, D itself is
+        // excluded from nearest-document resolution.
+        let d_vec = algebra::center_and_normalize(
+            &data.centroids[&read.doc_key].vector,
+            &data.corpus_mean,
+        );
+        let self_pole = vec![frontier::PoleGroup {
+            label: "text #2".to_string(),
+            doc_key: None,
+            vector: d_vec,
+            member_beads: Vec::new(),
+        }];
+        let self_selected = select_flow_poles(data, &self_pole, &read);
+        assert_eq!(self_selected.len(), 1);
+        assert_ne!(
+            self_selected[0].doc_key.as_deref(),
+            Some(read.doc_key.as_str())
+        );
+        assert!(self_selected[0].label.starts_with('~'));
+    }
+
+    #[test]
+    fn flow_legend_digits_jump_and_backspace_restore() {
+        let (_tmp, _dir, mut engine, mut app) = open_flow_fixture();
+        app.view_h = 12;
+        let previous_doc = app.read.as_ref().unwrap().doc_key.clone();
+        let previous_focus = app.read_mention_focus;
+        app.read.as_mut().unwrap().scroll_line = 2;
+        let previous_scroll = app.read.as_ref().unwrap().scroll_line;
+        let pole_doc = app
+            .read_flow
+            .as_ref()
+            .unwrap()
+            .poles
+            .first()
+            .and_then(|p| p.doc_key.clone())
+            .expect("first legend pole must resolve to a document");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('1')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().doc_key, pole_doc);
+        assert_eq!(app.read_jumps.len(), 1);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('h')))
+            .unwrap();
+        let saved_doc = app.read.as_ref().unwrap().doc_key.clone();
+        app.handle_read_key(&mut engine, key(KeyCode::Char('2')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().doc_key, saved_doc);
+        assert_eq!(app.read_jumps.len(), 1);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('h')))
+            .unwrap();
+        app.handle_read_key(&mut engine, key(KeyCode::Backspace))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().doc_key, previous_doc);
+        assert_eq!(
+            app.read.as_ref().unwrap().scroll_line,
+            previous_scroll
+        );
+        assert_eq!(app.read_mention_focus, previous_focus);
+        assert!(app.read_jumps.is_empty());
     }
 
     #[test]

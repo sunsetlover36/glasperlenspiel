@@ -2386,6 +2386,7 @@ struct GridApp {
     read_input: Option<String>,
     read_accum_mode: Option<ValveMode>,
     read_message: Option<String>,
+    read_width: usize,
     last_symbol: String,
     crawler_tx: mpsc::Sender<CrawlerMsg>,
     crawler_rx: mpsc::Receiver<CrawlerMsg>,
@@ -2424,6 +2425,7 @@ impl GridApp {
             read_input: None,
             read_accum_mode: None,
             read_message: None,
+            read_width: 0,
             last_symbol: "me".to_string(),
             crawler_tx,
             crawler_rx,
@@ -3212,7 +3214,39 @@ impl GridApp {
         self.read = Some(buffer);
         self.read_input = None;
         self.read_message = None;
+        self.read_width = read_wrap_width(self.view_w as usize);
         self.view = ViewMode::Read;
+    }
+
+    fn reflow_read_if_needed(&mut self, engine: &Engine) {
+        if self.view != ViewMode::Read {
+            return;
+        }
+        let wrap = read_wrap_width(self.view_w as usize);
+        if wrap == self.read_width {
+            return;
+        }
+        let Some(old) = self.read.take() else {
+            self.read_width = wrap;
+            return;
+        };
+        self.read_width = wrap;
+        if old.staged {
+            self.read = Some(old);
+            return;
+        }
+        let anchor_bead = old
+            .lines
+            .get(old.scroll_line)
+            .and_then(|l| l.bead_id)
+            .unwrap_or(old.target_bead);
+        match ReadBuffer::build(engine, &old.doc_key, anchor_bead, self.view_w as usize) {
+            Ok(mut next) => {
+                next.scroll_line = *next.bead_starts.get(&anchor_bead).unwrap_or(&0);
+                self.read = Some(next);
+            }
+            Err(_) => self.read = Some(old),
+        }
     }
 
     fn enter_read(
@@ -3963,6 +3997,7 @@ impl GridApp {
             let h = size.height.max(1);
             self.view_w = w;
             self.view_h = h.saturating_sub(1).max(1);
+            self.reflow_read_if_needed(engine);
             self.ensure_camera();
             terminal.draw(|frame| match self.view {
                 ViewMode::Grid => draw_grid(frame, self, &ui, engine),
@@ -4375,25 +4410,24 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
     };
     let mut lines: Vec<TuiLine> = Vec::with_capacity(body_h);
     let start = read.scroll_line;
-    for (idx, line) in read
+    let mut marker_row: Option<u16> = None;
+    for (row, (idx, line)) in read
         .lines
         .iter()
         .enumerate()
         .skip(start)
         .take(body_h)
+        .enumerate()
     {
         let is_target_start = line
             .bead_id
             .map(|id| read.bead_starts.get(&id).copied() == Some(idx))
             .unwrap_or(false)
             && line.bead_id == Some(read.target_bead);
-        let prefix = if is_target_start { "│ " } else { "  " };
-        let inner_w = col_w.saturating_sub(2) as usize;
-        let text = format!(
-            "{}{}",
-            prefix,
-            truncate_to_width(&line.text, inner_w)
-        );
+        if is_target_start && !line.text.is_empty() {
+            marker_row = Some(row as u16);
+        }
+        let text = read_visible_line(&line.text, col_w as usize);
         lines.push(TuiLine::from(if line.text.is_empty() {
             TuiLine::from("")
         } else if is_target_start {
@@ -4406,6 +4440,23 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         }));
     }
     frame.render_widget(Paragraph::new(lines), body_area);
+    if let Some(row) = marker_row {
+        let marker_x = col_x.saturating_sub(2);
+        if marker_x >= area.x {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "│",
+                    Style::default().add_modifier(Modifier::DIM),
+                )),
+                Rect {
+                    x: marker_x,
+                    y: body_y + row,
+                    width: 1,
+                    height: 1,
+                },
+            );
+        }
+    }
 
     // 1 quiet bottom line: command input or minimal bead position.
     let bottom_y = area.y + area.height.saturating_sub(1);
@@ -4455,6 +4506,10 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             bottom_area,
         );
     }
+}
+
+fn read_visible_line(text: &str, width: usize) -> String {
+    truncate_to_width(text, width)
 }
 
 fn truncate_to_width(s: &str, max: usize) -> String {
@@ -4795,6 +4850,17 @@ mod tests {
             "<!doctype html><html><head><title>{}</title><meta property=\"og:title\" content=\"{}\"></head><body><article><p>{}{}</p></article></body></html>",
             title, title, words, link_html
         )
+    }
+
+    #[test]
+    fn read_visible_line_preserves_full_measure() {
+        assert_eq!(read_visible_line(&"a".repeat(78), 78), "a".repeat(78));
+        let long = "Anyone who gazes into it can see everything in the universe from every";
+        let wrapped = wrap_read_paragraph(long, 78);
+        for line in &wrapped {
+            assert_eq!(read_visible_line(line, 78), *line);
+        }
+        assert!(wrapped.iter().all(|l| !l.ends_with('…')));
     }
 
     fn empty_read_buffer() -> ReadBuffer {

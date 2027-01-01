@@ -100,6 +100,10 @@ pub struct ReadBuffer {
     pub target_bead: usize,
     pub scroll_line: usize,
     pub staged: bool,
+    /// Number of leading lines in `lines` that belong to the scrollable flow
+    /// legend (including its blank separator line). Zero when no legend is
+    /// inserted.
+    pub legend_count: usize,
 }
 
 pub const READ_GUTTER_WIDTH: u16 = 18;
@@ -325,6 +329,7 @@ impl ReadBuffer {
             target_bead,
             scroll_line,
             staged: false,
+            legend_count: 0,
         })
     }
 
@@ -386,7 +391,40 @@ impl ReadBuffer {
             target_bead: 0,
             scroll_line: 0,
             staged: true,
+            legend_count: 0,
         }
+    }
+
+    pub fn remove_legend_at_top(&mut self) {
+        let count = self.legend_count.min(self.lines.len());
+        if count > 0 {
+            self.lines.drain(0..count);
+            for start in self.bead_starts.values_mut() {
+                *start = start.saturating_sub(count);
+            }
+        }
+        self.legend_count = 0;
+    }
+
+    pub fn insert_legend_at_top(&mut self, legend_lines: &[String]) {
+        if legend_lines.is_empty() {
+            return;
+        }
+        let count = legend_lines.len();
+        for start in self.bead_starts.values_mut() {
+            *start += count;
+        }
+        let mut new_lines = Vec::with_capacity(count + self.lines.len());
+        for text in legend_lines {
+            new_lines.push(ReadLine {
+                text: text.clone(),
+                bead_id: None,
+                char_start: None,
+            });
+        }
+        new_lines.append(&mut self.lines);
+        self.lines = new_lines;
+        self.legend_count = count;
     }
 
     pub fn max_scroll(&self, body_h: usize) -> usize {
@@ -475,8 +513,69 @@ fn read_pole_color(idx: usize) -> Color {
     match idx {
         0 => Color::LightRed,
         1 => Color::LightBlue,
-        _ => Color::Green,
+        2 => Color::Green,
+        _ => Color::Yellow,
     }
+}
+
+fn flow_legend_layout(flow: &ReadFlow, width: usize) -> Vec<Vec<(String, Option<Color>)>> {
+    let width = width.max(1);
+    let mut out: Vec<Vec<(String, Option<Color>)>> = Vec::new();
+    let mut current: Vec<(String, Option<Color>)> = Vec::new();
+    let mut current_len = 0usize;
+    for pole in &flow.poles {
+        let raw = format!("● {}", pole.label);
+        let item = if raw.chars().count() > width {
+            truncate_with_ellipsis(&raw, width)
+        } else {
+            raw
+        };
+        let item_len = item.chars().count();
+        if current_len > 0 && current_len + 3 + item_len > width {
+            out.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        if current_len > 0 {
+            current.push(("   ".to_string(), None));
+            current_len += 3;
+        }
+        current.push((item, Some(read_pole_color(pole.color_idx))));
+        current_len += item_len;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    // Quiet blank line between the legend and the first bead.
+    out.push(Vec::new());
+    out
+}
+
+fn flow_legend_plain_lines(flow: &ReadFlow, width: usize) -> Vec<String> {
+    flow_legend_layout(flow, width)
+        .into_iter()
+        .map(|segments| {
+            segments
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn flow_legend_tui_lines(flow: &ReadFlow, width: usize) -> Vec<TuiLine<'static>> {
+    flow_legend_layout(flow, width)
+        .into_iter()
+        .map(|segments| {
+            let spans: Vec<Span<'static>> = segments
+                .into_iter()
+                .map(|(text, color)| match color {
+                    Some(color) => Span::styled(text, Style::default().fg(color)),
+                    None => Span::raw(text),
+                })
+                .collect();
+            TuiLine::from(spans)
+        })
+        .collect()
 }
 
 fn clean_title_ws(title: &str) -> String {
@@ -589,7 +688,7 @@ fn select_flow_poles(
     });
     let mut selected: Vec<SelectedFlowPole> = Vec::new();
     for (_, idx) in scored {
-        if selected.len() >= 3 {
+        if selected.len() >= 4 {
             break;
         }
         let group = &groups[idx];
@@ -4155,10 +4254,52 @@ impl GridApp {
         let Some(groups) = self.read_lens_groups.as_ref() else {
             self.read_flow = None;
             self.read_mention_focus = None;
+            self.sync_read_legend();
             return;
         };
         self.read_flow = build_read_flow(engine.data(), &groups.groups, read);
         self.read_mention_focus = None;
+        self.sync_read_legend();
+    }
+
+    fn sync_read_legend(&mut self) {
+        let should_insert = self.should_use_flow_gutter();
+        let width = if self.read_width > 0 {
+            self.read_width
+        } else {
+            read_wrap_width(self.view_w as usize)
+        };
+        let legend_lines = if should_insert {
+            self.read_flow
+                .as_ref()
+                .map(|flow| flow_legend_plain_lines(flow, width))
+        } else {
+            None
+        };
+        let Some(read) = self.read.as_mut() else {
+            return;
+        };
+        let old_legend = read.legend_count;
+        let content_scroll = if old_legend > 0 {
+            read.scroll_line.saturating_sub(old_legend)
+        } else {
+            read.scroll_line
+        };
+        read.remove_legend_at_top();
+        if let Some(lines) = legend_lines {
+            read.insert_legend_at_top(&lines);
+        }
+        let new_legend = read.legend_count;
+        read.scroll_line = if new_legend > 0 {
+            if content_scroll == 0 {
+                0
+            } else {
+                content_scroll + new_legend
+            }
+        } else {
+            content_scroll
+        };
+        read.scroll_line = read.scroll_line.min(read.lines.len().saturating_sub(1));
     }
 
     fn read_flow_visible(&self) -> bool {
@@ -4340,6 +4481,7 @@ impl GridApp {
         self.read_mention_focus = snapshot.mention_focus;
         self.read_width = self.desired_read_wrap_width();
         self.view = ViewMode::Read;
+        self.sync_read_legend();
     }
 
     fn reflow_read_if_needed(&mut self, engine: &Engine) {
@@ -4360,22 +4502,33 @@ impl GridApp {
             self.read_width = wrap;
             return;
         };
+        let old_legend = old.legend_count;
+        let content_scroll = if old_legend > 0 {
+            old.scroll_line.saturating_sub(old_legend)
+        } else {
+            old.scroll_line
+        };
         self.read_width = wrap;
         if old.staged {
             self.read = Some(old);
+            self.sync_read_legend();
             return;
         }
         let anchor_bead = old
             .lines
-            .get(old.scroll_line)
+            .get(content_scroll.saturating_add(old_legend))
             .and_then(|l| l.bead_id)
             .unwrap_or(old.target_bead);
         match ReadBuffer::build_wrapped(engine, &old.doc_key, anchor_bead, wrap) {
             Ok(mut next) => {
                 next.scroll_line = *next.bead_starts.get(&anchor_bead).unwrap_or(&0);
                 self.read = Some(next);
+                self.sync_read_legend();
             }
-            Err(_) => self.read = Some(old),
+            Err(_) => {
+                self.read = Some(old);
+                self.sync_read_legend();
+            }
         }
     }
 
@@ -4718,6 +4871,7 @@ impl GridApp {
             KeyCode::Char('h') => {
                 self.read_highlight_enabled = !self.read_highlight_enabled;
                 self.read_message = None;
+                self.sync_read_legend();
                 self.reflow_read_if_needed(engine);
             }
             KeyCode::Char('n') => self.focus_mention_step(true),
@@ -5908,6 +6062,7 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
         } else {
             None
         };
+        let legend_rows = flow.map(|f| flow_legend_tui_lines(f, col_w as usize));
         let start = read.scroll_line;
         let mut margin_rows: Vec<(u16, Vec<usize>)> = Vec::new();
         let mut gutter_labels: Vec<(u16, String, Color, u16)> = Vec::new();
@@ -5919,6 +6074,15 @@ fn draw_read(frame: &mut Frame<'_>, app: &GridApp, _engine: &Engine) {
             .take(body_h)
             .enumerate()
         {
+            if idx < read.legend_count {
+                let rendered = legend_rows
+                    .as_ref()
+                    .and_then(|rows| rows.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| TuiLine::from(""));
+                lines.push(rendered);
+                continue;
+            }
             if let Some(flow) = flow {
                 if let Some(bead_id) = line.bead_id {
                     if let Some(bars) = flow.margin_bars.get(&bead_id) {
@@ -6594,6 +6758,7 @@ mod tests {
             target_bead: 0,
             scroll_line: 0,
             staged: false,
+            legend_count: 0,
         }
     }
 
@@ -7168,6 +7333,7 @@ mod tests {
             target_bead: 0,
             scroll_line: 3,
             staged: false,
+            legend_count: 0,
         }
     }
 
@@ -7387,6 +7553,13 @@ mod tests {
         );
         flow_push_pair(
             &mut items,
+            "pole_delta",
+            "Pole Delta",
+            flow_axis(3),
+            "Pole Delta document.",
+        );
+        flow_push_pair(
+            &mut items,
             "concept_alpha",
             "Concept Alpha",
             flow_axis(0),
@@ -7441,7 +7614,9 @@ mod tests {
         let mut board = Board::new("flow");
         board.put(
             source,
-            Cell::source(r#"@"Pole Alpha" + @"Pole Beta" + @"Pole Gamma""#),
+            Cell::source(
+                r#"@"Pole Alpha" + @"Pole Beta" + @"Pole Gamma" + @"Pole Delta""#,
+            ),
         );
         let mut app = GridApp::new(board, baseline);
         app.cursor = source;
@@ -7462,9 +7637,9 @@ mod tests {
         let (_tmp, _dir, engine, app) = open_flow_fixture();
         let book_ids = engine.data().doc_bead_ids("book");
         let flow = app.read_flow.as_ref().expect("flow should be active");
-        assert_eq!(flow.poles.len(), 3);
+        assert_eq!(flow.poles.len(), 4);
         let labels: BTreeSet<&str> = flow.poles.iter().map(|p| p.label.as_str()).collect();
-        for expected in ["Pole Alpha", "Pole Beta", "Pole Gamma"] {
+        for expected in ["Pole Alpha", "Pole Beta", "Pole Gamma", "Pole Delta"] {
             assert!(labels.contains(expected), "missing pole {expected}: {labels:?}");
         }
         let alpha_idx = flow
@@ -7524,6 +7699,7 @@ mod tests {
         assert_eq!(read_pole_color(0), Color::LightRed);
         assert_eq!(read_pole_color(1), Color::LightBlue);
         assert_eq!(read_pole_color(2), Color::Green);
+        assert_eq!(read_pole_color(3), Color::Yellow);
     }
 
     #[test]
@@ -7618,6 +7794,94 @@ mod tests {
         assert!(
             text_start.starts_with("Beta Ray"),
             "bead text must start immediately on line 0 without an extra header row: {text_start:?}"
+        );
+    }
+
+    #[test]
+    fn flow_legend_above_first_bead_and_hidden_on_h_off_or_explain() {
+        let (_tmp, _dir, mut engine, mut app) = open_flow_fixture();
+        app.view_w = 120;
+        app.view_h = 24;
+        app.reflow_read_if_needed(&engine);
+        app.read.as_mut().unwrap().scroll_line = 0;
+        assert!(
+            app.read.as_ref().unwrap().legend_count > 0,
+            "flow legend must be inserted above bead 1"
+        );
+        let flow = app.read_flow.as_ref().unwrap();
+        let narrow_lines = flow_legend_plain_lines(flow, 20);
+        assert!(
+            narrow_lines.len() > 3,
+            "legend should wrap onto multiple lines on narrow measure"
+        );
+
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let draw_and_row = |app: &GridApp,
+                            engine: &Engine,
+                            y: u16,
+                            terminal: &mut Terminal<TestBackend>|
+         -> String {
+            terminal
+                .draw(|frame| draw_read(frame, app, engine))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..120)
+                .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol().to_string()))
+                .collect()
+        };
+        let legend_row = draw_and_row(&app, &engine, 1, &mut terminal);
+        assert!(
+            legend_row.contains("● Pole Alpha")
+                && legend_row.contains("● Pole Beta")
+                && legend_row.contains("● Pole Gamma")
+                && legend_row.contains("● Pole Delta"),
+            "legend row missing pole labels: {legend_row:?}"
+        );
+        let blank_row = draw_and_row(&app, &engine, 2, &mut terminal);
+        assert!(
+            blank_row.trim().is_empty(),
+            "blank line expected between legend and bead 1: {blank_row:?}"
+        );
+        let first_bead_row = draw_and_row(&app, &engine, 3, &mut terminal);
+        assert!(
+            !first_bead_row.contains('●') && first_bead_row.contains("filler"),
+            "bead 1 should start right below legend: {first_bead_row:?}"
+        );
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_read_key(&mut engine, key(KeyCode::Char('h')))
+            .unwrap();
+        assert_eq!(app.read.as_ref().unwrap().legend_count, 0);
+        app.read.as_mut().unwrap().scroll_line = 0;
+        let no_highlight_row = draw_and_row(&app, &engine, 1, &mut terminal);
+        assert!(
+            !no_highlight_row.contains('●'),
+            "legend must hide when h is off: {no_highlight_row:?}"
+        );
+
+        app.handle_read_key(&mut engine, key(KeyCode::Char('h')))
+            .unwrap();
+        assert!(app.read.as_ref().unwrap().legend_count > 0);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        app.explain_client = Some(Arc::new(MockExplainClient {
+            calls: calls.clone(),
+        }));
+        app.handle_read_key(&mut engine, key(KeyCode::Char('s')))
+            .unwrap();
+        assert!(app.read_show_explained);
+        let explained_row = draw_and_row(&app, &engine, 1, &mut terminal);
+        assert!(
+            !explained_row.contains('●'),
+            "legend must hide in Explained view: {explained_row:?}"
+        );
+        app.handle_read_key(&mut engine, key(KeyCode::Char('s')))
+            .unwrap();
+        app.read.as_mut().unwrap().scroll_line = 0;
+        let restored_row = draw_and_row(&app, &engine, 1, &mut terminal);
+        assert!(
+            restored_row.contains("● Pole Alpha"),
+            "legend must return when leaving Explained view: {restored_row:?}"
         );
     }
 

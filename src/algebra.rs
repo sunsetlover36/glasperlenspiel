@@ -2105,7 +2105,10 @@ pub fn subtract(data: &CartridgeData, a: &Crystal, b: &Crystal, mode: LawMode) -
     core.outer_scale = a.core.outer_scale;
     // Orthogonal rejection already removed B's direction in centered space;
     // keep only a directional guard penalized if a candidate aligns more with
-    // B than with the remaining positive A direction.
+    // B than with the remaining positive A direction. Preserve any guards
+    // inherited from `a` so chained subtractions `(A - B) - C` suppress both
+    // B's and C's territory.
+    core.guard.extend(a.core.guard.iter().cloned());
     core.guard.extend(b.core.pos.iter().cloned());
     let mut excluded = a
         .core

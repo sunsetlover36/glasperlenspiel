@@ -9090,6 +9090,132 @@ fn frontier_amputates_negated_and_subtracted_poles() {
     assert_eq!(sub_probe.witnesses[0].doc_key, "multi3");
 }
 
+#[test]
+fn chained_subtraction_preserves_guards_and_suppresses_both_territories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("chained_guard");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_signed_pair(&mut items, "pole_a", "Pole A", 2000, unit(0));
+    add_signed_pair(&mut items, "pole_b", "Pole B", 2001, unit(1));
+    add_signed_pair(&mut items, "pole_c", "Pole C", 2002, unit(2));
+    add_signed_pair(&mut items, "pole_d", "Pole D", 2003, unit(3));
+    // Strongly aligned with the territory of Pole B while still resonating
+    // with the surviving poles A and D.
+    add_signed_pair(
+        &mut items,
+        "b_territory",
+        "B Territory",
+        2004,
+        vec![0.34, 0.40, 0.0, 0.34, 0.0, 0.0, 0.0, 0.76],
+    );
+    // Same for Pole C.
+    add_signed_pair(
+        &mut items,
+        "c_territory",
+        "C Territory",
+        2005,
+        vec![0.34, 0.0, 0.40, 0.34, 0.0, 0.0, 0.0, 0.76],
+    );
+    // Survives removal of B and C; should become the frontier winner.
+    add_signed_pair(
+        &mut items,
+        "ad_top",
+        "AD Top",
+        2006,
+        vec![0.34, 0.0, 0.0, 0.33, 0.0, 0.0, 0.0, 0.88],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    let baseline = {
+        let data = engine.data();
+        frontier::crystal_from_docs(
+            data,
+            &[
+                ("pole_a", 1.0),
+                ("pole_b", 1.0),
+                ("pole_c", 1.0),
+                ("pole_d", 1.0),
+            ],
+        )
+        .unwrap()
+    };
+    let base_report = frontier::sharp_frontier(engine.data(), &baseline, 10);
+    assert!(base_report
+        .hits
+        .iter()
+        .any(|h| h.doc_key == "b_territory"));
+    assert!(base_report
+        .hits
+        .iter()
+        .any(|h| h.doc_key == "c_territory"));
+    assert_ne!(base_report.hits[0].doc_key, "ad_top");
+
+    let expr = r#"(((@"Pole A" + @"Pole B" + @"Pole C" + @"Pole D") - @"Pole B") - @"Pole C")"#;
+    let lens = match engine.execute(expr).unwrap() {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected crystal, got {:?}", other),
+    };
+    let guard_docs: Vec<String> = lens
+        .core
+        .guard
+        .iter()
+        .filter_map(|w| w.doc_key.clone())
+        .collect();
+    assert!(
+        guard_docs.iter().any(|d| d == "pole_b"),
+        "chained subtraction must retain Pole B guard: {:?}",
+        guard_docs
+    );
+    assert!(
+        guard_docs.iter().any(|d| d == "pole_c"),
+        "chained subtraction must add Pole C guard: {:?}",
+        guard_docs
+    );
+
+    let data = engine.data();
+    let poles = frontier::analyze_lens(data, &lens);
+    let group_docs: Vec<String> = poles
+        .groups
+        .iter()
+        .filter_map(|g| g.doc_key.clone())
+        .collect();
+    assert_eq!(group_docs.len(), 2, "groups: {:?}", group_docs);
+    assert!(group_docs.iter().any(|d| d == "pole_a"));
+    assert!(group_docs.iter().any(|d| d == "pole_d"));
+    assert!(!poles.neg_vectors.is_empty());
+
+    let report = frontier::sharp_frontier(data, &lens, 10);
+    assert_eq!(
+        report.hits[0].doc_key, "ad_top",
+        "B/C territory must be suppressed by retained guards: {:?}",
+        report.hits
+    );
+    let top_score = report.hits[0].score;
+    for hit in &report.hits {
+        if hit.doc_key == "b_territory" || hit.doc_key == "c_territory" {
+            assert!(
+                hit.score < top_score,
+                "{} should be penalized below ad_top: {} vs {}",
+                hit.doc_key,
+                hit.score,
+                top_score
+            );
+        }
+    }
+
+    let probe_expr = format!("?{}", expr);
+    let probe = match engine.execute(&probe_expr).unwrap() {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected probe crystal, got {:?}", other),
+    };
+    assert_eq!(
+        probe.witnesses[0].doc_key, "ad_top",
+        "Sharp Frontier probe must suppress B and C territory: {:?}",
+        probe.witnesses
+    );
+}
+
 fn build_reader_fixture() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("reader_canon");

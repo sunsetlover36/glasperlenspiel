@@ -3768,6 +3768,13 @@ struct GridUndo {
     engine: EngineStateSnapshot,
 }
 
+#[derive(Clone, Debug)]
+struct LatchResetWatch {
+    generation: u64,
+    before: HashMap<Pos, Option<String>>,
+    clocked: HashSet<Pos>,
+}
+
 enum CrawlerMsg {
     Fetched {
         pos: Pos,
@@ -3879,6 +3886,7 @@ struct GridApp {
     eval_rx: mpsc::Receiver<EvalMsg>,
     eval_generation: u64,
     eval_inflight: HashSet<Pos>,
+    pending_latch_watch: Option<LatchResetWatch>,
     request_exit: bool,
     view_w: u16,
     view_h: u16,
@@ -3932,6 +3940,7 @@ impl GridApp {
             eval_rx,
             eval_generation: 0,
             eval_inflight: HashSet::new(),
+            pending_latch_watch: None,
             request_exit: false,
             view_w: 80,
             view_h: 20,
@@ -4012,6 +4021,15 @@ impl GridApp {
                     self.cycle_cells = cycle_cells;
                     self.eval_inflight.clear();
                     self.update_sinks();
+                    if self
+                        .pending_latch_watch
+                        .as_ref()
+                        .is_some_and(|w| w.generation == generation)
+                    {
+                        if let Some(watch) = self.pending_latch_watch.take() {
+                            self.apply_latch_input_resets(&watch.before, &watch.clocked);
+                        }
+                    }
                 }
             }
         }
@@ -4020,6 +4038,7 @@ impl GridApp {
     fn reset_eval_state(&mut self, engine: &mut Engine, reset_sinks: bool) -> crate::Result<()> {
         self.cache.clear();
         self.cycle_cells.clear();
+        self.pending_latch_watch = None;
         self.deps_rev = build_rev_deps(&self.board);
         if reset_sinks {
             self.sink_prev.clear();
@@ -4073,6 +4092,20 @@ impl GridApp {
         old_board: Option<&Board>,
         old_rev: Option<&HashMap<Pos, Vec<Pos>>>,
     ) {
+        self.recompute_after_with_clocked(engine, changed, old_board, old_rev, &[]);
+    }
+
+    fn recompute_after_with_clocked(
+        &mut self,
+        engine: &mut Engine,
+        changed: &[Pos],
+        old_board: Option<&Board>,
+        old_rev: Option<&HashMap<Pos, Vec<Pos>>>,
+        clocked_latches: &[Pos],
+    ) {
+        let before_latches =
+            self.latch_input_signatures(old_board.unwrap_or(&self.board));
+        let clocked_latches: HashSet<Pos> = clocked_latches.iter().copied().collect();
         let mut seeds: BTreeSet<Pos> = changed.iter().copied().collect();
         for &pos in changed {
             if let Some(old) = old_board {
@@ -4101,6 +4134,17 @@ impl GridApp {
             let board_snapshot = self.board.clone();
             let cache_snapshot = self.cache.clone();
             let cycle_snapshot = self.cycle_cells.clone();
+            if dirty_set.is_empty() {
+                let _ = self.spawn_async_eval(
+                    engine,
+                    board_snapshot,
+                    cache_snapshot,
+                    dirty_set.clone(),
+                    cycle_snapshot,
+                );
+                self.pending_latch_watch = None;
+                return;
+            }
             if self
                 .spawn_async_eval(
                     engine,
@@ -4111,9 +4155,15 @@ impl GridApp {
                 )
                 .is_ok()
             {
+                self.pending_latch_watch = Some(LatchResetWatch {
+                    generation: self.eval_generation,
+                    before: before_latches,
+                    clocked: clocked_latches,
+                });
                 return;
             }
         }
+        self.pending_latch_watch = None;
         let mut cycle_tmp = self.cycle_cells.clone();
         let mut stack = Vec::new();
         for pos in self.board.cells.keys() {
@@ -4131,6 +4181,7 @@ impl GridApp {
         }
         self.cycle_cells = cycle_tmp;
         self.update_sinks();
+        self.apply_latch_input_resets(&before_latches, &clocked_latches);
     }
 
     fn update_sinks(&mut self) {
@@ -4434,7 +4485,13 @@ impl GridApp {
             self.apply_latch_state(pos, update);
             changed.push(pos);
         }
-        self.recompute_after(engine, &changed, Some(&old_board), Some(&old_rev));
+        self.recompute_after_with_clocked(
+            engine,
+            &changed,
+            Some(&old_board),
+            Some(&old_rev),
+            &latches,
+        );
         Ok(())
     }
 
@@ -4815,6 +4872,60 @@ impl GridApp {
         self.accumulate_bead(engine, &target_name, mode, bead)
     }
 
+    fn latch_input_signature(&self, board: &Board, pos: Pos) -> Option<String> {
+        let Cell::Latch { rot, .. } = board.get(pos)? else {
+            return None;
+        };
+        let driver = resolve_unary_driver(board, pos, *rot)
+            .ok()
+            .flatten()?;
+        let ev = self.cache.get(&driver)?;
+        Some(format!("{driver:?}|{ev:?}"))
+    }
+
+    fn latch_input_signatures(&self, board: &Board) -> HashMap<Pos, Option<String>> {
+        board
+            .cells
+            .iter()
+            .filter_map(|(&pos, cell)| {
+                if matches!(cell, Cell::Latch { .. }) {
+                    Some((pos, self.latch_input_signature(board, pos)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn apply_latch_input_resets(
+        &mut self,
+        before: &HashMap<Pos, Option<String>>,
+        clocked: &HashSet<Pos>,
+    ) {
+        if before.is_empty() {
+            return;
+        }
+        let after = self.latch_input_signatures(&self.board);
+        for (pos, old_sig) in before {
+            if clocked.contains(pos) {
+                continue;
+            }
+            let Some(new_sig) = after.get(pos) else {
+                continue;
+            };
+            if old_sig == new_sig {
+                continue;
+            }
+            if matches!(self.board.get(*pos), Some(Cell::Latch { .. })) {
+                // Upstream circuit changed: keep the latched value as the new
+                // starting point, but discard the old orbit trail so period
+                // and step counts no longer describe the previous circuit.
+                let rt = self.board.latch_runtime.entry(*pos).or_default();
+                *rt = LatchRuntime::default();
+            }
+        }
+    }
+
     fn latch_update_from_cache(
         &self,
         engine: &Engine,
@@ -4882,7 +4993,13 @@ impl GridApp {
         self.push_undo(engine);
         self.ensure_latch_history(engine, pos);
         self.apply_latch_state(pos, update);
-        self.recompute_after(engine, &[pos], Some(&old_board), Some(&old_rev));
+        self.recompute_after_with_clocked(
+            engine,
+            &[pos],
+            Some(&old_board),
+            Some(&old_rev),
+            &[pos],
+        );
         Ok(self.latch_summary(pos))
     }
 
@@ -10305,6 +10422,76 @@ mod tests {
         let rt = app.board.latch_runtime.get(&r).unwrap();
         assert_eq!(rt.steps, 1);
         assert_eq!(rt.period, Some(1));
+    }
+
+    #[test]
+    fn latch_history_resets_when_upstream_circuit_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 4);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let (board, r, sink) = latch_feedback_board();
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.async_explain = false;
+        app.view_w = 120;
+        app.view_h = 20;
+        app.reset_eval_state(&mut engine, true).unwrap();
+
+        let first_top = app
+            .cache
+            .get(&sink)
+            .and_then(|e| e.top_bead)
+            .expect("sink should evaluate in feedback loop");
+        let mut target = first_top;
+        app.cursor = r;
+        for _ in 0..8 {
+            app.set_latch_seed(&mut engine, &format!("${}", target));
+            let cur = app
+                .cache
+                .get(&sink)
+                .and_then(|e| e.top_bead)
+                .unwrap_or(target);
+            if cur == target {
+                break;
+            }
+            target = cur;
+        }
+        app.undo_stack.clear();
+        let msg = app.clock_latch(&mut engine, r).unwrap();
+        assert!(msg.contains("fixed point (period 1)"), "got {msg:?}");
+        let rt = app.board.latch_runtime.get(&r).unwrap();
+        assert_eq!(rt.period, Some(1));
+        assert_eq!(rt.steps, 1);
+        assert_eq!(rt.orbit_history.len(), 2);
+
+        let latched_before = match app.board.get(r) {
+            Some(Cell::Latch { value, .. }) => value.clone(),
+            _ => unreachable!(),
+        };
+        let plus = Pos::new(1, 0);
+        app.apply_edit(&mut engine, &[plus], |board| {
+            board.put(plus, Cell::operator(GridOp::Bridge));
+        })
+        .unwrap();
+
+        let rt = app.board.latch_runtime.get(&r).unwrap();
+        assert_eq!(rt.steps, 0, "upstream edit must clear step count");
+        assert_eq!(rt.period, None, "upstream edit must clear period");
+        assert!(
+            rt.orbit_history.is_empty(),
+            "upstream edit must clear orbit history"
+        );
+        assert!(rt.orbit_titles.is_empty());
+        let latched_after = match app.board.get(r) {
+            Some(Cell::Latch { value, .. }) => value.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            latched_after, latched_before,
+            "reset must keep the current latched value as the new starting point"
+        );
     }
 
     #[test]

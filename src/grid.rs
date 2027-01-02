@@ -4129,7 +4129,31 @@ impl GridApp {
             self.cycle_cells.remove(p);
         }
         self.deps_rev = new_rev;
-        let dirty_set: HashSet<Pos> = dirty.iter().copied().collect();
+        let mut dirty_set: HashSet<Pos> = dirty.iter().copied().collect();
+        let mut before_latches = before_latches;
+        let mut clocked_latches = clocked_latches;
+
+        // If a previous async generation is still pending, union its dirty
+        // cells into the new generation's work set. Its result will be
+        // discarded, so the latest generation must recompute both circuits.
+        let prev_inflight = self.eval_inflight.clone();
+        if !prev_inflight.is_empty() {
+            dirty_set.extend(prev_inflight.iter().copied());
+            for p in &prev_inflight {
+                self.cache.remove(p);
+                self.cycle_cells.remove(p);
+            }
+        }
+        if let Some(prev_watch) = self.pending_latch_watch.take() {
+            // Keep the earliest pre-change signature for any latch that was
+            // already pending, and never lose a clocked latch position from
+            // the superseded generation.
+            for (pos, sig) in prev_watch.before {
+                before_latches.insert(pos, sig);
+            }
+            clocked_latches.extend(prev_watch.clocked);
+        }
+
         if self.async_eval {
             let board_snapshot = self.board.clone();
             let cache_snapshot = self.cache.clone();
@@ -8684,6 +8708,82 @@ mod tests {
             "stale generation must not overwrite current cache"
         );
         assert!(app.eval_inflight.is_empty());
+    }
+
+    #[test]
+    fn async_eval_unions_pending_cells_across_superseded_generations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+
+        let src_a = Pos::new(0, 0);
+        let sink_a = Pos::new(1, 0);
+        let src_b = Pos::new(0, 3);
+        let sink_b = Pos::new(1, 3);
+        let mut board = Board::new("async-disjoint");
+        board.put(src_a, Cell::source(r#"@"Doc 0""#));
+        board.put(sink_a, Cell::Sink);
+        board.put(src_b, Cell::source(r#"@"Doc 0""#));
+        board.put(sink_b, Cell::Sink);
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        assert!(app.cache.contains_key(&src_a));
+        assert!(app.cache.contains_key(&src_b));
+
+        app.async_eval = true;
+        app.undo_stack.clear();
+        // gen 1: edit only circuit A.
+        app.apply_edit(&mut engine, &[src_a], |b| {
+            b.put(src_a, Cell::source(r#"@"Doc 1""#));
+        })
+        .unwrap();
+        assert!(app.eval_inflight.contains(&src_a));
+        assert!(app.eval_inflight.contains(&sink_a));
+        assert!(!app.eval_inflight.contains(&src_b));
+        let gen1 = app.eval_generation;
+
+        // gen 2: edit only disjoint circuit B before gen 1 completes.
+        app.apply_edit(&mut engine, &[src_b], |b| {
+            b.put(src_b, Cell::source(r#"@"Doc 1""#));
+        })
+        .unwrap();
+        assert!(app.eval_generation > gen1);
+        // Both circuits stay in the pending spinner set for the latest gen.
+        assert!(app.eval_inflight.contains(&src_a));
+        assert!(app.eval_inflight.contains(&sink_a));
+        assert!(app.eval_inflight.contains(&src_b));
+        assert!(app.eval_inflight.contains(&sink_b));
+        assert!(app.cache.get(&src_a).is_none());
+        assert!(app.cache.get(&src_b).is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.eval_inflight.is_empty() && std::time::Instant::now() < deadline {
+            app.poll_eval_messages();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.eval_inflight.is_empty(), "latest worker timed out");
+        for (pos, expected) in [
+            (src_a, "Doc 1"),
+            (sink_a, "Doc 1"),
+            (src_b, "Doc 1"),
+            (sink_b, "Doc 1"),
+        ] {
+            let ev = app
+                .cache
+                .get(&pos)
+                .unwrap_or_else(|| panic!("missing cache entry for {:?}", pos));
+            assert!(ev.error.is_none(), "eval error at {:?}: {:?}", pos, ev.error);
+            assert!(
+                ev.top_title.contains(expected),
+                "expected {:?} at {:?}, got {:?}",
+                expected,
+                pos,
+                ev.top_title
+            );
+        }
     }
 
     #[test]

@@ -3210,12 +3210,54 @@ struct GridInspect {
     witnesses: Vec<InspectWitness>,
 }
 
+#[derive(Clone, Debug)]
+struct StepperEntry {
+    bead_id: usize,
+    title: String,
+}
+
+#[derive(Clone, Debug)]
+struct StepperListOverlay {
+    pos: Pos,
+    mode: StepperMode,
+    items: Vec<StepperEntry>,
+    active: usize,
+    selected: usize,
+    scroll: usize,
+    picker: bool,
+}
+
+impl StepperListOverlay {
+    fn cursor_index(&self) -> usize {
+        if self.picker {
+            self.selected
+        } else {
+            self.active
+        }
+    }
+
+    fn clamp_scroll(&mut self, visible: usize) {
+        let visible = visible.max(1);
+        let max = self.items.len().saturating_sub(visible);
+        if self.picker {
+            if self.selected < self.scroll {
+                self.scroll = self.selected;
+            } else if self.selected >= self.scroll + visible {
+                self.scroll = self.selected + 1 - visible;
+            }
+        }
+        self.scroll = self.scroll.min(max);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GridMode {
     Normal,
     Input,
     Picker,
     Inspect,
+    StepperInspect,
+    StepperPicker,
     Result,
     CrawlerConfig,
     Help,
@@ -3506,6 +3548,7 @@ struct GridUi {
     accum_mode: Option<ValveMode>,
     picker: Option<GridPicker>,
     inspect: Option<GridInspect>,
+    stepper_list: Option<StepperListOverlay>,
     crawler_settings: Option<CrawlerSettings>,
     result_lines: Vec<String>,
     message: Option<String>,
@@ -3521,6 +3564,7 @@ impl Default for GridUi {
             accum_mode: None,
             picker: None,
             inspect: None,
+            stepper_list: None,
             crawler_settings: None,
             result_lines: Vec::new(),
             message: None,
@@ -5331,6 +5375,190 @@ impl GridApp {
         }
     }
 
+    fn open_stepper_overlay(
+        &mut self,
+        engine: &Engine,
+        ui: &mut GridUi,
+        picker: bool,
+    ) -> bool {
+        let Some(Cell::Stepper {
+            mode,
+            index,
+            orientation,
+        }) = self.board.get(self.cursor).cloned()
+        else {
+            return false;
+        };
+        let driver = match resolve_unary_driver(&self.board, self.cursor, orientation) {
+            Ok(d) => d,
+            Err(e) => {
+                ui.message = Some(format!("! {}", e));
+                return false;
+            }
+        };
+        let Some(driver_pos) = driver else {
+            ui.message = Some("stepper has no input".to_string());
+            return false;
+        };
+        let Some(input_eval) = self.cache.get(&driver_pos) else {
+            ui.message = Some("stepper input is not evaluated yet".to_string());
+            return false;
+        };
+        let seq = match stepper_sequence(engine.data(), engine.law, input_eval, mode) {
+            Ok(seq) => seq,
+            Err(e) => {
+                ui.message = Some(format!("! {}", e));
+                return false;
+            }
+        };
+        if seq.is_empty() {
+            ui.message = Some("stepper list is empty".to_string());
+            return false;
+        }
+        let data = engine.data();
+        let items: Vec<StepperEntry> = seq
+            .into_iter()
+            .filter_map(|bead_id| {
+                if bead_id >= data.len() {
+                    return None;
+                }
+                let b = data.bead(bead_id);
+                Some(StepperEntry {
+                    bead_id,
+                    title: b.title.clone(),
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            ui.message = Some("stepper list is empty".to_string());
+            return false;
+        }
+        let active = index % items.len();
+        let selected = active;
+        ui.stepper_list = Some(StepperListOverlay {
+            pos: self.cursor,
+            mode,
+            items,
+            active,
+            selected,
+            scroll: selected.saturating_sub(4),
+            picker,
+        });
+        ui.mode = if picker {
+            GridMode::StepperPicker
+        } else {
+            GridMode::StepperInspect
+        };
+        true
+    }
+
+    fn commit_stepper_picker(&mut self, engine: &mut Engine, ui: &mut GridUi) -> crate::Result<()> {
+        let Some(overlay) = ui.stepper_list.take() else {
+            ui.mode = GridMode::Normal;
+            return Ok(());
+        };
+        let selected = overlay.selected;
+        let pos = overlay.pos;
+        let current = match self.board.get(pos) {
+            Some(Cell::Stepper { index, .. }) => Some(*index),
+            _ => None,
+        };
+        if let Some(cur) = current {
+            if cur != selected {
+                self.apply_edit(engine, &[pos], |board| {
+                    if let Some(Cell::Stepper { index, .. }) = board.cells.get_mut(&pos) {
+                        *index = selected;
+                    }
+                })?;
+            }
+        }
+        self.active_stepper = Some(pos);
+        ui.mode = GridMode::Normal;
+        Ok(())
+    }
+
+    fn handle_stepper_list_key(
+        &mut self,
+        engine: &mut Engine,
+        ui: &mut GridUi,
+        key: KeyEvent,
+    ) -> crate::Result<()> {
+        let Some(mut overlay) = ui.stepper_list.take() else {
+            ui.mode = GridMode::Normal;
+            return Ok(());
+        };
+        let picker = overlay.picker;
+        let len = overlay.items.len();
+        let page = 8usize;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                ui.mode = GridMode::Normal;
+                return Ok(());
+            }
+            KeyCode::Char('i') if !picker => {
+                ui.mode = GridMode::Normal;
+                return Ok(());
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if picker {
+                    if overlay.selected + 1 < len {
+                        overlay.selected += 1;
+                    }
+                    overlay.clamp_scroll(page);
+                } else {
+                    overlay.scroll = overlay.scroll.saturating_add(1).min(len.saturating_sub(page));
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if picker {
+                    overlay.selected = overlay.selected.saturating_sub(1);
+                    overlay.clamp_scroll(page);
+                } else {
+                    overlay.scroll = overlay.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::PageDown => {
+                if picker {
+                    overlay.selected = (overlay.selected + page).min(len.saturating_sub(1));
+                    overlay.clamp_scroll(page);
+                } else {
+                    overlay.scroll = overlay.scroll.saturating_add(page).min(len.saturating_sub(page));
+                }
+            }
+            KeyCode::PageUp => {
+                if picker {
+                    overlay.selected = overlay.selected.saturating_sub(page);
+                    overlay.clamp_scroll(page);
+                } else {
+                    overlay.scroll = overlay.scroll.saturating_sub(page);
+                }
+            }
+            KeyCode::Char('g') => {
+                if picker {
+                    overlay.selected = 0;
+                    overlay.clamp_scroll(page);
+                } else {
+                    overlay.scroll = 0;
+                }
+            }
+            KeyCode::Char('G') => {
+                if picker {
+                    overlay.selected = len.saturating_sub(1);
+                    overlay.clamp_scroll(page);
+                } else {
+                    overlay.scroll = len.saturating_sub(page);
+                }
+            }
+            KeyCode::Enter if picker => {
+                ui.stepper_list = Some(overlay);
+                return self.commit_stepper_picker(engine, ui);
+            }
+            _ => {}
+        }
+        ui.stepper_list = Some(overlay);
+        Ok(())
+    }
+
     fn build_picker_items(engine: &Engine) -> Vec<GridPickerItem> {
         let data = engine.data();
         let mut items = Vec::new();
@@ -5846,6 +6074,13 @@ impl GridApp {
                 Some(Cell::Crawler { .. }) => {
                     self.open_crawler_settings(ui);
                 }
+                Some(Cell::Stepper { .. }) => {
+                    if !self.open_stepper_overlay(engine, ui, true) {
+                        ui.message.get_or_insert_with(|| {
+                            "stepper: no evaluated list".to_string()
+                        });
+                    }
+                }
                 Some(Cell::Source { .. } | Cell::Sink) => {
                     match self.open_cursor_target(engine) {
                         Ok(true) => {}
@@ -5863,19 +6098,23 @@ impl GridApp {
                         Err(e) => ui.message = Some(format!("! {}", e)),
                     }
                 }
-                Some(Cell::Operator { .. })
-                | Some(Cell::Stepper { .. })
-                | Some(Cell::Valve { .. })
-                | Some(Cell::Wire) => {
-                    ui.message = Some("Enter: Source/Sink open · C settings · i inspect".to_string());
+                Some(Cell::Operator { .. }) | Some(Cell::Valve { .. }) | Some(Cell::Wire) => {
+                    ui.message = Some(
+                        "Enter: Source/Sink open · Stepper picker · C settings · i inspect"
+                            .to_string(),
+                    );
                 }
                 None => {
                     ui.message = Some("nothing to open".to_string());
                 }
             },
             KeyCode::Char('i') => {
-                ui.inspect = Some(self.inspect_cursor(engine));
-                ui.mode = GridMode::Inspect;
+                if matches!(self.board.get(self.cursor), Some(Cell::Stepper { .. })) {
+                    self.open_stepper_overlay(engine, ui, false);
+                } else {
+                    ui.inspect = Some(self.inspect_cursor(engine));
+                    ui.mode = GridMode::Inspect;
+                }
             }
             KeyCode::F(1) => {
                 ui.mode = GridMode::Help;
@@ -5950,6 +6189,9 @@ impl GridApp {
             },
             GridMode::Picker => self.handle_picker_key(engine, ui, key),
             GridMode::Inspect => self.handle_inspect_key(engine, ui, key),
+            GridMode::StepperInspect | GridMode::StepperPicker => {
+                self.handle_stepper_list_key(engine, ui, key)?
+            }
             GridMode::CrawlerConfig => self.handle_crawler_config_key(engine, ui, key)?,
             GridMode::Result => {
                 if matches!(
@@ -6363,6 +6605,11 @@ fn draw_grid(
         GridMode::Inspect => {
             if let Some(inspect) = &ui.inspect {
                 draw_inspect(frame, area, inspect, engine);
+            }
+        }
+        GridMode::StepperInspect | GridMode::StepperPicker => {
+            if let Some(list) = &ui.stepper_list {
+                draw_stepper_list(frame, area, list);
             }
         }
         GridMode::CrawlerConfig => {
@@ -6860,6 +7107,69 @@ fn draw_picker(frame: &mut Frame<'_>, area: Rect, picker: &GridPicker) {
         Paragraph::new(lines).wrap(Wrap { trim: false }),
         inner,
     );
+}
+
+fn draw_stepper_list(frame: &mut Frame<'_>, area: Rect, list: &StepperListOverlay) {
+    let rect = modal_rect(
+        area,
+        88.min(area.width.saturating_sub(4)),
+        20.min(area.height.saturating_sub(4)),
+    );
+    frame.render_widget(Clear, rect);
+    let mut lines: Vec<TuiLine> = Vec::new();
+    let title = if list.picker {
+        "stepper picker"
+    } else {
+        "stepper"
+    };
+    let header_idx = list.cursor_index();
+    lines.push(TuiLine::from(Span::styled(
+        format!(
+            "{} · {} ({}/{}) @{},{}",
+            title,
+            list.mode.as_str(),
+            header_idx + 1,
+            list.items.len(),
+            list.pos.x,
+            list.pos.y
+        ),
+        Style::default().add_modifier(Modifier::DIM),
+    )));
+    let visible = rect.height.saturating_sub(4).max(1) as usize;
+    let max_scroll = list.items.len().saturating_sub(visible);
+    let start = list.scroll.min(max_scroll);
+    for idx in start..(start + visible).min(list.items.len()) {
+        let item = &list.items[idx];
+        let marker = if idx == list.cursor_index() {
+            "▸ "
+        } else {
+            "  "
+        };
+        let style = if idx == list.cursor_index() {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(TuiLine::from(Span::styled(
+            format!("{}{:>4}  {}  ${}", marker, idx + 1, item.title, item.bead_id),
+            style,
+        )));
+    }
+    lines.push(TuiLine::from(Span::styled(
+        if list.picker {
+            "j/k · PgUp/PgDn · g/G · Enter choose · Esc cancel"
+        } else {
+            "j/k scroll · PgUp/PgDn · g/G · Esc/q/i close"
+        },
+        Style::default().add_modifier(Modifier::DIM),
+    )));
+    let inner = Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_inspect(frame: &mut Frame<'_>, area: Rect, inspect: &GridInspect, _engine: &Engine) {
@@ -9008,5 +9318,139 @@ mod tests {
             .unwrap();
         assert!(!app.read_show_explained);
         assert!(app.read_flow_visible());
+    }
+
+    #[test]
+    fn stepper_enter_picker_and_inspect_are_mode_aware() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 4);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Multi-pole stepper: Enter picker jumps directly to the selected
+        // index with a single downstream recompute; Esc cancels; i inspects
+        // the full active list.
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let source = Pos::new(0, 0);
+        let stepper = Pos::new(1, 0);
+        let sink = Pos::new(2, 0);
+        let mut board = Board::new("stepper");
+        board.put(source, Cell::source(r#"@"Doc 0" + @"Doc 1" + @"Doc 2""#));
+        board.put(
+            stepper,
+            Cell::Stepper {
+                mode: StepperMode::Poles,
+                index: 0,
+                orientation: 0,
+            },
+        );
+        board.put(sink, Cell::Sink);
+        let mut app = GridApp::new(board, baseline);
+        app.reset_eval_state(&mut engine, true).unwrap();
+        let mut ui = GridUi::default();
+        app.cursor = stepper;
+
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::StepperPicker);
+        let overlay = ui.stepper_list.as_ref().unwrap();
+        assert!(overlay.picker);
+        assert_eq!(overlay.mode, StepperMode::Poles);
+        assert!(overlay.items.len() >= 3, "poles list: {:?}", overlay.items);
+        assert_eq!(overlay.selected, 0);
+        let target_bead = overlay.items[2].bead_id;
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('j')))
+            .unwrap();
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('j')))
+            .unwrap();
+        assert_eq!(ui.stepper_list.as_ref().unwrap().selected, 2);
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+        assert!(matches!(
+            app.board.get(stepper),
+            Some(Cell::Stepper { index: 2, .. })
+        ));
+        let sink_ev = app.cache.get(&sink).unwrap();
+        assert!(sink_ev.error.is_none(), "downstream sink error: {:?}", sink_ev.error);
+        assert_eq!(sink_ev.top_bead, Some(target_bead));
+
+        // Esc cancels selection without changing the stepper index.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('k')))
+            .unwrap();
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Esc))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+        assert!(matches!(
+            app.board.get(stepper),
+            Some(Cell::Stepper { index: 2, .. })
+        ));
+
+        // i shows the mode's active list (not just one witness) and closes
+        // on i / Esc / q.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('i')))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::StepperInspect);
+        let inspect = ui.stepper_list.as_ref().unwrap();
+        assert!(!inspect.picker);
+        assert_eq!(inspect.mode, StepperMode::Poles);
+        assert_eq!(inspect.active, 2);
+        assert!(inspect.items.len() >= 3);
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('i')))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+
+        // Every stepper mode opens a picker/inspect populated from that
+        // mode's list.
+        for (mode, expr) in [
+            (StepperMode::Witnesses, r#"@"Doc 0""#),
+            (StepperMode::Poles, r#"@"Doc 0" + @"Doc 1" + @"Doc 2""#),
+            (StepperMode::Neighbors, r#"@"Doc 0""#),
+            (StepperMode::Beads, r#"@"Doc 0""#),
+        ] {
+            let tmp2 = tempfile::tempdir().unwrap();
+            let dir2 = tiny_cartridge(tmp2.path(), 4);
+            let mut eng2 = Engine::open(&dir2).unwrap();
+            let base2 = eng2.persistent_symbol_state().unwrap();
+            eng2.begin_sandbox_in_place().unwrap();
+            let mut b = Board::new("stepper-mode");
+            b.put(source, Cell::source(expr));
+            b.put(
+                stepper,
+                Cell::Stepper {
+                    mode,
+                    index: 0,
+                    orientation: 0,
+                },
+            );
+            let mut app2 = GridApp::new(b, base2);
+            app2.reset_eval_state(&mut eng2, true).unwrap();
+            let mut ui2 = GridUi::default();
+            app2.cursor = stepper;
+            app2.handle_key(&mut eng2, &mut ui2, key(KeyCode::Enter))
+                .unwrap();
+            assert_eq!(ui2.mode, GridMode::StepperPicker, "mode {:?}", mode);
+            let ov = ui2.stepper_list.as_ref().unwrap();
+            assert_eq!(ov.mode, mode);
+            assert!(
+                !ov.items.is_empty(),
+                "stepper mode {:?} should populate items",
+                mode
+            );
+            app2.handle_key(&mut eng2, &mut ui2, key(KeyCode::Esc))
+                .unwrap();
+            app2.handle_key(&mut eng2, &mut ui2, key(KeyCode::Char('i')))
+                .unwrap();
+            assert_eq!(ui2.mode, GridMode::StepperInspect, "mode {:?}", mode);
+            let ins = ui2.stepper_list.as_ref().unwrap();
+            assert_eq!(ins.mode, mode);
+            assert!(!ins.items.is_empty());
+            app2.handle_key(&mut eng2, &mut ui2, key(KeyCode::Char('q')))
+                .unwrap();
+            assert_eq!(ui2.mode, GridMode::Normal);
+        }
     }
 }

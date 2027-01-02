@@ -5035,11 +5035,10 @@ impl GridApp {
             return;
         }
         let trimmed = text.trim();
-        let seed = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
+        if trimmed.is_empty() {
+            return;
+        }
+        let seed = Some(trimmed.to_string());
         let old_board = self.board.clone();
         let old_rev = self.deps_rev.clone();
         self.push_undo(engine);
@@ -6711,14 +6710,15 @@ impl GridApp {
                     ui.latch_mode = false;
                     ui.mode = GridMode::Input;
                 }
-                Some(Cell::Latch { value, seed, .. }) => {
-                    ui.input = value.or(seed).unwrap_or_default();
+                Some(Cell::Latch { .. }) => {
+                    // Start empty so typing a new seed never requires clearing
+                    // the previous value first. Empty Enter is a no-op cancel.
+                    ui.input.clear();
                     ui.doc_completion = None;
                     ui.accum_mode = None;
                     ui.note_mode = false;
                     ui.latch_mode = true;
                     ui.mode = GridMode::Input;
-                    refresh_grid_doc_completion(engine, ui);
                 }
                 Some(Cell::Stepper { .. }) => {
                     if !self.open_stepper_overlay(engine, ui, true) {
@@ -6821,7 +6821,9 @@ impl GridApp {
                     ui.doc_completion = None;
                     ui.mode = GridMode::Normal;
                     if std::mem::take(&mut ui.latch_mode) {
-                        self.set_latch_seed(engine, &line);
+                        if !line.trim().is_empty() {
+                            self.set_latch_seed(engine, &line);
+                        }
                     } else if std::mem::take(&mut ui.note_mode) {
                         self.place_note(engine, &line);
                     } else if let Some(mode) = ui.accum_mode.take() {
@@ -10422,6 +10424,97 @@ mod tests {
         let rt = app.board.latch_runtime.get(&r).unwrap();
         assert_eq!(rt.steps, 1);
         assert_eq!(rt.period, Some(1));
+    }
+
+    #[test]
+    fn latch_enter_prompt_opens_empty_and_empty_enter_cancels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let latch = Pos::new(0, 0);
+        let mut board = Board::new("latch-empty-prompt");
+        board.put(
+            latch,
+            Cell::Latch {
+                seed: Some("$0".to_string()),
+                value: Some("$0".to_string()),
+                rot: 0,
+            },
+        );
+        let mut rt = LatchRuntime::default();
+        rt.reset(Some(("doc_0".to_string(), "Doc 0".to_string())));
+        rt.observe("doc_0".to_string(), "Doc 0".to_string());
+        board.latch_runtime.insert(latch, rt.clone());
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.async_explain = false;
+        app.view_w = 100;
+        app.view_h = 20;
+        app.cursor = latch;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        app.board.latch_runtime.insert(latch, rt.clone());
+        let mut ui = GridUi::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Enter opens an empty R prompt (not prefilled with the old seed).
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Input);
+        assert!(ui.latch_mode);
+        assert!(ui.input.is_empty());
+        // Backspace on empty input is a clean no-op.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Backspace))
+            .unwrap();
+        assert!(ui.input.is_empty());
+        // Esc cancels without touching latch state or orbit history.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Esc))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+        assert!(!ui.latch_mode);
+        assert!(matches!(
+            app.board.get(latch),
+            Some(Cell::Latch { seed: Some(s), value: Some(v), .. })
+                if s == "$0" && v == "$0"
+        ));
+        assert_eq!(app.board.latch_runtime.get(&latch), Some(&rt));
+
+        // Empty Enter also cancels and preserves seed/value/history.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+        assert!(matches!(
+            app.board.get(latch),
+            Some(Cell::Latch { seed: Some(s), value: Some(v), .. })
+                if s == "$0" && v == "$0"
+        ));
+        assert_eq!(app.board.latch_runtime.get(&latch), Some(&rt));
+
+        // Non-empty Enter overwrites seed/value and resets orbit counters.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        for ch in "$1".chars() {
+            app.handle_key(
+                &mut engine,
+                &mut ui,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            )
+            .unwrap();
+        }
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+        assert!(matches!(
+            app.board.get(latch),
+            Some(Cell::Latch { seed: Some(s), value: Some(v), .. })
+                if s == "$1" && v == "$1"
+        ));
+        let rt2 = app.board.latch_runtime.get(&latch).unwrap();
+        assert_eq!(rt2.steps, 0);
+        assert_eq!(rt2.period, None);
     }
 
     #[test]

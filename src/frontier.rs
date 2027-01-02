@@ -49,6 +49,8 @@ pub struct LensPoles {
     pub groups: Vec<PoleGroup>,
     /// True when at least two constituent poles are genuinely distant.
     pub multi_pole: bool,
+    /// Corpus-centered, normalized vectors of negated/guarded poles.
+    pub neg_vectors: Vec<Vec<f32>>,
 }
 
 impl LensPoles {
@@ -208,11 +210,37 @@ fn doc_meta(data: &CartridgeData, doc_key: &str) -> Option<(String, Option<i32>,
     Some((b.title.clone(), b.year, first))
 }
 
+/// Positive pole group whose centered vector aligns this closely with a
+/// negated/subtracted vector is considered amputated.
+pub const T_NEG_POLE_AMPUTATE: f32 = 0.85;
+
 /// Decompose a lens crystal into distinct constituent sources grouped by
 /// `doc_key`; anonymous/text poles each remain their own group.
 pub fn analyze_lens(data: &CartridgeData, lens: &Crystal) -> LensPoles {
     let mean = &data.corpus_mean;
     let dim = data.dim;
+    let mut neg_docs: HashSet<String> = HashSet::new();
+    let mut neg_vectors: Vec<Vec<f32>> = Vec::new();
+    // `core.neg` holds explicit negative poles (negative symbol poles /
+    // negation); `core.guard` holds subtracted operand vectors from algebra
+    // `-`. Both amputate a matching positive pole in the frontier optics.
+    for w in lens.core.neg.iter().chain(lens.core.guard.iter()) {
+        if !w.weight.is_finite() || w.weight <= 0.0 || w.vec.len() != dim {
+            continue;
+        }
+        if let Some(dk) = &w.doc_key {
+            neg_docs.insert(dk.clone());
+        }
+        let centered = center_and_normalize(&w.vec, mean);
+        if algebra::norm(&centered) > 1e-6 {
+            neg_vectors.push(centered);
+        }
+    }
+    let is_negated_vector = |v: &[f32]| -> bool {
+        neg_vectors
+            .iter()
+            .any(|nv| dot(v, nv) >= T_NEG_POLE_AMPUTATE)
+    };
     let mut doc_order: Vec<String> = Vec::new();
     let mut doc_acc: HashMap<String, (Vec<f32>, f32)> = HashMap::new();
     let mut anonymous: Vec<Vec<f32>> = Vec::new();
@@ -248,8 +276,11 @@ pub fn analyze_lens(data: &CartridgeData, lens: &Crystal) -> LensPoles {
         } else {
             continue;
         };
+        if neg_docs.contains(&dk) {
+            continue;
+        }
         let centered = center_and_normalize(&raw, mean);
-        if algebra::norm(&centered) <= 1e-6 {
+        if algebra::norm(&centered) <= 1e-6 || is_negated_vector(&centered) {
             continue;
         }
         let member_beads = data
@@ -272,7 +303,7 @@ pub fn analyze_lens(data: &CartridgeData, lens: &Crystal) -> LensPoles {
     });
     for (idx, raw) in anonymous.into_iter().enumerate() {
         let centered = center_and_normalize(&raw, mean);
-        if algebra::norm(&centered) <= 1e-6 {
+        if algebra::norm(&centered) <= 1e-6 || is_negated_vector(&centered) {
             continue;
         }
         groups.push(PoleGroup {
@@ -286,7 +317,11 @@ pub fn analyze_lens(data: &CartridgeData, lens: &Crystal) -> LensPoles {
         && (0..groups.len()).any(|i| {
             ((i + 1)..groups.len()).any(|j| dot(&groups[i].vector, &groups[j].vector) < T_POLE_DISTANCE)
         });
-    LensPoles { groups, multi_pole }
+    LensPoles {
+        groups,
+        multi_pole,
+        neg_vectors,
+    }
 }
 
 fn best_member_bead(data: &CartridgeData, member_beads: &[usize], target: &[f32]) -> Option<usize> {
@@ -384,6 +419,15 @@ fn scan_frontier_raw(
                 Some(v) => v,
                 None => return (None, None),
             };
+            // Suppress territory strongly aligned with a negated / subtracted
+            // pole so `?(me - pole)` does not return the same frontier as `?me`.
+            let max_neg_sim = poles
+                .neg_vectors
+                .iter()
+                .map(|nv| dot(&doc_vec, nv))
+                .filter(|s| s.is_finite())
+                .fold(0.0f32, f32::max);
+            let neg_penalty = 0.5 * max_neg_sim.max(0.0);
             let mut scores: Vec<f32> = poles
                 .groups
                 .iter()
@@ -451,7 +495,8 @@ fn scan_frontier_raw(
                 Some(v) => v,
                 None => return (None, Some(((*doc_key).clone(), s1))),
             };
-            let score = s1 + if independent >= 3 { 0.04 } else { 0.0 };
+            let score =
+                (s1 + if independent >= 3 { 0.04 } else { 0.0 }) - neg_penalty;
             // Keep score order aligned with selected pole order (p1, p2, p3).
             let _ = &mut scores;
             (
@@ -752,6 +797,13 @@ impl LensDocIndex {
                         return None;
                     }
                     if !centered_doc_into(data, doc_key, buf) {
+                        return None;
+                    }
+                    if poles
+                        .neg_vectors
+                        .iter()
+                        .any(|nv| dot(buf, nv) >= T_FAMILIAR)
+                    {
                         return None;
                     }
                     let pole_scores: Vec<f32> = poles

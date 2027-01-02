@@ -8990,6 +8990,106 @@ fn sharp_frontier_falls_back_for_single_or_same_cluster_poles() {
     );
 }
 
+#[test]
+fn frontier_amputates_negated_and_subtracted_poles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("frontier_neg");
+    let mut items: Vec<NewBead> = Vec::new();
+    add_signed_pair(&mut items, "pole_a", "Pole A", 2000, unit(0));
+    add_signed_pair(&mut items, "pole_b", "Pole B", 2001, unit(1));
+    add_signed_pair(&mut items, "pole_c", "Pole C", 2002, unit(2));
+    add_signed_pair(
+        &mut items,
+        "ab_top",
+        "AB Top",
+        2003,
+        vec![0.40, 0.40, 0.0, 0.0, 0.0, 0.0, 0.0, 0.82],
+    );
+    add_signed_pair(
+        &mut items,
+        "multi3",
+        "Multi Three",
+        2004,
+        vec![0.32, 0.30, 0.26, 0.0, 0.0, 0.0, 0.0, 0.85],
+    );
+    add_signed_pair(
+        &mut items,
+        "multi2",
+        "Multi Two",
+        2005,
+        vec![0.30, 0.28, 0.0, 0.0, 0.0, 0.0, 0.0, 0.91],
+    );
+    Cartridge::create(&dir, &items, &[]).unwrap();
+    let mut engine = Engine::open(&dir).unwrap();
+    let data = engine.data();
+
+    let baseline = frontier::crystal_from_docs(
+        data,
+        &[("pole_a", 1.0), ("pole_b", 1.0), ("pole_c", 1.0)],
+    )
+    .unwrap();
+    let base_report = frontier::sharp_frontier(data, &baseline, 10);
+    assert_eq!(base_report.hits[0].doc_key, "ab_top");
+    assert!(base_report.hits.iter().any(|h| h.doc_key == "multi3"));
+
+    // Explicit core.neg pole must be removed from analyzed groups and its
+    // territory suppressed by sharp_frontier.
+    let mut neg_lens = baseline.clone();
+    neg_lens.core.neg.push(WeightedVec {
+        vec: data.centroids.get("pole_a").unwrap().vector.clone(),
+        weight: 1.0,
+        doc_key: Some("pole_a".to_string()),
+    });
+    let neg_poles = frontier::analyze_lens(data, &neg_lens);
+    assert_eq!(neg_poles.groups.len(), 2);
+    assert!(neg_poles
+        .groups
+        .iter()
+        .all(|g| g.doc_key.as_deref() != Some("pole_a")));
+    assert!(!neg_poles.neg_vectors.is_empty());
+    let neg_report = frontier::sharp_frontier(data, &neg_lens, 10);
+    assert!(neg_report.hits.iter().all(|h| h.doc_key != "ab_top"));
+    assert_eq!(neg_report.hits[0].doc_key, "multi3");
+
+    // Algebra subtraction (`me - pole_A`) populates guard/excluded territory;
+    // `?me` and `?(me - pole_A)` must no longer produce the same top hit.
+    let lens = match engine
+        .execute("@\"Pole A\" + @\"Pole B\" + @\"Pole C\" - @\"Pole A\"")
+        .unwrap()
+    {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected lens crystal, got {:?}", other),
+    };
+    let data = engine.data();
+    let sub_poles = frontier::analyze_lens(data, &lens);
+    assert!(sub_poles
+        .groups
+        .iter()
+        .all(|g| g.doc_key.as_deref() != Some("pole_a")));
+    assert_eq!(sub_poles.groups.len(), 2);
+    assert!(!sub_poles.neg_vectors.is_empty());
+    let sub_report = frontier::sharp_frontier(data, &lens, 10);
+    assert_eq!(sub_report.hits[0].doc_key, "multi3");
+    assert!(sub_report.hits.iter().all(|h| h.doc_key != "ab_top"));
+
+    let base_probe = match engine
+        .execute("?(@\"Pole A\" + @\"Pole B\" + @\"Pole C\")")
+        .unwrap()
+    {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected probe crystal, got {:?}", other),
+    };
+    assert_eq!(base_probe.witnesses[0].doc_key, "ab_top");
+    let sub_probe = match engine
+        .execute("?(@\"Pole A\" + @\"Pole B\" + @\"Pole C\" - @\"Pole A\")")
+        .unwrap()
+    {
+        RunResult::Value(Value::Crystal(c)) => c,
+        other => panic!("expected probe crystal, got {:?}", other),
+    };
+    assert_eq!(sub_probe.witnesses[0].doc_key, "multi3");
+}
+
 fn build_reader_fixture() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("reader_canon");

@@ -1096,7 +1096,7 @@ fn grid_lens_crystal(
             let driver = resolve_input_driver(board, pos, Dir::W).ok().flatten()?;
             grid_lens_crystal(engine, board, cache, driver, depth + 1)
         }
-        Cell::Wire | Cell::Note(_) => None,
+        Cell::Wire | Cell::Note(_) | Cell::Latch { .. } => None,
     }
 }
 
@@ -1410,6 +1410,26 @@ pub enum Cell {
         target: Option<String>,
     },
     Note(String),
+    Latch {
+        #[serde(default)]
+        seed: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        rot: u8,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LatchRuntime {
+    /// Doc keys of the clocked states in chronological order (capped at 64).
+    pub orbit_history: Vec<String>,
+    /// Display titles parallel to `orbit_history`.
+    pub orbit_titles: Vec<String>,
+    /// Most recently detected cycle length, if any.
+    pub period: Option<usize>,
+    /// Total number of clock ticks applied (not capped).
+    pub steps: usize,
 }
 
 impl Cell {
@@ -1447,6 +1467,14 @@ impl Cell {
         Cell::Valve { mode, target: None }
     }
 
+    pub fn latch() -> Self {
+        Cell::Latch {
+            seed: None,
+            value: None,
+            rot: 0,
+        }
+    }
+
     fn outputs(&self) -> Vec<Dir> {
         match self {
             Cell::Source { .. } => Dir::ALL.to_vec(),
@@ -1456,6 +1484,10 @@ impl Cell {
             }
             Cell::Stepper { orientation, .. } => {
                 let o = orientation % 4;
+                vec![Dir::E.rotate(o), Dir::S.rotate(o)]
+            }
+            Cell::Latch { rot, .. } => {
+                let o = rot % 4;
                 vec![Dir::E.rotate(o), Dir::S.rotate(o)]
             }
             Cell::Crawler { .. } | Cell::Valve { .. } | Cell::Sink => vec![Dir::E, Dir::S],
@@ -1474,6 +1506,10 @@ impl Cell {
                 let o = orientation % 4;
                 vec![Dir::W.rotate(o), Dir::N.rotate(o)]
             }
+            Cell::Latch { rot, .. } => {
+                let o = rot % 4;
+                vec![Dir::W.rotate(o), Dir::N.rotate(o)]
+            }
             Cell::Crawler { .. } => vec![Dir::W, Dir::N],
             Cell::Valve { .. } => vec![Dir::W],
             Cell::Sink => Dir::ALL.to_vec(),
@@ -1489,6 +1525,10 @@ impl Cell {
         match self {
             Cell::Operator { orientation, .. } | Cell::Stepper { orientation, .. } => {
                 *orientation = (*orientation + 1) % 4;
+                true
+            }
+            Cell::Latch { rot, .. } => {
+                *rot = (*rot + 1) % 4;
                 true
             }
             _ => false,
@@ -1532,6 +1572,7 @@ impl Cell {
                 ValveMode::Sub => "⊖".to_string(),
             },
             Cell::Note(_) => "#".to_string(),
+            Cell::Latch { .. } => "R".to_string(),
         }
     }
 }
@@ -1542,6 +1583,8 @@ pub struct Board {
     pub cells: BTreeMap<Pos, Cell>,
     /// Transient per-cell crawler runtime (never serialized to board JSON).
     pub crawler_runtime: HashMap<Pos, CrawlerPreview>,
+    /// Transient per-cell latch orbit history (never serialized to board JSON).
+    pub latch_runtime: HashMap<Pos, LatchRuntime>,
 }
 
 impl Board {
@@ -1550,6 +1593,7 @@ impl Board {
             name: name.into(),
             cells: BTreeMap::new(),
             crawler_runtime: HashMap::new(),
+            latch_runtime: HashMap::new(),
         }
     }
 
@@ -1796,7 +1840,7 @@ fn cell_dependencies(board: &Board, pos: Pos) -> Vec<Pos> {
     };
     let mut deps = Vec::new();
     match cell {
-        Cell::Source { .. } | Cell::Wire | Cell::Note(_) => {}
+        Cell::Source { .. } | Cell::Wire | Cell::Note(_) | Cell::Latch { .. } => {}
         Cell::Operator { op, orientation } => {
             if op.is_unary() {
                 if let Ok(Some(d)) = resolve_unary_driver(board, pos, *orientation) {
@@ -2166,6 +2210,139 @@ fn eval_source(engine: &mut Engine, expr: &str) -> CellEval {
     }
 }
 
+fn eval_latch(engine: &mut Engine, value: &Option<String>) -> CellEval {
+    let expr = value.as_deref().map(str::trim).unwrap_or("");
+    if expr.is_empty() {
+        return CellEval {
+            compiled: String::new(),
+            atom: false,
+            value: None,
+            frontier_hits: Vec::new(),
+            error: None,
+            top_bead: None,
+            top_doc: None,
+            top_title: String::new(),
+            info: Some("R ∅".to_string()),
+            staged: None,
+        };
+    }
+    let mut ev = eval_source(engine, expr);
+    if ev.error.is_none() {
+        ev.compiled = expr.to_string();
+    }
+    ev
+}
+
+impl LatchRuntime {
+    pub fn reset(&mut self, state: Option<(String, String)>) {
+        self.orbit_history.clear();
+        self.orbit_titles.clear();
+        self.period = None;
+        self.steps = 0;
+        if let Some((key, title)) = state {
+            self.orbit_history.push(key);
+            self.orbit_titles.push(title);
+        }
+    }
+
+    pub fn observe(&mut self, key: String, title: String) {
+        if let Some(pos) = self.orbit_history.iter().rposition(|k| k == &key) {
+            self.period = Some(self.orbit_history.len() - pos);
+        } else {
+            self.period = None;
+        }
+        self.orbit_history.push(key);
+        self.orbit_titles.push(title);
+        self.steps += 1;
+        while self.orbit_history.len() > 64 {
+            self.orbit_history.remove(0);
+            self.orbit_titles.remove(0);
+        }
+    }
+
+    pub fn cycle_titles(&self) -> Vec<String> {
+        let Some(period) = self.period else {
+            return Vec::new();
+        };
+        if period == 1 {
+            return self.orbit_titles.last().cloned().into_iter().collect();
+        }
+        let n = self.orbit_titles.len();
+        let start = n.saturating_sub(period + 1);
+        self.orbit_titles[start..].to_vec()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LatchUpdate {
+    expr: String,
+    key: String,
+    title: String,
+}
+
+fn escape_glas_title(title: &str) -> String {
+    title.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn latch_sample_from_eval(
+    engine: &Engine,
+    eval: &CellEval,
+) -> Option<(String, String, String)> {
+    if eval.error.is_some() {
+        return None;
+    }
+    let data = engine.data();
+    if let Some(id) = eval.top_bead {
+        if id < data.len() {
+            let b = data.bead(id);
+            return Some((
+                format!("${}", id),
+                b.doc_key.clone(),
+                clean_title_ws(&b.title),
+            ));
+        }
+    }
+    if let Some(dk) = &eval.top_doc {
+        if let Some(doc) = data.centroids.get(dk) {
+            if let Some(&lead) = doc.bead_ids.first() {
+                let b = data.bead(lead);
+                return Some((
+                    format!("${}", lead),
+                    dk.clone(),
+                    clean_title_ws(&b.title),
+                ));
+            }
+        }
+        let title = clean_title_ws(&eval.top_title);
+        if !title.is_empty() {
+            return Some((
+                format!("@\"{}\"", escape_glas_title(&title)),
+                dk.clone(),
+                title,
+            ));
+        }
+    }
+    let title = clean_title_ws(&eval.top_title);
+    if !title.is_empty() {
+        return Some((
+            format!("@\"{}\"", escape_glas_title(&title)),
+            title.clone(),
+            title,
+        ));
+    }
+    None
+}
+
+fn latch_state_from_expr(engine: &mut Engine, expr: &str) -> (String, String) {
+    let ev = eval_source(engine, expr);
+    if ev.error.is_none() {
+        if let Some((_, key, title)) = latch_sample_from_eval(engine, &ev) {
+            return (key, title);
+        }
+    }
+    (expr.to_string(), expr.to_string())
+}
+
 fn wrap_operand(eval: &CellEval) -> String {
     if eval.atom {
         eval.compiled.clone()
@@ -2217,6 +2394,10 @@ fn eval_cell_cached(
     stack.push(pos);
     let ce = match cell {
         Cell::Source { expr } => eval_source(engine, &expr),
+        Cell::Latch { seed, value, .. } => {
+            let current = value.clone().or_else(|| seed.clone());
+            eval_latch(engine, &current)
+        }
         Cell::Wire | Cell::Note(_) => CellEval::incomplete(),
         Cell::Operator { op, orientation } => eval_operator(
             engine,
@@ -3210,6 +3391,7 @@ struct GridInspect {
     title: String,
     error: Option<String>,
     info: Option<String>,
+    details: Vec<String>,
     witnesses: Vec<InspectWitness>,
 }
 
@@ -3550,6 +3732,7 @@ struct GridUi {
     doc_completion: Option<DocCompletion>,
     accum_mode: Option<ValveMode>,
     note_mode: bool,
+    latch_mode: bool,
     picker: Option<GridPicker>,
     inspect: Option<GridInspect>,
     stepper_list: Option<StepperListOverlay>,
@@ -3567,6 +3750,7 @@ impl Default for GridUi {
             doc_completion: None,
             accum_mode: None,
             note_mode: false,
+            latch_mode: false,
             picker: None,
             inspect: None,
             stepper_list: None,
@@ -4038,7 +4222,14 @@ impl GridApp {
             self.cache.remove(&pos);
             return Ok(());
         }
-        self.apply_edit(engine, &[pos], |board| board.put(pos, cell))
+        if matches!(cell, Cell::Latch { .. }) {
+            self.apply_edit(engine, &[pos], |board| {
+                board.latch_runtime.remove(&pos);
+                board.put(pos, cell);
+            })
+        } else {
+            self.apply_edit(engine, &[pos], |board| board.put(pos, cell))
+        }
     }
 
     fn place_note(&mut self, engine: &mut Engine, text: &str) {
@@ -4073,6 +4264,7 @@ impl GridApp {
             }
             self.apply_edit(engine, &[pos], |board| {
                 board.remove(pos);
+                board.latch_runtime.remove(&pos);
             })?;
             if self.active_stepper == Some(pos) {
                 self.active_stepper = None;
@@ -4083,7 +4275,10 @@ impl GridApp {
 
     fn rotate_cursor(&mut self, engine: &mut Engine) -> crate::Result<()> {
         let pos = self.cursor;
-        if matches!(self.board.get(pos), Some(Cell::Operator { .. } | Cell::Stepper { .. })) {
+        if matches!(
+            self.board.get(pos),
+            Some(Cell::Operator { .. } | Cell::Stepper { .. } | Cell::Latch { .. })
+        ) {
             self.apply_edit(engine, &[pos], |board| {
                 board.rotate_at(pos);
             })?;
@@ -4131,7 +4326,14 @@ impl GridApp {
             self.cache.remove(&pos);
             return Ok(true);
         }
-        self.apply_edit(engine, &[pos], |board| board.put(pos, cell))?;
+        if matches!(cell, Cell::Latch { .. }) {
+            self.apply_edit(engine, &[pos], |board| {
+                board.latch_runtime.remove(&pos);
+                board.put(pos, cell);
+            })?;
+        } else {
+            self.apply_edit(engine, &[pos], |board| board.put(pos, cell))?;
+        }
         Ok(true)
     }
 
@@ -4191,17 +4393,48 @@ impl GridApp {
                 }
             })
             .collect();
-        if steppers.is_empty() {
+        let latches: Vec<Pos> = self
+            .board
+            .cells
+            .iter()
+            .filter_map(|(p, c)| {
+                if matches!(c, Cell::Latch { .. }) {
+                    Some(*p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if steppers.is_empty() && latches.is_empty() {
+            return Ok(());
+        }
+        // Sample every latch input from the current cache before mutating the
+        // board, so multi-latch feedback circuits update synchronously.
+        let mut updates: Vec<(Pos, LatchUpdate)> = Vec::new();
+        for &pos in &latches {
+            if let Ok(update) = self.latch_update_from_cache(engine, pos) {
+                updates.push((pos, update));
+            }
+        }
+        if steppers.is_empty() && updates.is_empty() {
             return Ok(());
         }
         let old_board = self.board.clone();
         let old_rev = self.deps_rev.clone();
         self.push_undo(engine);
+        for &pos in &latches {
+            self.ensure_latch_history(engine, pos);
+        }
         self.board.tick_all_steppers();
         if self.active_stepper.is_none() {
             self.active_stepper = steppers.first().copied();
         }
-        self.recompute_after(engine, &steppers, Some(&old_board), Some(&old_rev));
+        let mut changed = steppers.clone();
+        for (pos, update) in updates {
+            self.apply_latch_state(pos, update);
+            changed.push(pos);
+        }
+        self.recompute_after(engine, &changed, Some(&old_board), Some(&old_rev));
         Ok(())
     }
 
@@ -4580,6 +4813,161 @@ impl GridApp {
             .and_then(|ev| ev.top_bead)
             .ok_or_else(|| GlasError::msg("valve: West input has no bead"))?;
         self.accumulate_bead(engine, &target_name, mode, bead)
+    }
+
+    fn latch_update_from_cache(
+        &self,
+        engine: &Engine,
+        pos: Pos,
+    ) -> std::result::Result<LatchUpdate, String> {
+        let Some(Cell::Latch { rot, .. }) = self.board.get(pos) else {
+            return Err("latch: not a latch cell".to_string());
+        };
+        let driver = resolve_unary_driver(&self.board, pos, *rot)?;
+        let Some(driver) = driver else {
+            return Err("latch: input port is empty".to_string());
+        };
+        let Some(ev) = self.cache.get(&driver) else {
+            return Err("latch: input is not evaluated yet".to_string());
+        };
+        let Some((expr, key, title)) = latch_sample_from_eval(engine, ev) else {
+            let detail = ev
+                .error
+                .clone()
+                .unwrap_or_else(|| "input has no witness".to_string());
+            return Err(format!("latch: {}", detail));
+        };
+        Ok(LatchUpdate { expr, key, title })
+    }
+
+    fn ensure_latch_history(&mut self, engine: &mut Engine, pos: Pos) {
+        let Some(Cell::Latch { seed, value, .. }) = self.board.get(pos).cloned() else {
+            return;
+        };
+        let has_history = self
+            .board
+            .latch_runtime
+            .get(&pos)
+            .map(|rt| !rt.orbit_history.is_empty())
+            .unwrap_or(false);
+        if has_history {
+            return;
+        }
+        let current = value.or(seed);
+        let state = current
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|expr| latch_state_from_expr(engine, expr));
+        let rt = self.board.latch_runtime.entry(pos).or_default();
+        if rt.orbit_history.is_empty() {
+            rt.reset(state);
+        }
+    }
+
+    fn apply_latch_state(&mut self, pos: Pos, update: LatchUpdate) {
+        if let Some(Cell::Latch { value, .. }) = self.board.cells.get_mut(&pos) {
+            *value = Some(update.expr);
+        }
+        let rt = self.board.latch_runtime.entry(pos).or_default();
+        rt.observe(update.key, update.title);
+    }
+
+    fn clock_latch(&mut self, engine: &mut Engine, pos: Pos) -> crate::Result<String> {
+        let update = self
+            .latch_update_from_cache(engine, pos)
+            .map_err(GlasError::msg)?;
+        let old_board = self.board.clone();
+        let old_rev = self.deps_rev.clone();
+        self.push_undo(engine);
+        self.ensure_latch_history(engine, pos);
+        self.apply_latch_state(pos, update);
+        self.recompute_after(engine, &[pos], Some(&old_board), Some(&old_rev));
+        Ok(self.latch_summary(pos))
+    }
+
+    fn reset_latch(&mut self, engine: &mut Engine, pos: Pos) -> crate::Result<String> {
+        let Some(Cell::Latch { seed, .. }) = self.board.get(pos).cloned() else {
+            return Ok(String::new());
+        };
+        let old_board = self.board.clone();
+        let old_rev = self.deps_rev.clone();
+        self.push_undo(engine);
+        if let Some(Cell::Latch { value, .. }) = self.board.cells.get_mut(&pos) {
+            *value = seed.clone();
+        }
+        let state = seed
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|expr| latch_state_from_expr(engine, expr));
+        let mut rt = LatchRuntime::default();
+        rt.reset(state);
+        self.board.latch_runtime.insert(pos, rt);
+        self.recompute_after(engine, &[pos], Some(&old_board), Some(&old_rev));
+        Ok(if seed.is_some() {
+            "R reset to seed".to_string()
+        } else {
+            "R cleared".to_string()
+        })
+    }
+
+    fn set_latch_seed(&mut self, engine: &mut Engine, text: &str) {
+        let pos = self.cursor;
+        if !matches!(self.board.get(pos), Some(Cell::Latch { .. })) {
+            return;
+        }
+        let trimmed = text.trim();
+        let seed = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        let old_board = self.board.clone();
+        let old_rev = self.deps_rev.clone();
+        self.push_undo(engine);
+        if let Some(Cell::Latch { seed: s, value, .. }) = self.board.cells.get_mut(&pos) {
+            *s = seed.clone();
+            *value = seed.clone();
+        }
+        let state = seed
+            .as_deref()
+            .map(|expr| latch_state_from_expr(engine, expr));
+        let mut rt = LatchRuntime::default();
+        rt.reset(state);
+        self.board.latch_runtime.insert(pos, rt);
+        self.recompute_after(engine, &[pos], Some(&old_board), Some(&old_rev));
+    }
+
+    fn latch_summary(&self, pos: Pos) -> String {
+        let Some(Cell::Latch { seed, value, .. }) = self.board.get(pos) else {
+            return String::new();
+        };
+        let current = value
+            .as_ref()
+            .or(seed.as_ref())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("∅");
+        let Some(rt) = self.board.latch_runtime.get(&pos) else {
+            return format!("R {}", current);
+        };
+        if let Some(period) = rt.period {
+            let cycle = rt.cycle_titles();
+            if period == 1 {
+                let title = cycle.first().cloned().unwrap_or_else(|| current.to_string());
+                format!("R =1 fixed point (period 1): {}", title)
+            } else {
+                format!(
+                    "R ⟲{} limit cycle (period {}): {}",
+                    period,
+                    period,
+                    cycle.join(" → ")
+                )
+            }
+        } else {
+            format!("R {} · {} step(s)", current, rt.steps)
+        }
     }
 
     fn enter_read_buffer(&mut self, buffer: ReadBuffer) {
@@ -5416,12 +5804,53 @@ impl GridApp {
                 }
             }
         }
+        let mut details = Vec::new();
+        if let Some(Cell::Latch { seed, value, .. }) = self.board.get(self.cursor) {
+            let current = value
+                .as_ref()
+                .or(seed.as_ref())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "∅".to_string());
+            details.push(format!("latched value: {}", current));
+            if let Some(seed) = seed {
+                details.push(format!("seed: {}", seed));
+            }
+            if let Some(rt) = self.board.latch_runtime.get(&self.cursor) {
+                details.push(format!("steps: {}", rt.steps));
+                if let Some(period) = rt.period {
+                    let cycle = rt.cycle_titles();
+                    if period == 1 {
+                        details.push(format!(
+                            "period: 1 (fixed point): {}",
+                            cycle.first().cloned().unwrap_or_else(|| current.clone())
+                        ));
+                    } else {
+                        details.push(format!(
+                            "period: {} (limit cycle): {}",
+                            period,
+                            cycle.join(" → ")
+                        ));
+                    }
+                } else {
+                    details.push("period: none yet".to_string());
+                }
+                if !rt.orbit_titles.is_empty() {
+                    let start = rt.steps.saturating_sub(rt.orbit_titles.len());
+                    let skip = rt.orbit_titles.len().saturating_sub(8);
+                    for (i, title) in rt.orbit_titles.iter().enumerate().skip(skip) {
+                        details.push(format!("{}: {}", start + i, title));
+                    }
+                }
+            }
+        }
         GridInspect {
             pos: self.cursor,
             compiled,
             title,
             error,
             info,
+            details,
             witnesses,
         }
     }
@@ -6013,6 +6442,7 @@ impl GridApp {
                 ui.accum_mode = Some(mode);
                 ui.input = self.last_symbol.clone();
                 ui.note_mode = false;
+                ui.latch_mode = false;
                 ui.mode = GridMode::Input;
                 return Ok(());
             }
@@ -6037,6 +6467,7 @@ impl GridApp {
                 ui.doc_completion = None;
                 ui.accum_mode = None;
                 ui.note_mode = false;
+                ui.latch_mode = false;
                 ui.mode = GridMode::Input;
             }
             KeyCode::Char('#') => {
@@ -6047,6 +6478,7 @@ impl GridApp {
                 ui.doc_completion = None;
                 ui.accum_mode = None;
                 ui.note_mode = true;
+                ui.latch_mode = false;
                 ui.mode = GridMode::Input;
             }
             KeyCode::Char('+') => self.place(engine, Cell::operator(GridOp::Add))?,
@@ -6061,6 +6493,7 @@ impl GridApp {
             KeyCode::Char('c') => self.place(engine, Cell::crawler())?,
             KeyCode::Char('A') => self.place(engine, Cell::valve(ValveMode::Add))?,
             KeyCode::Char('D') => self.place(engine, Cell::valve(ValveMode::Sub))?,
+            KeyCode::Char('R') => self.place(engine, Cell::latch())?,
             KeyCode::Char('w') => self.place(engine, Cell::Wire)?,
             KeyCode::Char('W') => {
                 ui.wire_draw = !ui.wire_draw;
@@ -6128,10 +6561,26 @@ impl GridApp {
                     Ok(msg) => ui.message = Some(msg),
                     Err(e) => ui.message = Some(format!("! {}", e)),
                 },
+                Some(Cell::Latch { .. }) => match self.clock_latch(engine, self.cursor) {
+                    Ok(msg) => ui.message = Some(msg),
+                    Err(e) => ui.message = Some(format!("! {}", e)),
+                },
                 _ => self.step_active(engine, 1)?,
             },
             KeyCode::Char('t') => self.tick_all(engine)?,
             KeyCode::Char(']') => self.step_active(engine, 1)?,
+            KeyCode::Char('0') if matches!(self.board.get(self.cursor), Some(Cell::Latch { .. })) => {
+                match self.reset_latch(engine, self.cursor) {
+                    Ok(msg) => ui.message = Some(msg),
+                    Err(e) => ui.message = Some(format!("! {}", e)),
+                }
+            }
+            KeyCode::Backspace if matches!(self.board.get(self.cursor), Some(Cell::Latch { .. })) => {
+                match self.reset_latch(engine, self.cursor) {
+                    Ok(msg) => ui.message = Some(msg),
+                    Err(e) => ui.message = Some(format!("! {}", e)),
+                }
+            }
             KeyCode::Char('[') | KeyCode::Backspace => self.step_active(engine, -1)?,
             KeyCode::Enter => match self.board.get(self.cursor).cloned() {
                 Some(Cell::Crawler { .. }) => {
@@ -6142,7 +6591,17 @@ impl GridApp {
                     ui.doc_completion = None;
                     ui.accum_mode = None;
                     ui.note_mode = true;
+                    ui.latch_mode = false;
                     ui.mode = GridMode::Input;
+                }
+                Some(Cell::Latch { value, seed, .. }) => {
+                    ui.input = value.or(seed).unwrap_or_default();
+                    ui.doc_completion = None;
+                    ui.accum_mode = None;
+                    ui.note_mode = false;
+                    ui.latch_mode = true;
+                    ui.mode = GridMode::Input;
+                    refresh_grid_doc_completion(engine, ui);
                 }
                 Some(Cell::Stepper { .. }) => {
                     if !self.open_stepper_overlay(engine, ui, true) {
@@ -6215,6 +6674,7 @@ impl GridApp {
                     ui.doc_completion = None;
                     ui.accum_mode = None;
                     ui.note_mode = false;
+                    ui.latch_mode = false;
                 }
                 KeyCode::Backspace => {
                     ui.input.pop();
@@ -6243,7 +6703,9 @@ impl GridApp {
                     let line = std::mem::take(&mut ui.input);
                     ui.doc_completion = None;
                     ui.mode = GridMode::Normal;
-                    if std::mem::take(&mut ui.note_mode) {
+                    if std::mem::take(&mut ui.latch_mode) {
+                        self.set_latch_seed(engine, &line);
+                    } else if std::mem::take(&mut ui.note_mode) {
                         self.place_note(engine, &line);
                     } else if let Some(mode) = ui.accum_mode.take() {
                         let bead = self.cache.get(&self.cursor).and_then(|e| e.top_bead);
@@ -6344,6 +6806,9 @@ impl GridApp {
         if let Some(notice) = &self.status_notice {
             return notice.clone();
         }
+        if matches!(self.board.get(self.cursor), Some(Cell::Latch { .. })) {
+            return self.latch_summary(self.cursor);
+        }
         if let Some(ev) = self.cache.get(&self.cursor) {
             if !ev.compiled.is_empty() {
                 let mut out = ev.compiled.clone();
@@ -6387,6 +6852,7 @@ impl GridApp {
                     .unwrap_or_else(|| "?".to_string());
                 format!("{} {} (valve)", mode.symbol(), name)
             }
+            Some(Cell::Latch { .. }) => self.latch_summary(self.cursor),
             Some(_) => self.board.name.clone(),
             None => self.board.name.clone(),
         }
@@ -6697,7 +7163,9 @@ fn draw_grid(
         height: 1,
     };
     let status_text = if ui.mode == GridMode::Input {
-        if ui.note_mode {
+        if ui.latch_mode {
+            format!("R: {}", ui.input)
+        } else if ui.note_mode {
             format!("# {}", ui.input)
         } else if let Some(mode) = ui.accum_mode {
             format!("{} {}", mode.symbol(), ui.input)
@@ -7301,7 +7769,7 @@ fn draw_stepper_list(frame: &mut Frame<'_>, area: Rect, list: &StepperListOverla
 }
 
 fn draw_inspect(frame: &mut Frame<'_>, area: Rect, inspect: &GridInspect, _engine: &Engine) {
-    let rect = modal_rect(area, 88.min(area.width.saturating_sub(4)), 16.min(area.height.saturating_sub(4)));
+    let rect = modal_rect(area, 88.min(area.width.saturating_sub(4)), 22.min(area.height.saturating_sub(4)));
     frame.render_widget(Clear, rect);
     let mut lines: Vec<TuiLine> = Vec::new();
     lines.push(TuiLine::from(Span::styled(
@@ -7322,6 +7790,12 @@ fn draw_inspect(frame: &mut Frame<'_>, area: Rect, inspect: &GridInspect, _engin
     if let Some(info) = &inspect.info {
         lines.push(TuiLine::from(Span::styled(
             info.clone(),
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+    for detail in &inspect.details {
+        lines.push(TuiLine::from(Span::styled(
+            detail.clone(),
             Style::default().add_modifier(Modifier::DIM),
         )));
     }
@@ -7416,7 +7890,7 @@ fn draw_result_overlay(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
-    let rect = modal_rect(area, 80.min(area.width.saturating_sub(4)), 24.min(area.height.saturating_sub(4)));
+    let rect = modal_rect(area, 80.min(area.width.saturating_sub(4)), 25.min(area.height.saturating_sub(4)));
     frame.render_widget(Clear, rect);
     let lines = vec![
         TuiLine::from(Span::styled("grid", Style::default().add_modifier(Modifier::BOLD))),
@@ -7430,14 +7904,16 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         TuiLine::from("s                  stepper »   o sink ◉   w wire   W wire-draw"),
         TuiLine::from("c                  crawler dispenser [C] (West seed, North steer)"),
         TuiLine::from("A / D              accumulator valve [+=] / [-=] (West input, East target)"),
-        TuiLine::from("r                  rotate operator/stepper"),
+        TuiLine::from("R                  latch (1-tick delay register for feedback loops)"),
+        TuiLine::from("r                  rotate operator/stepper/latch"),
         TuiLine::from("m                  cycle stepper/crawler/valve mode"),
-        TuiLine::from("Space              step stepper · valve apply · crawler fetch"),
-        TuiLine::from("Shift+Space / f    tick all steppers · force new crawler hop"),
+        TuiLine::from("Space              step stepper · valve apply · latch clock · crawler fetch"),
+        TuiLine::from("Shift+Space / t    tick all steppers + latches"),
         TuiLine::from("k / x              keep / reject current staged crawler candidate"),
         TuiLine::from("[ ] / Backspace    browse staged queue · step backward / forward"),
         TuiLine::from("+ / -              quick accumulate at Sink"),
-        TuiLine::from("Enter              Source/Sink open · Note edit · Stepper picker · C settings"),
+        TuiLine::from("Enter              Source/Sink open · Note edit · Latch seed · Stepper picker · C settings"),
+        TuiLine::from("0 / Backspace      latch: reset to seed and clear orbit history"),
         TuiLine::from("i                  inspect cell witnesses / stepper list (1..4 jump)"),
         TuiLine::from("d y v              delete / yank / paste cell"),
         TuiLine::from("u Ctrl-r           undo / redo grid edits"),
@@ -9729,5 +10205,227 @@ mod tests {
             .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol().to_string()))
             .collect();
         assert_eq!(row, "# a…S");
+    }
+
+    fn latch_feedback_board() -> (Board, Pos, Pos) {
+        let r = Pos::new(0, 0);
+        let source = Pos::new(1, -1);
+        let plus = Pos::new(1, 0);
+        let probe = Pos::new(2, 0);
+        let sink = Pos::new(3, 0);
+        let mut board = Board::new("latch-loop");
+        board.put(
+            source,
+            Cell::source(r#"@"Doc 1""#),
+        );
+        board.put(
+            r,
+            Cell::Latch {
+                seed: Some(r#"@"Doc 0""#.to_string()),
+                value: Some(r#"@"Doc 0""#.to_string()),
+                rot: 0,
+            },
+        );
+        board.put(plus, Cell::operator(GridOp::Add));
+        board.put(probe, Cell::operator(GridOp::Probe));
+        board.put(sink, Cell::Sink);
+        for pos in [
+            Pos::new(4, 0),
+            Pos::new(4, 1),
+            Pos::new(4, 2),
+            Pos::new(3, 2),
+            Pos::new(2, 2),
+            Pos::new(1, 2),
+            Pos::new(0, 2),
+            Pos::new(-1, 2),
+            Pos::new(-1, 1),
+            Pos::new(-1, 0),
+        ] {
+            board.put(pos, Cell::Wire);
+        }
+        (board, r, sink)
+    }
+
+    #[test]
+    fn latch_feedback_loop_is_acyclic_and_detects_fixed_point_and_tick_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 4);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let (board, r, sink) = latch_feedback_board();
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.async_explain = false;
+        app.view_w = 120;
+        app.view_h = 20;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        assert!(app.cycle_cells.is_empty(), "feedback loop must not be a cycle");
+        assert!(app
+            .cache
+            .values()
+            .all(|ev| !matches!(ev.error.as_deref(), Some("cycle"))));
+        let first_top = app
+            .cache
+            .get(&sink)
+            .and_then(|e| e.top_bead)
+            .expect("sink should evaluate in feedback loop");
+        // Find the stable fixed point of the loop by seeding the latch to the
+        // current sink witness until it reproduces itself.
+        let mut target = first_top;
+        app.cursor = r;
+        for _ in 0..8 {
+            app.set_latch_seed(&mut engine, &format!("${}", target));
+            let cur = app
+                .cache
+                .get(&sink)
+                .and_then(|e| e.top_bead)
+                .unwrap_or(target);
+            if cur == target {
+                break;
+            }
+            target = cur;
+        }
+        app.undo_stack.clear();
+        let cur = app.cache.get(&sink).and_then(|e| e.top_bead).unwrap();
+        assert_eq!(cur, target);
+        let msg = app.clock_latch(&mut engine, r).unwrap();
+        assert!(msg.contains("fixed point (period 1)"), "got {msg:?}");
+        let rt = app.board.latch_runtime.get(&r).unwrap();
+        assert_eq!(rt.period, Some(1));
+        assert_eq!(rt.steps, 1);
+        assert_eq!(rt.orbit_history.len(), 2);
+        assert_eq!(rt.orbit_history[0], rt.orbit_history[1]);
+        assert!(app.cycle_cells.is_empty());
+
+        // Reset and clock through the global tick path.
+        app.reset_latch(&mut engine, r).unwrap();
+        assert_eq!(app.board.latch_runtime.get(&r).unwrap().steps, 0);
+        app.tick_all(&mut engine).unwrap();
+        let rt = app.board.latch_runtime.get(&r).unwrap();
+        assert_eq!(rt.steps, 1);
+        assert_eq!(rt.period, Some(1));
+    }
+
+    #[test]
+    fn latch_undo_redo_and_board_json_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 3);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let latch = Pos::new(1, 1);
+        let source = Pos::new(0, 1);
+        let mut board = Board::new("latch-undo");
+        board.put(source, Cell::source("$1"));
+        board.put(
+            latch,
+            Cell::Latch {
+                seed: Some(r#"@"Doc 0""#.to_string()),
+                value: Some(r#"@"Doc 0""#.to_string()),
+                rot: 0,
+            },
+        );
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.async_explain = false;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        let old_value = match app.board.get(latch).unwrap() {
+            Cell::Latch { value, .. } => value.clone(),
+            _ => unreachable!(),
+        };
+        app.clock_latch(&mut engine, latch).unwrap();
+        let new_value = match app.board.get(latch).unwrap() {
+            Cell::Latch { value, .. } => value.clone(),
+            _ => unreachable!(),
+        };
+        assert_ne!(old_value, new_value);
+        app.undo(&mut engine).unwrap();
+        let undone = match app.board.get(latch).unwrap() {
+            Cell::Latch { value, .. } => value.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(undone, old_value);
+        app.redo(&mut engine).unwrap();
+        let redone = match app.board.get(latch).unwrap() {
+            Cell::Latch { value, .. } => value.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(redone, new_value);
+
+        // Persist seed/value/rot, never transient orbit history.
+        let mut saved = Board::new("latch-json");
+        saved.put(
+            Pos::new(0, 0),
+            Cell::Latch {
+                seed: Some(r#"@"Doc 0""#.to_string()),
+                value: Some("$1".to_string()),
+                rot: 2,
+            },
+        );
+        saved.latch_runtime.insert(
+            Pos::new(0, 0),
+            LatchRuntime {
+                orbit_history: vec!["doc_0".to_string()],
+                orbit_titles: vec!["Doc 0".to_string()],
+                period: Some(1),
+                steps: 9,
+            },
+        );
+        let path = save_board(tmp.path(), &saved).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("orbit_history"));
+        assert!(!text.contains("orbit_titles"));
+        let loaded = load_board(tmp.path(), "latch-json").unwrap();
+        assert_eq!(
+            loaded.get(Pos::new(0, 0)),
+            Some(&Cell::Latch {
+                seed: Some(r#"@"Doc 0""#.to_string()),
+                value: Some("$1".to_string()),
+                rot: 2,
+            })
+        );
+        assert!(loaded.latch_runtime.is_empty());
+    }
+
+    #[test]
+    fn latch_limit_cycle_badge_and_inspect_trail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 1);
+        let engine = Engine::open(&dir).unwrap();
+        let mut rt = LatchRuntime::default();
+        rt.reset(Some(("a".to_string(), "A".to_string())));
+        rt.observe("b".to_string(), "B".to_string());
+        rt.observe("c".to_string(), "C".to_string());
+        rt.observe("a".to_string(), "A".to_string());
+        assert_eq!(rt.period, Some(3));
+        assert_eq!(rt.cycle_titles(), vec!["A", "B", "C", "A"]);
+        let latch = Pos::new(0, 0);
+        let mut board = Board::new("latch-cycle");
+        board.put(
+            latch,
+            Cell::Latch {
+                seed: Some("$0".to_string()),
+                value: Some("$0".to_string()),
+                rot: 0,
+            },
+        );
+        board.latch_runtime.insert(latch, rt);
+        let baseline = engine.persistent_symbol_state().unwrap();
+        let mut app = GridApp::new(board, baseline);
+        app.cursor = latch;
+        let summary = app.latch_summary(latch);
+        assert!(summary.contains("⟲3 limit cycle (period 3)"), "{summary:?}");
+        let inspect = app.inspect_cursor(&engine);
+        assert!(
+            inspect.details.iter().any(|d| d.contains("period: 3")),
+            "{:?}",
+            inspect.details
+        );
+        assert!(
+            inspect.details.iter().any(|d| d.starts_with("3:")),
+            "orbit trail should use 0-based step labels: {:?}",
+            inspect.details
+        );
     }
 }

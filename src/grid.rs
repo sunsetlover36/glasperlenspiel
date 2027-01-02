@@ -1096,7 +1096,7 @@ fn grid_lens_crystal(
             let driver = resolve_input_driver(board, pos, Dir::W).ok().flatten()?;
             grid_lens_crystal(engine, board, cache, driver, depth + 1)
         }
-        Cell::Wire => None,
+        Cell::Wire | Cell::Note(_) => None,
     }
 }
 
@@ -1409,6 +1409,7 @@ pub enum Cell {
         mode: ValveMode,
         target: Option<String>,
     },
+    Note(String),
 }
 
 impl Cell {
@@ -1458,7 +1459,7 @@ impl Cell {
                 vec![Dir::E.rotate(o), Dir::S.rotate(o)]
             }
             Cell::Crawler { .. } | Cell::Valve { .. } | Cell::Sink => vec![Dir::E, Dir::S],
-            Cell::Wire => Vec::new(),
+            Cell::Wire | Cell::Note(_) => Vec::new(),
         }
     }
 
@@ -1476,6 +1477,7 @@ impl Cell {
             Cell::Crawler { .. } => vec![Dir::W, Dir::N],
             Cell::Valve { .. } => vec![Dir::W],
             Cell::Sink => Dir::ALL.to_vec(),
+            Cell::Note(_) => Vec::new(),
         }
     }
 
@@ -1529,6 +1531,7 @@ impl Cell {
                 ValveMode::Add => "⊕".to_string(),
                 ValveMode::Sub => "⊖".to_string(),
             },
+            Cell::Note(_) => "#".to_string(),
         }
     }
 }
@@ -1793,7 +1796,7 @@ fn cell_dependencies(board: &Board, pos: Pos) -> Vec<Pos> {
     };
     let mut deps = Vec::new();
     match cell {
-        Cell::Source { .. } | Cell::Wire => {}
+        Cell::Source { .. } | Cell::Wire | Cell::Note(_) => {}
         Cell::Operator { op, orientation } => {
             if op.is_unary() {
                 if let Ok(Some(d)) = resolve_unary_driver(board, pos, *orientation) {
@@ -2208,13 +2211,13 @@ fn eval_cell_cached(
     let Some(cell) = board.cells.get(&pos).cloned() else {
         return CellEval::incomplete();
     };
-    if matches!(cell, Cell::Wire) {
+    if matches!(cell, Cell::Wire | Cell::Note(_)) {
         return CellEval::incomplete();
     }
     stack.push(pos);
     let ce = match cell {
         Cell::Source { expr } => eval_source(engine, &expr),
-        Cell::Wire => CellEval::incomplete(),
+        Cell::Wire | Cell::Note(_) => CellEval::incomplete(),
         Cell::Operator { op, orientation } => eval_operator(
             engine,
             board,
@@ -3546,6 +3549,7 @@ struct GridUi {
     input: String,
     doc_completion: Option<DocCompletion>,
     accum_mode: Option<ValveMode>,
+    note_mode: bool,
     picker: Option<GridPicker>,
     inspect: Option<GridInspect>,
     stepper_list: Option<StepperListOverlay>,
@@ -3562,6 +3566,7 @@ impl Default for GridUi {
             input: String::new(),
             doc_completion: None,
             accum_mode: None,
+            note_mode: false,
             picker: None,
             inspect: None,
             stepper_list: None,
@@ -4022,12 +4027,50 @@ impl GridApp {
         if matches!(cell, Cell::Stepper { .. }) {
             self.active_stepper = Some(pos);
         }
+        if matches!(cell, Cell::Note(_))
+            && matches!(
+                self.board.get(pos),
+                None | Some(Cell::Note(_))
+            )
+        {
+            self.push_undo(engine);
+            self.board.put(pos, cell);
+            self.cache.remove(&pos);
+            return Ok(());
+        }
         self.apply_edit(engine, &[pos], |board| board.put(pos, cell))
+    }
+
+    fn place_note(&mut self, engine: &mut Engine, text: &str) {
+        let pos = self.cursor;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            if matches!(self.board.get(pos), Some(Cell::Note(_))) {
+                self.push_undo(engine);
+                self.board.remove(pos);
+                self.cache.remove(&pos);
+            }
+            return;
+        }
+        let cell = Cell::Note(trimmed.to_string());
+        if matches!(self.board.get(pos), None | Some(Cell::Note(_))) {
+            self.push_undo(engine);
+            self.board.put(pos, cell);
+            self.cache.remove(&pos);
+        } else if let Err(e) = self.apply_edit(engine, &[pos], |board| board.put(pos, cell)) {
+            self.status_notice = Some(format!("! {}", e));
+        }
     }
 
     fn delete_cursor(&mut self, engine: &mut Engine) -> crate::Result<()> {
         let pos = self.cursor;
         if self.board.cells.contains_key(&pos) {
+            if matches!(self.board.get(pos), Some(Cell::Note(_))) {
+                self.push_undo(engine);
+                self.board.remove(pos);
+                self.cache.remove(&pos);
+                return Ok(());
+            }
             self.apply_edit(engine, &[pos], |board| {
                 board.remove(pos);
             })?;
@@ -4080,6 +4123,14 @@ impl GridApp {
             self.active_stepper = Some(self.cursor);
         }
         let pos = self.cursor;
+        if matches!(cell, Cell::Note(_))
+            && matches!(self.board.get(pos), None | Some(Cell::Note(_)))
+        {
+            self.push_undo(engine);
+            self.board.put(pos, cell);
+            self.cache.remove(&pos);
+            return Ok(true);
+        }
         self.apply_edit(engine, &[pos], |board| board.put(pos, cell))?;
         Ok(true)
     }
@@ -5222,8 +5273,8 @@ impl GridApp {
             KeyCode::Char('y') => {
                 self.yank_read_beads();
             }
-            KeyCode::Char('n') => self.focus_mention_step(true),
-            KeyCode::Char('N') => self.focus_mention_step(false),
+            KeyCode::Char('w') => self.focus_mention_step(true),
+            KeyCode::Char('W') => self.focus_mention_step(false),
             KeyCode::Enter => {
                 self.jump_to_focused_mention(engine)?;
             }
@@ -5933,7 +5984,7 @@ impl GridApp {
                         }
                         return Ok(());
                     }
-                    KeyCode::Char('d') => {
+                    KeyCode::Char('x') => {
                         match self.crawler_reject(engine, crawler) {
                             Ok(msg) => ui.message = Some(msg),
                             Err(e) => ui.message = Some(format!("! {}", e)),
@@ -5961,6 +6012,7 @@ impl GridApp {
                 };
                 ui.accum_mode = Some(mode);
                 ui.input = self.last_symbol.clone();
+                ui.note_mode = false;
                 ui.mode = GridMode::Input;
                 return Ok(());
             }
@@ -5984,6 +6036,17 @@ impl GridApp {
                 ui.input.clear();
                 ui.doc_completion = None;
                 ui.accum_mode = None;
+                ui.note_mode = false;
+                ui.mode = GridMode::Input;
+            }
+            KeyCode::Char('#') => {
+                ui.input = match self.board.get(self.cursor) {
+                    Some(Cell::Note(text)) => text.clone(),
+                    _ => String::new(),
+                };
+                ui.doc_completion = None;
+                ui.accum_mode = None;
+                ui.note_mode = true;
                 ui.mode = GridMode::Input;
             }
             KeyCode::Char('+') => self.place(engine, Cell::operator(GridOp::Add))?,
@@ -6017,7 +6080,7 @@ impl GridApp {
                         Some("m: place cursor on a stepper/crawler/valve".to_string());
                 }
             }
-            KeyCode::Char('x') => self.delete_cursor(engine)?,
+            KeyCode::Char('d') => self.delete_cursor(engine)?,
             KeyCode::Char('y') => self.yank_cursor(),
             KeyCode::Char('v') => {
                 if !self.paste_cursor(engine)? {
@@ -6073,6 +6136,13 @@ impl GridApp {
             KeyCode::Enter => match self.board.get(self.cursor).cloned() {
                 Some(Cell::Crawler { .. }) => {
                     self.open_crawler_settings(ui);
+                }
+                Some(Cell::Note(text)) => {
+                    ui.input = text;
+                    ui.doc_completion = None;
+                    ui.accum_mode = None;
+                    ui.note_mode = true;
+                    ui.mode = GridMode::Input;
                 }
                 Some(Cell::Stepper { .. }) => {
                     if !self.open_stepper_overlay(engine, ui, true) {
@@ -6144,16 +6214,21 @@ impl GridApp {
                     ui.input.clear();
                     ui.doc_completion = None;
                     ui.accum_mode = None;
+                    ui.note_mode = false;
                 }
                 KeyCode::Backspace => {
                     ui.input.pop();
-                    refresh_grid_doc_completion(engine, ui);
+                    if !ui.note_mode {
+                        refresh_grid_doc_completion(engine, ui);
+                    }
                 }
                 KeyCode::Char(c) => {
                     ui.input.push(c);
-                    refresh_grid_doc_completion(engine, ui);
+                    if !ui.note_mode {
+                        refresh_grid_doc_completion(engine, ui);
+                    }
                 }
-                KeyCode::Tab => {
+                KeyCode::Tab if !ui.note_mode => {
                     let dir = if key.modifiers.contains(KeyModifiers::SHIFT) {
                         -1
                     } else {
@@ -6161,14 +6236,16 @@ impl GridApp {
                     };
                     cycle_grid_doc_completion(engine, ui, dir);
                 }
-                KeyCode::BackTab => {
+                KeyCode::BackTab if !ui.note_mode => {
                     cycle_grid_doc_completion(engine, ui, -1);
                 }
                 KeyCode::Enter => {
                     let line = std::mem::take(&mut ui.input);
                     ui.doc_completion = None;
                     ui.mode = GridMode::Normal;
-                    if let Some(mode) = ui.accum_mode.take() {
+                    if std::mem::take(&mut ui.note_mode) {
+                        self.place_note(engine, &line);
+                    } else if let Some(mode) = ui.accum_mode.take() {
                         let bead = self.cache.get(&self.cursor).and_then(|e| e.top_bead);
                         match bead {
                             Some(bead) => {
@@ -6291,6 +6368,7 @@ impl GridApp {
                 format!("» {} {}", mode.as_str(), index)
             }
             Some(Cell::Source { expr }) => expr.clone(),
+            Some(Cell::Note(text)) => format!("# {}", text),
             Some(Cell::Crawler { .. }) => match self.board.crawler_runtime.get(&self.cursor) {
                 Some(rt) => match &rt.status {
                     CrawlerFetchStatus::Fetching => "C crawling…".to_string(),
@@ -6447,6 +6525,7 @@ fn draw_grid(
                             Style::default()
                         }
                     }
+                    Cell::Note(_) => Style::default().fg(Color::DarkGray),
                     _ => Style::default(),
                 };
                 (g, style)
@@ -6552,6 +6631,53 @@ fn draw_grid(
             );
         }
     }
+    // Inert freeform notes: dim gray `# <text>` starting at the note cell and
+    // extending across empty cells to the right until the viewport edge or an
+    // occupied cell. Truncated text ends cleanly with `…`.
+    for (&pos, cell) in &app.board.cells {
+        let Cell::Note(text) = cell else {
+            continue;
+        };
+        let row = pos.y - app.camera.y;
+        let col = pos.x - app.camera.x;
+        if row < 0 || col < 0 || row as usize >= canvas_h || col as usize >= canvas_w {
+            continue;
+        }
+        let row_idx = row as usize;
+        let col_idx = col as usize;
+        let mut c = col_idx + 1;
+        if c >= canvas_w
+            || grid[row_idx][c].0 != " "
+            || app.board.get(Pos::new(pos.x + 1, pos.y)).is_some()
+        {
+            continue;
+        }
+        grid[row_idx][c] = (" ".to_string(), Style::default());
+        c += 1;
+        let mut last_written: Option<usize> = None;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let occupied = c >= canvas_w
+                || grid[row_idx][c].0 != " "
+                || app
+                    .board
+                    .get(Pos::new(app.camera.x + c as i32, pos.y))
+                    .is_some();
+            if occupied {
+                if let Some(last) = last_written {
+                    grid[row_idx][last].0 = "…".to_string();
+                }
+                break;
+            }
+            grid[row_idx][c] = (
+                ch.to_string(),
+                Style::default().fg(Color::DarkGray),
+            );
+            last_written = Some(c);
+            c += 1;
+            let _ = chars.peek();
+        }
+    }
     let rows: Vec<TuiLine> = grid
         .into_iter()
         .map(|row| TuiLine::from(row.into_iter().map(|(g, s)| Span::styled(g, s)).collect::<Vec<_>>()))
@@ -6571,7 +6697,9 @@ fn draw_grid(
         height: 1,
     };
     let status_text = if ui.mode == GridMode::Input {
-        if let Some(mode) = ui.accum_mode {
+        if ui.note_mode {
+            format!("# {}", ui.input)
+        } else if let Some(mode) = ui.accum_mode {
             format!("{} {}", mode.symbol(), ui.input)
         } else {
             format!(": {}", ui.input)
@@ -7288,13 +7416,14 @@ fn draw_result_overlay(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
-    let rect = modal_rect(area, 80.min(area.width.saturating_sub(4)), 21.min(area.height.saturating_sub(4)));
+    let rect = modal_rect(area, 80.min(area.width.saturating_sub(4)), 24.min(area.height.saturating_sub(4)));
     frame.render_widget(Clear, rect);
     let lines = vec![
         TuiLine::from(Span::styled("grid", Style::default().add_modifier(Modifier::BOLD))),
         TuiLine::from(""),
         TuiLine::from("h j k l / arrows   move (H J K L = 5)"),
         TuiLine::from("p                  pick symbol / document / bead source"),
+        TuiLine::from("#                  place / edit freeform note cell (inert)"),
         TuiLine::from(":                  edit source expression or command"),
         TuiLine::from("                   :save <n> :load <n> :boards :commit :reset :help"),
         TuiLine::from("+ - & > a ? b      operators: + - & >> : ? bridge"),
@@ -7305,12 +7434,12 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         TuiLine::from("m                  cycle stepper/crawler/valve mode"),
         TuiLine::from("Space              step stepper · valve apply · crawler fetch"),
         TuiLine::from("Shift+Space / f    tick all steppers · force new crawler hop"),
-        TuiLine::from("k / d              keep / drop current staged crawler candidate"),
+        TuiLine::from("k / x              keep / reject current staged crawler candidate"),
         TuiLine::from("[ ] / Backspace    browse staged queue · step backward / forward"),
-        TuiLine::from("+ / -              quick accumulate at Sink / inside Read view"),
-        TuiLine::from("Enter              Source/Sink open · C settings · others i inspect"),
-        TuiLine::from("i                  inspect cell witnesses (1..4 jump)"),
-        TuiLine::from("x y v              delete / yank / paste cell"),
+        TuiLine::from("+ / -              quick accumulate at Sink"),
+        TuiLine::from("Enter              Source/Sink open · Note edit · Stepper picker · C settings"),
+        TuiLine::from("i                  inspect cell witnesses / stepper list (1..4 jump)"),
+        TuiLine::from("d y v              delete / yank / paste cell"),
         TuiLine::from("u Ctrl-r           undo / redo grid edits"),
         TuiLine::from("q                  exit (terminal restored; Esc closes overlays)"),
     ];
@@ -7680,12 +7809,25 @@ mod tests {
         app.exit_read();
         assert_eq!(app.cursor, sink);
 
-        // Browse and reject head.
+        // Browse and reject head via `x` on the downstream Sink (the
+        // grid delete key `d` must remain cell deletion).
         app.crawler_browse(&mut engine, crawler, 1).unwrap();
         assert_eq!(app.cache.get(&sink).unwrap().info.as_deref(), Some("C 2/2"));
         app.crawler_browse(&mut engine, crawler, -1).unwrap();
-        let dropped = app.crawler_reject(&mut engine, crawler).unwrap();
-        assert!(dropped.starts_with("dropped "));
+        let mut ui = GridUi::default();
+        app.handle_key(
+            &mut engine,
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        )
+        .unwrap();
+        assert!(
+            ui.message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("dropped ")),
+            "expected staged reject message, got {:?}",
+            ui.message
+        );
         assert_eq!(
             app.board.crawler_runtime.get(&crawler).unwrap().docs.len(),
             1
@@ -9256,19 +9398,19 @@ mod tests {
         app.view_h = 6;
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let focus_before = app.read_mention_focus;
-        app.handle_read_key(&mut engine, key(KeyCode::Char('n')))
+        app.handle_read_key(&mut engine, key(KeyCode::Char('w')))
             .unwrap();
         assert!(app.read_mention_focus.is_some());
         assert_ne!(app.read_mention_focus, focus_before);
         assert!(
             app.read.as_ref().unwrap().scroll_line > 0,
-            "n should auto-scroll to the mention in the long document"
+            "w should auto-scroll to the mention in the long document"
         );
         let first = app.read_mention_focus.unwrap();
-        app.handle_read_key(&mut engine, key(KeyCode::Char('n')))
+        app.handle_read_key(&mut engine, key(KeyCode::Char('w')))
             .unwrap();
         assert_ne!(app.read_mention_focus, Some(first));
-        app.handle_read_key(&mut engine, key(KeyCode::Char('N')))
+        app.handle_read_key(&mut engine, key(KeyCode::Char('W')))
             .unwrap();
         assert_eq!(app.read_mention_focus, Some(first));
 
@@ -9452,5 +9594,140 @@ mod tests {
                 .unwrap();
             assert_eq!(ui2.mode, GridMode::Normal);
         }
+    }
+
+    #[test]
+    fn note_cells_are_inert_editable_serializable_and_clipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let note_pos = Pos::new(0, 0);
+        let sink_pos = Pos::new(1, 0);
+        let source_pos = Pos::new(5, 0);
+        let mut board = Board::new("notes");
+        board.put(sink_pos, Cell::Sink);
+        board.put(source_pos, Cell::source("$0"));
+        let mut app = GridApp::new(board, baseline);
+        app.reset_eval_state(&mut engine, true).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut ui = GridUi::default();
+
+        // Notes are inert: no ports, no sink/frontier effect.
+        let note = Cell::Note("hello".to_string());
+        assert!(note.inputs().is_empty());
+        assert!(note.outputs().is_empty());
+        assert!(app.cache.get(&sink_pos).unwrap().top_bead.is_none());
+
+        app.cursor = note_pos;
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('#')))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Input);
+        assert!(ui.note_mode);
+        for ch in "hello world".chars() {
+            app.handle_key(&mut engine, &mut ui, key(KeyCode::Char(ch)))
+                .unwrap();
+        }
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Normal);
+        assert_eq!(
+            app.board.get(note_pos),
+            Some(&Cell::Note("hello world".to_string()))
+        );
+        assert!(app.cache.get(&sink_pos).unwrap().top_bead.is_none());
+
+        // Enter edits an existing note with the `# ` prompt pre-filled.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(ui.mode, GridMode::Input);
+        assert!(ui.note_mode);
+        assert_eq!(ui.input, "hello world");
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('!')))
+            .unwrap();
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Enter))
+            .unwrap();
+        assert_eq!(
+            app.board.get(note_pos),
+            Some(&Cell::Note("hello world!".to_string()))
+        );
+
+        // y/v and undo/redo move and restore note cells.
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('y')))
+            .unwrap();
+        app.cursor = Pos::new(2, 0);
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('v')))
+            .unwrap();
+        assert_eq!(
+            app.board.get(Pos::new(2, 0)),
+            Some(&Cell::Note("hello world!".to_string()))
+        );
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('u')))
+            .unwrap();
+        assert!(app.board.get(Pos::new(2, 0)).is_none());
+        app.handle_key(
+            &mut engine,
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        )
+        .unwrap();
+        assert_eq!(
+            app.board.get(Pos::new(2, 0)),
+            Some(&Cell::Note("hello world!".to_string()))
+        );
+
+        // d deletes note cells (and ordinary cells); undo restores.
+        app.cursor = note_pos;
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('d')))
+            .unwrap();
+        assert!(app.board.get(note_pos).is_none());
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('u')))
+            .unwrap();
+        assert_eq!(
+            app.board.get(note_pos),
+            Some(&Cell::Note("hello world!".to_string()))
+        );
+        app.cursor = source_pos;
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('d')))
+            .unwrap();
+        assert!(app.board.get(source_pos).is_none());
+        app.handle_key(&mut engine, &mut ui, key(KeyCode::Char('u')))
+            .unwrap();
+        assert!(app.board.get(source_pos).is_some());
+
+        // Board JSON round-trip keeps Note cells, while old boards without
+        // notes still load normally.
+        let mut saved = Board::new("notes-json");
+        saved.put(Pos::new(1, 0), Cell::Note("persisted note".to_string()));
+        save_board(tmp.path(), &saved).unwrap();
+        let loaded = load_board(tmp.path(), "notes-json").unwrap();
+        assert_eq!(
+            loaded.get(Pos::new(1, 0)),
+            Some(&Cell::Note("persisted note".to_string()))
+        );
+
+        // Right-collision clipping: `# <text>` stops before an occupied cell
+        // and replaces its final visible glyph with `…`.
+        let mut clip_board = Board::new("clip");
+        clip_board.put(Pos::new(0, 0), Cell::Note("abcdef".to_string()));
+        clip_board.put(Pos::new(4, 0), Cell::source("$0"));
+        let mut clip_app = GridApp::new(clip_board, SymbolStateExport {
+            symbols: Vec::new(),
+            poles: Vec::new(),
+        });
+        clip_app.camera = Pos::new(0, 0);
+        clip_app.cursor = Pos::new(0, 2);
+        let clip_ui = GridUi::default();
+        let backend = ratatui::backend::TestBackend::new(12, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_grid(frame, &clip_app, &clip_ui, &engine))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..5)
+            .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol().to_string()))
+            .collect();
+        assert_eq!(row, "# a…S");
     }
 }

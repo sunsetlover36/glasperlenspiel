@@ -6218,6 +6218,26 @@ impl GridApp {
         items
     }
 
+    fn board_references_identifier(&self, name: &str) -> bool {
+        self.board.cells.values().any(|cell| match cell {
+            Cell::Source { expr } => contains_identifier(expr, name),
+            Cell::Latch { seed, value, .. } => {
+                seed.as_deref()
+                    .map(|s| contains_identifier(s, name))
+                    .unwrap_or(false)
+                    || value
+                        .as_deref()
+                        .map(|s| contains_identifier(s, name))
+                        .unwrap_or(false)
+            }
+            Cell::Valve { target, .. } => target
+                .as_deref()
+                .map(|s| contains_identifier(s, name))
+                .unwrap_or(false),
+            _ => false,
+        })
+    }
+
     fn submit_input(&mut self, engine: &mut Engine, ui: &mut GridUi, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -6298,24 +6318,33 @@ impl GridApp {
             "help" => {
                 ui.mode = GridMode::Help;
             }
-            _ if looks_like_inline_statement(trimmed) => match engine.execute(trimmed) {
-                Ok(res) => {
-                    let lines = render_run_result_lines(engine, &res);
-                    if lines.len() > 1 {
-                        ui.result_lines = lines;
-                        ui.mode = GridMode::Result;
-                    } else {
-                        ui.message = Some(
-                            lines
-                                .into_iter()
-                                .next()
-                                .unwrap_or_else(|| "ok".to_string()),
-                        );
+            _ if looks_like_inline_statement(trimmed) => {
+                let let_name = let_binding_name(trimmed);
+                match engine.execute(trimmed) {
+                    Ok(res) => {
+                        let lines = render_run_result_lines(engine, &res);
+                        if lines.len() > 1 {
+                            ui.result_lines = lines;
+                            ui.mode = GridMode::Result;
+                        } else {
+                            ui.message = Some(
+                                lines
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_else(|| "ok".to_string()),
+                            );
+                        }
+                        let referenced = let_name
+                            .as_deref()
+                            .map(|name| self.board_references_identifier(name))
+                            .unwrap_or(true);
+                        if referenced {
+                            let _ = self.invalidate_all(engine);
+                        }
                     }
-                    let _ = self.invalidate_all(engine);
+                    Err(e) => ui.message = Some(format!("! {}", e)),
                 }
-                Err(e) => ui.message = Some(format!("! {}", e)),
-            },
+            }
             _ => {
                 let pos = self.cursor;
                 if matches!(self.board.get(pos), Some(Cell::Valve { .. })) {
@@ -7305,16 +7334,17 @@ fn draw_grid(
         width: area.width,
         height: 1,
     };
+    let input_prefix = if ui.latch_mode {
+        "R: ".to_string()
+    } else if ui.note_mode {
+        "# ".to_string()
+    } else if let Some(mode) = ui.accum_mode {
+        format!("{} ", mode.symbol())
+    } else {
+        ": ".to_string()
+    };
     let status_text = if ui.mode == GridMode::Input {
-        if ui.latch_mode {
-            format!("R: {}", ui.input)
-        } else if ui.note_mode {
-            format!("# {}", ui.input)
-        } else if let Some(mode) = ui.accum_mode {
-            format!("{} {}", mode.symbol(), ui.input)
-        } else {
-            format!(": {}", ui.input)
-        }
+        format!("{}{}", input_prefix, ui.input)
     } else if let Some(msg) = &ui.message {
         msg.clone()
     } else {
@@ -7329,6 +7359,14 @@ fn draw_grid(
         Paragraph::new(Span::styled(status_text, status_style)),
         status_area,
     );
+    if ui.mode == GridMode::Input && status_area.width > 0 {
+        let cx = status_area
+            .x
+            .saturating_add(input_prefix.chars().count() as u16)
+            .saturating_add(ui.input.chars().count() as u16)
+            .min(status_area.x + status_area.width.saturating_sub(1));
+        frame.set_cursor_position((cx, status_area.y));
+    }
     if ui.mode == GridMode::Input {
         if let Some(completion) = &ui.doc_completion {
             draw_doc_completion_strip(frame, area, completion);
@@ -7364,6 +7402,42 @@ fn draw_grid(
         GridMode::Help => draw_help(frame, area),
         _ => {}
     }
+}
+
+fn let_binding_name(trimmed: &str) -> Option<String> {
+    let t = trimmed.trim();
+    let rest = t.strip_prefix("let")?;
+    let first = rest.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn contains_identifier(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    for (idx, _) in text.match_indices(name) {
+        let before = text[..idx].chars().next_back();
+        let after = text[idx + name.len()..].chars().next();
+        if before.map(|c| !is_ident_char(c)).unwrap_or(true)
+            && after.map(|c| !is_ident_char(c)).unwrap_or(true)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_inline_statement(trimmed: &str) -> bool {
@@ -8009,6 +8083,18 @@ fn draw_crawler_config(frame: &mut Frame<'_>, area: Rect, settings: &CrawlerSett
         Paragraph::new(lines).wrap(Wrap { trim: false }),
         inner,
     );
+    if settings.editing && inner.width > 0 && inner.height > 1 {
+        let row = 1u16 + settings.selected as u16;
+        if row < inner.height {
+            // marker (2) + padded field name (10) + space + `[`
+            let prefix = 2 + 10 + 1 + 1;
+            let cx = inner
+                .x
+                .saturating_add((prefix + settings.input.chars().count()) as u16)
+                .min(inner.x + inner.width.saturating_sub(1));
+            frame.set_cursor_position((cx, inner.y + row));
+        }
+    }
 }
 
 fn draw_result_overlay(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
@@ -10807,5 +10893,55 @@ mod tests {
             "orbit trail should use 0-based step labels: {:?}",
             inspect.details
         );
+    }
+
+    #[test]
+    fn grid_let_unused_symbol_skips_recompute_but_referenced_symbol_recomputes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let used_src = Pos::new(0, 0);
+        let plain_src = Pos::new(4, 0);
+        let mut board = Board::new("let-skip");
+        board.put(used_src, Cell::source("solo"));
+        board.put(plain_src, Cell::source(r#"@"Doc 0""#));
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        assert!(app
+            .cache
+            .get(&plain_src)
+            .map(|e| e.error.is_none())
+            .unwrap_or(false));
+
+        // Poison a cached cell: an unreferenced `let` must not invalidate it.
+        app.cache.get_mut(&plain_src).unwrap().top_title = "SENTINEL".to_string();
+        let mut ui = GridUi::default();
+        app.submit_input(
+            &mut engine,
+            &mut ui,
+            r#"let unused_sym = @"Doc 1""#,
+        );
+        assert!(engine.symbol("unused_sym").is_some());
+        assert_eq!(
+            app.cache.get(&plain_src).unwrap().top_title,
+            "SENTINEL",
+            "unreferenced let must keep board cache untouched"
+        );
+        assert!(
+            app.cache
+                .get(&used_src)
+                .and_then(|e| e.error.as_deref())
+                .is_some(),
+            "unresolved board symbol must stay cached while unused let skips recompute"
+        );
+
+        // Redefining a symbol referenced by a Source cell must recompute.
+        app.submit_input(&mut engine, &mut ui, r#"let solo = @"Doc 0""#);
+        let ev = app.cache.get(&used_src).unwrap();
+        assert!(ev.error.is_none(), "referenced let should recompute: {:?}", ev.error);
+        assert!(ev.top_title.contains("Doc 0"), "got {:?}", ev.top_title);
     }
 }

@@ -1356,6 +1356,7 @@ pub struct CrawlerPreview {
     pub docs: Vec<StagedDoc>,
     pub index: usize,
     pub last_kept: Option<String>,
+    pub request_id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2297,7 +2298,7 @@ fn latch_sample_from_eval(
             let b = data.bead(id);
             return Some((
                 format!("${}", id),
-                b.doc_key.clone(),
+                format!("${}", id),
                 clean_title_ws(&b.title),
             ));
         }
@@ -2308,7 +2309,7 @@ fn latch_sample_from_eval(
                 let b = data.bead(lead);
                 return Some((
                     format!("${}", lead),
-                    dk.clone(),
+                    format!("${}", lead),
                     clean_title_ws(&b.title),
                 ));
             }
@@ -2351,6 +2352,26 @@ fn wrap_operand(eval: &CellEval) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EVAL_EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_eval_execution_count() {
+    EVAL_EXECUTIONS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn eval_execution_count() -> usize {
+    EVAL_EXECUTIONS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn record_eval_execution() {
+    EVAL_EXECUTIONS.with(|c| c.set(c.get() + 1));
+}
+
 fn expect_crystal<'a>(value: &'a Option<Value>, what: &str) -> Result<&'a Crystal, String> {
     let value = value
         .as_ref()
@@ -2366,12 +2387,12 @@ fn eval_cell_cached(
     board: &Board,
     pos: Pos,
     cache: &mut HashMap<Pos, CellEval>,
-    dirty: &HashSet<Pos>,
+    dirty: &mut HashSet<Pos>,
     stack: &mut Vec<Pos>,
     cycle_cells: &mut HashSet<Pos>,
 ) -> CellEval {
-    if !dirty.contains(&pos) {
-        if let Some(cached) = cache.get(&pos) {
+    if let Some(cached) = cache.get(&pos) {
+        if !dirty.contains(&pos) {
             return cached.clone();
         }
     }
@@ -2383,8 +2404,11 @@ fn eval_cell_cached(
         cycle_cells.insert(pos);
         let ce = CellEval::error("cycle");
         cache.insert(pos, ce.clone());
+        dirty.remove(&pos);
         return ce;
     }
+    #[cfg(test)]
+    record_eval_execution();
     let Some(cell) = board.cells.get(&pos).cloned() else {
         return CellEval::incomplete();
     };
@@ -2453,6 +2477,7 @@ fn eval_cell_cached(
         cycle_cells.insert(pos);
     }
     cache.insert(pos, ce.clone());
+    dirty.remove(&pos);
     ce
 }
 
@@ -2462,7 +2487,7 @@ fn child_for_driver(
     driver: Option<Pos>,
     what: &str,
     cache: &mut HashMap<Pos, CellEval>,
-    dirty: &HashSet<Pos>,
+    dirty: &mut HashSet<Pos>,
     stack: &mut Vec<Pos>,
     cycle_cells: &mut HashSet<Pos>,
 ) -> Result<Option<CellEval>, String> {
@@ -2498,7 +2523,7 @@ fn eval_operator(
     op: GridOp,
     orientation: u8,
     cache: &mut HashMap<Pos, CellEval>,
-    dirty: &HashSet<Pos>,
+    dirty: &mut HashSet<Pos>,
     stack: &mut Vec<Pos>,
     cycle_cells: &mut HashSet<Pos>,
 ) -> CellEval {
@@ -2621,8 +2646,9 @@ fn eval_operator(
             Value::Crystal(res)
         }
         GridOp::Horizon => {
-            let lv = left.value.as_ref().unwrap();
-            let rv = right.value.as_ref().unwrap();
+            let (Some(lv), Some(rv)) = (&left.value, &right.value) else {
+                return CellEval::incomplete();
+            };
             match algebra::shuffle_value_with_cache(data, lv, rv, law, None) {
                 Ok(v) => v,
                 Err(e) => return CellEval::error(e.to_string()),
@@ -2785,7 +2811,7 @@ fn eval_stepper(
     index: usize,
     orientation: u8,
     cache: &mut HashMap<Pos, CellEval>,
-    dirty: &HashSet<Pos>,
+    dirty: &mut HashSet<Pos>,
     stack: &mut Vec<Pos>,
     cycle_cells: &mut HashSet<Pos>,
 ) -> CellEval {
@@ -2960,7 +2986,7 @@ fn eval_valve(
     mode: ValveMode,
     target: &Option<String>,
     cache: &mut HashMap<Pos, CellEval>,
-    dirty: &HashSet<Pos>,
+    dirty: &mut HashSet<Pos>,
     stack: &mut Vec<Pos>,
     cycle_cells: &mut HashSet<Pos>,
 ) -> CellEval {
@@ -3245,7 +3271,7 @@ fn eval_sink(
     board: &Board,
     pos: Pos,
     cache: &mut HashMap<Pos, CellEval>,
-    dirty: &HashSet<Pos>,
+    dirty: &mut HashSet<Pos>,
     stack: &mut Vec<Pos>,
     cycle_cells: &mut HashSet<Pos>,
 ) -> CellEval {
@@ -3284,7 +3310,7 @@ fn eval_sink(
 pub fn evaluate_board(engine: &mut Engine, board: &Board) -> GridEvaluation {
     let mut cache: HashMap<Pos, CellEval> = HashMap::new();
     let mut cycle_cells: HashSet<Pos> = HashSet::new();
-    let dirty: HashSet<Pos> = board.cells.keys().copied().collect();
+    let mut dirty: HashSet<Pos> = board.cells.keys().copied().collect();
     let mut stack = Vec::new();
     for pos in board.cells.keys() {
         if !matches!(board.cells[pos], Cell::Wire) {
@@ -3293,7 +3319,7 @@ pub fn evaluate_board(engine: &mut Engine, board: &Board) -> GridEvaluation {
                 board,
                 *pos,
                 &mut cache,
-                &dirty,
+                &mut dirty,
                 &mut stack,
                 &mut cycle_cells,
             );
@@ -3777,7 +3803,9 @@ struct LatchResetWatch {
 
 enum CrawlerMsg {
     Fetched {
+        board_generation: u64,
         pos: Pos,
+        request_id: u64,
         result: std::result::Result<CrawlerFetchResult, String>,
     },
 }
@@ -3787,6 +3815,10 @@ enum EvalMsg {
         generation: u64,
         cache: HashMap<Pos, CellEval>,
         cycle_cells: HashSet<Pos>,
+    },
+    Failed {
+        generation: u64,
+        error: String,
     },
 }
 
@@ -3879,6 +3911,8 @@ struct GridApp {
     explain_client: Option<Arc<dyn ExplainClient>>,
     async_explain: bool,
     last_symbol: String,
+    board_generation: u64,
+    crawler_request_seq: u64,
     crawler_tx: mpsc::Sender<CrawlerMsg>,
     crawler_rx: mpsc::Receiver<CrawlerMsg>,
     async_eval: bool,
@@ -3887,6 +3921,8 @@ struct GridApp {
     eval_generation: u64,
     eval_inflight: HashSet<Pos>,
     pending_latch_watch: Option<LatchResetWatch>,
+    #[cfg(test)]
+    panic_next_eval: bool,
     request_exit: bool,
     view_w: u16,
     view_h: u16,
@@ -3933,6 +3969,8 @@ impl GridApp {
             explain_client: None,
             async_explain: false,
             last_symbol: "me".to_string(),
+            board_generation: 0,
+            crawler_request_seq: 0,
             crawler_tx,
             crawler_rx,
             async_eval: false,
@@ -3941,6 +3979,8 @@ impl GridApp {
             eval_generation: 0,
             eval_inflight: HashSet::new(),
             pending_latch_watch: None,
+            #[cfg(test)]
+            panic_next_eval: false,
             request_exit: false,
             view_w: 80,
             view_h: 20,
@@ -3969,7 +4009,7 @@ impl GridApp {
         engine: &Engine,
         board: Board,
         mut cache: HashMap<Pos, CellEval>,
-        dirty: HashSet<Pos>,
+        mut dirty: HashSet<Pos>,
         mut cycle_cells: HashSet<Pos>,
     ) -> crate::Result<()> {
         self.eval_generation = self.eval_generation.wrapping_add(1);
@@ -3981,27 +4021,56 @@ impl GridApp {
         let fork = engine.fork_for_eval()?;
         self.eval_inflight = dirty.clone();
         let tx = self.eval_tx.clone();
+        #[cfg(test)]
+        let force_panic = {
+            let flag = self.panic_next_eval;
+            self.panic_next_eval = false;
+            flag
+        };
+        #[cfg(not(test))]
+        let force_panic = false;
         std::thread::spawn(move || {
-            let mut engine = fork;
-            let mut stack = Vec::new();
-            for pos in board.cells.keys() {
-                if !matches!(board.cells[pos], Cell::Wire) {
-                    eval_cell_cached(
-                        &mut engine,
-                        &board,
-                        *pos,
-                        &mut cache,
-                        &dirty,
-                        &mut stack,
-                        &mut cycle_cells,
-                    );
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if force_panic {
+                    panic!("injected worker panic");
+                }
+                let mut engine = fork;
+                let mut stack = Vec::new();
+                for pos in board.cells.keys() {
+                    if !matches!(board.cells[pos], Cell::Wire) {
+                        eval_cell_cached(
+                            &mut engine,
+                            &board,
+                            *pos,
+                            &mut cache,
+                            &mut dirty,
+                            &mut stack,
+                            &mut cycle_cells,
+                        );
+                    }
+                }
+                (cache, cycle_cells)
+            }));
+            match outcome {
+                Ok((cache, cycle_cells)) => {
+                    let _ = tx.send(EvalMsg::Done {
+                        generation,
+                        cache,
+                        cycle_cells,
+                    });
+                }
+                Err(payload) => {
+                    let detail = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "worker panicked".to_string());
+                    let _ = tx.send(EvalMsg::Failed {
+                        generation,
+                        error: detail,
+                    });
                 }
             }
-            let _ = tx.send(EvalMsg::Done {
-                generation,
-                cache,
-                cycle_cells,
-            });
         });
         Ok(())
     }
@@ -4031,6 +4100,15 @@ impl GridApp {
                         }
                     }
                 }
+                EvalMsg::Failed { generation, error } => {
+                    if generation != self.eval_generation {
+                        continue;
+                    }
+                    self.eval_inflight.clear();
+                    self.pending_latch_watch = None;
+                    self.status_notice = Some(format!("! eval failed: {}", error));
+                    self.update_sinks();
+                }
             }
         }
     }
@@ -4044,7 +4122,7 @@ impl GridApp {
             self.sink_prev.clear();
             self.changed_sinks.clear();
         }
-        let dirty: HashSet<Pos> = self.board
+        let mut dirty: HashSet<Pos> = self.board
             .cells
             .keys()
             .copied()
@@ -4074,7 +4152,7 @@ impl GridApp {
                     &self.board,
                     *pos,
                     &mut self.cache,
-                    &dirty,
+                    &mut dirty,
                     &mut stack,
                     &mut cycle_tmp,
                 );
@@ -4197,7 +4275,7 @@ impl GridApp {
                     &self.board,
                     *pos,
                     &mut self.cache,
-                    &dirty_set,
+                    &mut dirty_set,
                     &mut stack,
                     &mut cycle_tmp,
                 );
@@ -4264,6 +4342,15 @@ impl GridApp {
         let old_rev = self.deps_rev.clone();
         self.push_undo(engine);
         edit(&mut self.board);
+        for &pos in changed {
+            let old_cell = old_board.cells.get(&pos);
+            let new_cell = self.board.cells.get(&pos);
+            let old_crawler = matches!(old_cell, Some(Cell::Crawler { .. }));
+            let new_crawler = matches!(new_cell, Some(Cell::Crawler { .. }));
+            if old_crawler != new_crawler || (old_crawler && old_cell != new_cell) {
+                self.board.crawler_runtime.remove(&pos);
+            }
+        }
         self.recompute_after(engine, changed, Some(&old_board), Some(&old_rev));
         Ok(())
     }
@@ -4456,6 +4543,10 @@ impl GridApp {
     }
 
     fn tick_all(&mut self, engine: &mut Engine) -> crate::Result<()> {
+        if self.async_eval && !self.eval_inflight.is_empty() {
+            self.status_notice = Some("evaluating… wait for tick".to_string());
+            return Ok(());
+        }
         let steppers: Vec<Pos> = self
             .board
             .cells
@@ -4691,7 +4782,24 @@ impl GridApp {
         }
         for msg in msgs {
             match msg {
-                CrawlerMsg::Fetched { pos, result } => {
+                CrawlerMsg::Fetched {
+                    board_generation,
+                    pos,
+                    request_id,
+                    result,
+                } => {
+                    if board_generation != self.board_generation {
+                        continue;
+                    }
+                    let current_request = self
+                        .board
+                        .crawler_runtime
+                        .get(&pos)
+                        .map(|rt| rt.request_id)
+                        .unwrap_or(0);
+                    if request_id == 0 || current_request != request_id {
+                        continue;
+                    }
                     self.apply_crawler_result(engine, pos, result);
                 }
             }
@@ -4817,11 +4925,15 @@ impl GridApp {
         let staging = cart_dir
             .join("staging")
             .join(format!("grid-{}-{}-{}", now_stamp(), pos.x, pos.y));
+        self.crawler_request_seq = self.crawler_request_seq.wrapping_add(1).max(1);
+        let request_id = self.crawler_request_seq;
+        let board_generation = self.board_generation;
         let entry = self.board.crawler_runtime.entry(pos).or_default();
         entry.status = CrawlerFetchStatus::Fetching;
         entry.staging_dir = Some(staging.clone());
         entry.docs.clear();
         entry.index = 0;
+        entry.request_id = request_id;
         self.status_notice = None;
         self.invalidate_all(engine)?;
         let tx = self.crawler_tx.clone();
@@ -4843,7 +4955,9 @@ impl GridApp {
                 )
             })();
             let _ = tx.send(CrawlerMsg::Fetched {
+                board_generation,
                 pos,
+                request_id,
                 result: result.map_err(|e| e.to_string()),
             });
         });
@@ -6238,6 +6352,36 @@ impl GridApp {
         })
     }
 
+    fn board_references_any_function(&self, engine: &Engine) -> bool {
+        let fn_names: Vec<String> = engine
+            .symbol_names()
+            .into_iter()
+            .filter(|name| {
+                matches!(
+                    engine.symbol(name).map(|s| &s.kind),
+                    Some(crate::engine::SymbolKind::Function { .. })
+                )
+            })
+            .collect();
+        if fn_names.is_empty() {
+            return false;
+        }
+        self.board.cells.values().any(|cell| {
+            let hits = |text: &str| fn_names.iter().any(|n| contains_identifier(text, n));
+            match cell {
+                Cell::Source { expr } => hits(expr),
+                Cell::Latch { seed, value, .. } => {
+                    seed.as_deref().map(hits).unwrap_or(false)
+                        || value.as_deref().map(hits).unwrap_or(false)
+                }
+                Cell::Valve { target, .. } => {
+                    target.as_deref().map(hits).unwrap_or(false)
+                }
+                _ => false,
+            }
+        })
+    }
+
     fn submit_input(&mut self, engine: &mut Engine, ui: &mut GridUi, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -6273,6 +6417,8 @@ impl GridApp {
                 match load_board(&dir, rest) {
                     Ok(board) => {
                         self.board = board;
+                        self.board_generation = self.board_generation.wrapping_add(1);
+                        self.board.crawler_runtime.clear();
                         self.undo_stack.clear();
                         self.redo_stack.clear();
                         self.active_stepper = None;
@@ -6320,6 +6466,10 @@ impl GridApp {
             }
             _ if looks_like_inline_statement(trimmed) => {
                 let let_name = let_binding_name(trimmed);
+                let let_existed = let_name
+                    .as_deref()
+                    .map(|name| engine.symbol(name).is_some())
+                    .unwrap_or(false);
                 match engine.execute(trimmed) {
                     Ok(res) => {
                         let lines = render_run_result_lines(engine, &res);
@@ -6336,7 +6486,10 @@ impl GridApp {
                         }
                         let referenced = let_name
                             .as_deref()
-                            .map(|name| self.board_references_identifier(name))
+                            .map(|name| {
+                                self.board_references_identifier(name)
+                                    || (let_existed && self.board_references_any_function(engine))
+                            })
                             .unwrap_or(true);
                         if referenced {
                             let _ = self.invalidate_all(engine);
@@ -10943,5 +11096,291 @@ mod tests {
         let ev = app.cache.get(&used_src).unwrap();
         assert!(ev.error.is_none(), "referenced let should recompute: {:?}", ev.error);
         assert!(ev.top_title.contains("Doc 0"), "got {:?}", ev.top_title);
+    }
+
+    #[test]
+    fn eval_cache_evaluates_each_cell_once_in_linear_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let mut board = Board::new("chain-once");
+        board.put(Pos::new(0, 0), Cell::source("$0"));
+        for x in 1..=3 {
+            board.put(Pos::new(x, 0), Cell::operator(GridOp::Probe));
+        }
+        board.put(Pos::new(4, 0), Cell::Sink);
+        reset_eval_execution_count();
+        let eval = evaluate_board(&mut engine, &board);
+        assert_eq!(eval.cells.len(), 5);
+        assert_eq!(
+            eval_execution_count(),
+            5,
+            "each cell in a 5-cell chain must be evaluated exactly once"
+        );
+    }
+
+    #[test]
+    fn horizon_with_empty_crawler_is_incomplete_without_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 1);
+        let mut engine = Engine::open(&dir).unwrap();
+        let mut board = Board::new("empty-horizon");
+        let crawler = Pos::new(0, 0);
+        let right = Pos::new(1, -1);
+        let op = Pos::new(1, 0);
+        let sink = Pos::new(2, 0);
+        board.put(crawler, Cell::crawler());
+        board.put(right, Cell::source(r#"@"Doc 0""#));
+        board.put(op, Cell::operator(GridOp::Horizon));
+        board.put(sink, Cell::Sink);
+        let eval = evaluate_board(&mut engine, &board);
+        let op_ev = eval.cells.get(&op).unwrap();
+        assert!(op_ev.error.is_none(), "empty horizon input must be quiet: {:?}", op_ev.error);
+        assert!(op_ev.value.is_none());
+        let sink_ev = eval.cells.get(&sink).unwrap();
+        assert!(sink_ev.error.is_none());
+    }
+
+    #[test]
+    fn worker_panic_guard_clears_inflight_and_future_eval_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 1);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let src = Pos::new(0, 0);
+        let mut board = Board::new("worker-panic");
+        board.put(src, Cell::source("$0"));
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = true;
+        app.async_explain = false;
+        app.panic_next_eval = true;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !app.eval_inflight.is_empty() && std::time::Instant::now() < deadline {
+            app.poll_eval_messages();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll_eval_messages();
+        assert!(app.eval_inflight.is_empty(), "failed worker must clear inflight");
+        assert!(
+            app.status_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("injected worker panic"),
+            "worker panic must surface in status: {:?}",
+            app.status_notice
+        );
+        // Subsequent synchronous recompute still works cleanly.
+        app.async_eval = false;
+        app.reset_eval_state(&mut engine, false).unwrap();
+        let ev = app.cache.get(&src).unwrap();
+        assert!(ev.error.is_none(), "future eval must recover: {:?}", ev.error);
+        assert!(ev.top_title.contains("Doc 0"), "got {:?}", ev.top_title);
+    }
+
+    #[test]
+    fn latch_bead_identity_distinguishes_same_doc_beads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("multi_bead");
+        let dim = ingest::LOCAL_DIM;
+        let mut items = Vec::new();
+        for (i, axis) in [0usize, 1].into_iter().enumerate() {
+            let mut v = vec![0.0f32; dim];
+            v[axis % dim] = 1.0;
+            items.push(NewBead {
+                doc_key: "same".to_string(),
+                title: "Same".to_string(),
+                section: "Lead".to_string(),
+                year: Some(2020),
+                source_url: format!("test://same/{}", i),
+                snippet: format!("snippet {}", i),
+                full_text: format!("same doc bead {} full text", i),
+                model: format!("local-hash-{}", dim),
+                vector: v,
+            });
+        }
+        Cartridge::create(&dir, &items, &[]).unwrap();
+        let mut engine = Engine::open(&dir).unwrap();
+        let ev0 = eval_source(&mut engine, "$0");
+        let ev1 = eval_source(&mut engine, "$1");
+        let (_, key0, title0) = latch_sample_from_eval(&engine, &ev0).unwrap();
+        let (_, key1, title1) = latch_sample_from_eval(&engine, &ev1).unwrap();
+        assert_eq!(key0, "$0");
+        assert_eq!(key1, "$1");
+        let mut rt = LatchRuntime::default();
+        rt.reset(Some((key0, title0)));
+        rt.observe(key1, title1);
+        assert_eq!(rt.period, None, "$0 -> $1 must not look like a period-1 fixed point");
+        assert_ne!(rt.orbit_history[0], rt.orbit_history[1]);
+    }
+
+    #[test]
+    fn global_tick_is_ignored_while_async_eval_inflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let stepper = Pos::new(1, 0);
+        let mut board = Board::new("tick-guard");
+        board.put(Pos::new(0, 0), Cell::source("$0"));
+        board.put(stepper, Cell::stepper(StepperMode::Witnesses));
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = true;
+        app.async_explain = false;
+        app.eval_inflight.insert(stepper);
+        let before = match app.board.get(stepper) {
+            Some(Cell::Stepper { index, .. }) => *index,
+            _ => unreachable!(),
+        };
+        app.tick_all(&mut engine).unwrap();
+        let after = match app.board.get(stepper) {
+            Some(Cell::Stepper { index, .. }) => *index,
+            _ => unreachable!(),
+        };
+        assert_eq!(before, after, "tick must not advance stepper while eval is in flight");
+        assert!(!app.eval_inflight.is_empty());
+        assert!(
+            app.status_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("wait for tick"),
+            "got {:?}",
+            app.status_notice
+        );
+    }
+
+    #[test]
+    fn transitive_function_dependency_recomputes_on_let_redefinition() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 2);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        engine.execute("let xyz = $0").unwrap();
+        engine.execute("let dynabc() = xyz").unwrap();
+        let src = Pos::new(0, 0);
+        let mut board = Board::new("transitive-let");
+        board.put(src, Cell::source("dynabc()"));
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.reset_eval_state(&mut engine, true).unwrap();
+        assert!(app.cache.get(&src).unwrap().error.is_none());
+        app.cache.get_mut(&src).unwrap().top_title = "SENTINEL".to_string();
+        let mut ui = GridUi::default();
+        app.submit_input(&mut engine, &mut ui, "let xyz = $1");
+        let ev = app.cache.get(&src).unwrap();
+        assert_ne!(ev.top_title, "SENTINEL", "redefining transitive dependency must recompute");
+        assert!(ev.error.is_none(), "got {:?}", ev.error);
+        assert!(ev.top_title.contains("Doc 1"), "got {:?}", ev.top_title);
+    }
+
+    #[test]
+    fn stale_crawler_messages_are_ignored_per_board_and_cell_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tiny_cartridge(tmp.path(), 1);
+        let mut engine = Engine::open(&dir).unwrap();
+        let baseline = engine.persistent_symbol_state().unwrap();
+        engine.begin_sandbox_in_place().unwrap();
+        let c1 = Pos::new(0, 0);
+        let c2 = Pos::new(1, 0);
+        let mut board = Board::new("crawler-gen");
+        board.put(c1, Cell::crawler());
+        board.put(c2, Cell::crawler());
+        let mut app = GridApp::new(board, baseline);
+        app.async_eval = false;
+        app.async_explain = false;
+        app.board.crawler_runtime.insert(
+            c1,
+            CrawlerPreview {
+                status: CrawlerFetchStatus::Fetching,
+                request_id: 11,
+                ..CrawlerPreview::default()
+            },
+        );
+        app.board.crawler_runtime.insert(
+            c2,
+            CrawlerPreview {
+                status: CrawlerFetchStatus::Fetching,
+                request_id: 22,
+                ..CrawlerPreview::default()
+            },
+        );
+        let make_doc = |name: &str| StagedDoc {
+            doc_key: name.to_string(),
+            title: name.to_string(),
+            year: None,
+            source_url: format!("https://example.com/{}", name),
+            rows: vec![],
+        };
+        let make_result = |doc: StagedDoc| CrawlerFetchResult {
+            staging_dir: tmp.path().join("staging"),
+            docs: vec![doc],
+            kept_docs: 1,
+            kept_chunks: 1,
+        };
+
+        // Wrong board generation: ignored.
+        app.crawler_tx
+            .send(CrawlerMsg::Fetched {
+                board_generation: app.board_generation.wrapping_add(1),
+                pos: c1,
+                request_id: 11,
+                result: Ok(make_result(make_doc("stale_gen"))),
+            })
+            .unwrap();
+        app.poll_crawler_messages(&mut engine);
+        assert!(app.board.crawler_runtime.get(&c1).unwrap().docs.is_empty());
+
+        // Matching independent second crawler still receives its result.
+        app.crawler_tx
+            .send(CrawlerMsg::Fetched {
+                board_generation: app.board_generation,
+                pos: c2,
+                request_id: 22,
+                result: Ok(make_result(make_doc("good"))),
+            })
+            .unwrap();
+        app.poll_crawler_messages(&mut engine);
+        assert_eq!(app.board.crawler_runtime.get(&c2).unwrap().docs.len(), 1);
+        assert_eq!(app.board.crawler_runtime.get(&c2).unwrap().docs[0].title, "good");
+        assert!(app.board.crawler_runtime.get(&c1).unwrap().docs.is_empty());
+
+        // Replacing c1's request id invalidates only c1's old in-flight message.
+        app.board.crawler_runtime.get_mut(&c1).unwrap().request_id = 12;
+        app.crawler_tx
+            .send(CrawlerMsg::Fetched {
+                board_generation: app.board_generation,
+                pos: c1,
+                request_id: 11,
+                result: Ok(make_result(make_doc("stale_req"))),
+            })
+            .unwrap();
+        app.poll_crawler_messages(&mut engine);
+        assert!(app.board.crawler_runtime.get(&c1).unwrap().docs.is_empty());
+        assert_eq!(app.board.crawler_runtime.get(&c2).unwrap().docs.len(), 1);
+
+        // Deleting c1 removes its runtime; the independent c2 survives.
+        app.cursor = c1;
+        app.delete_cursor(&mut engine).unwrap();
+        app.crawler_tx
+            .send(CrawlerMsg::Fetched {
+                board_generation: app.board_generation,
+                pos: c1,
+                request_id: 12,
+                result: Ok(make_result(make_doc("deleted"))),
+            })
+            .unwrap();
+        app.poll_crawler_messages(&mut engine);
+        assert!(app.board.crawler_runtime.get(&c1).is_none());
+        assert_eq!(app.board.crawler_runtime.get(&c2).unwrap().docs.len(), 1);
+
+        // Loading another board bumps the board generation.
+        save_board(&dir, &app.board).unwrap();
+        let mut ui = GridUi::default();
+        let before_gen = app.board_generation;
+        app.submit_input(&mut engine, &mut ui, "load crawler-gen");
+        assert_eq!(app.board_generation, before_gen.wrapping_add(1));
     }
 }

@@ -628,6 +628,11 @@ pub fn frontier_to_crystal(
             continue;
         }
         let b = data.bead(hit.bead_id);
+        core.pos.push(WeightedVec {
+            vec: data.raw_vector(hit.bead_id).into_owned(),
+            weight: 1.0,
+            doc_key: Some(hit.doc_key.clone()),
+        });
         witnesses.push(ScoredBead {
             bead_id: hit.bead_id,
             doc_key: hit.doc_key.clone(),

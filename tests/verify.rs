@@ -9715,3 +9715,258 @@ fn cli_repl_plain_and_non_tty_fallback_use_line_repl() {
         );
     }
 }
+
+fn witness_score_for_doc(c: &Crystal, doc_key: &str) -> Option<f32> {
+    c.witnesses
+        .iter()
+        .find(|w| w.doc_key == doc_key)
+        .map(|w| w.score)
+}
+
+#[test]
+fn append_beads_is_crash_safe_and_open_recovers_uncommitted_vector_tail() {
+    let (_tmp, dir) = build_general();
+    let cart = Cartridge::open(&dir).unwrap();
+    let n = cart.data.len();
+    let dim = cart.data.dim;
+    let vec_path = dir.join("vectors.f16");
+    let orig_bytes = std::fs::metadata(&vec_path).unwrap().len();
+    let appended = NewBead {
+        doc_key: "append_fail".to_string(),
+        title: "Append Fail".to_string(),
+        section: "Lead".to_string(),
+        year: Some(2026),
+        source_url: "test://append_fail".to_string(),
+        snippet: "append fail".to_string(),
+        full_text: "append fail full text".to_string(),
+        model: "test".to_string(),
+        vector: unit(4),
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&vec_path).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&vec_path, perms).unwrap();
+    }
+    let err = cart.append_beads(&[appended.clone()], &[]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&vec_path).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&vec_path, perms).unwrap();
+        assert!(err.is_err(), "read-only vectors.f16 must reject append");
+    }
+    drop(err);
+    assert_eq!(std::fs::metadata(&vec_path).unwrap().len(), orig_bytes);
+    let fresh = Cartridge::open(&dir).unwrap();
+    assert_eq!(fresh.data.len(), n, "failed append must not add SQLite rows");
+
+    // Simulate a crash after vectors were flushed but before SQLite commit:
+    // extra trailing f16 data must be truncated on open, keeping cartridge valid.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&vec_path)
+            .unwrap();
+        f.write_all(&vec![0u8; dim * 2 * 2]).unwrap();
+        f.sync_data().unwrap();
+    }
+    let recovered = Cartridge::open(&dir).unwrap();
+    assert_eq!(recovered.data.len(), n);
+    assert_eq!(
+        std::fs::metadata(&vec_path).unwrap().len(),
+        orig_bytes,
+        "open must trim uncommitted vector tail"
+    );
+    recovered.append_beads(&[appended], &[]).unwrap();
+    let reloaded = recovered.reload().unwrap();
+    assert_eq!(reloaded.data.len(), n + 1);
+    assert_eq!(
+        reloaded.bead_full_text(n).unwrap(),
+        "append fail full text"
+    );
+}
+
+#[test]
+fn snapshot_accumulation_updates_scoring_while_unmodified_sum_is_unchanged() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    let direct = eval_crystal(&mut engine, "@\"Alpha One\" + @\"Beta One\"");
+    assert!(!direct.witnesses.is_empty());
+    engine
+        .execute("let X = @\"Alpha One\" + @\"Beta One\"")
+        .unwrap();
+    let unmodified = eval_crystal(&mut engine, "X");
+    let direct_ids: Vec<(usize, u32)> = direct
+        .witnesses
+        .iter()
+        .map(|w| (w.bead_id, w.score.to_bits()))
+        .collect();
+    let unmodified_ids: Vec<(usize, u32)> = unmodified
+        .witnesses
+        .iter()
+        .map(|w| (w.bead_id, w.score.to_bits()))
+        .collect();
+    assert_eq!(
+        unmodified_ids, direct_ids,
+        "unmodified snapshot A+B must keep identical scoring"
+    );
+
+    engine.execute("X += @\"Gamma One\"").unwrap();
+    let with_c = eval_crystal(&mut engine, "X");
+    let old_c = witness_score_for_doc(&unmodified, "gamma_1").unwrap_or(0.0);
+    let new_c = witness_score_for_doc(&with_c, "gamma_1").unwrap_or(0.0);
+    assert!(
+        new_c > old_c + 1e-4,
+        "X += Doc C must visibly increase Doc C score: {} -> {}",
+        old_c,
+        new_c
+    );
+    assert!(
+        with_c.core.sum_operands.len() == 2
+            && with_c.core.sum_operands[0].sum_operands.len() == 2,
+        "snapshot accumulation must preserve the original balanced tree"
+    );
+
+    engine.execute("X -= @\"Alpha One\"").unwrap();
+    let with_minus = eval_crystal(&mut engine, "X");
+    let old_a = witness_score_for_doc(&with_c, "alpha_1").unwrap_or(0.0);
+    let new_a = witness_score_for_doc(&with_minus, "alpha_1").unwrap_or(0.0);
+    assert!(
+        new_a < old_a - 1e-4,
+        "X -= Doc A must visibly reduce Doc A score: {} -> {}",
+        old_a,
+        new_a
+    );
+}
+
+#[test]
+fn copying_snapshot_symbol_includes_post_snapshot_poles() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+
+    engine
+        .execute("let part = @\"Alpha One\" + @\"Beta One\"")
+        .unwrap();
+    engine.execute("part += @\"Gamma One\"").unwrap();
+    engine.execute("let copyx").unwrap();
+    engine.execute("copyx += part").unwrap();
+    let c_bead = engine.data().doc_bead_ids("gamma_1")[0];
+    let copy_poles = engine.poles_for("copyx");
+    assert!(
+        copy_poles.iter().any(|p| p.bead_id == c_bead),
+        "copyx must inherit poles accumulated after snapshot creation: {:?}",
+        copy_poles
+    );
+    let evaluated = eval_crystal(&mut engine, "copyx");
+    assert!(
+        witness_score_for_doc(&evaluated, "gamma_1").unwrap_or(0.0) > 0.0,
+        "accumulated Gamma One must contribute to copied snapshot evaluation"
+    );
+}
+
+#[test]
+fn let_snapshot_from_sharp_frontier_keeps_frontier_ranking_and_provenance() {
+    let (_tmp, dir) = build_frontier_fixture();
+    let mut engine = Engine::open(&dir).unwrap();
+    let expr = "?(@\"Pole A\" + @\"Pole B\" + @\"Pole C\")";
+    let direct = eval_crystal(&mut engine, expr);
+    assert!(!direct.witnesses.is_empty());
+    let direct_ranking: Vec<(String, usize, u32)> = direct
+        .witnesses
+        .iter()
+        .map(|w| (w.doc_key.clone(), w.bead_id, w.score.to_bits()))
+        .collect();
+    assert!(
+        direct.witnesses.iter().any(|w| !w.provenance.is_empty()),
+        "direct Sharp Frontier witnesses must keep provenance"
+    );
+    let lens = frontier::crystal_from_docs(
+        engine.data(),
+        &[("pole_a", 1.0), ("pole_b", 1.0), ("pole_c", 1.0)],
+    )
+    .unwrap();
+    let report = frontier::sharp_frontier(engine.data(), &lens, 4);
+    assert_eq!(direct.witnesses[0].doc_key, report.hits[0].doc_key);
+    assert!(!direct.core.pos.is_empty(), "Sharp Frontier crystal must populate core.pos");
+
+    engine.execute(&format!("let X = {}", expr)).unwrap();
+    let snap = eval_crystal(&mut engine, "X");
+    assert!(!snap.witnesses.is_empty(), "let X = ?A must not be empty");
+    assert_eq!(snap.witnesses[0].doc_key, direct.witnesses[0].doc_key);
+    assert_eq!(
+        snap.core
+            .pos
+            .iter()
+            .filter_map(|w| w.doc_key.clone())
+            .collect::<Vec<_>>(),
+        direct
+            .core
+            .pos
+            .iter()
+            .filter_map(|w| w.doc_key.clone())
+            .collect::<Vec<_>>()
+    );
+    let _ = direct_ranking;
+}
+
+#[test]
+fn disjoint_year_intersections_return_empty_not_all_years() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let sum = eval_crystal(
+        &mut engine,
+        "(alpha_1 @ 1900) + (beta_1 @ 1910)",
+    );
+    assert_eq!(sum.core.year, Some((1910, 1900)));
+    assert!(sum.witnesses.is_empty(), "disjoint + must match zero documents: {:?}", sum.witnesses);
+
+    let harm = eval_crystal(
+        &mut engine,
+        "(alpha_1 @ 1900) & (beta_1 @ 1910)",
+    );
+    assert!(harm.witnesses.is_empty(), "disjoint & must match zero documents: {:?}", harm.witnesses);
+
+    let br = eval_crystal(
+        &mut engine,
+        "bridge(alpha_1 @ 1900, beta_1 @ 1910)",
+    );
+    assert!(br.witnesses.is_empty(), "disjoint bridge must match zero documents: {:?}", br.witnesses);
+}
+
+#[test]
+fn bridge_year_filter_is_symmetric() {
+    let (_tmp, dir) = build_general();
+    let mut engine = Engine::open(&dir).unwrap();
+    let ab = eval_crystal(
+        &mut engine,
+        "bridge(alpha_1 @ 1900..1950, beta_1 @ 1910..1911)",
+    );
+    let ba = eval_crystal(
+        &mut engine,
+        "bridge(beta_1 @ 1910..1911, alpha_1 @ 1900..1950)",
+    );
+    assert_eq!(ab.core.year, Some((1910, 1911)));
+    assert_eq!(ab.core.year, ba.core.year);
+    let ab_rows: Vec<(String, usize, u32)> = ab
+        .witnesses
+        .iter()
+        .map(|w| (w.doc_key.clone(), w.bead_id, w.score.to_bits()))
+        .collect();
+    let ba_rows: Vec<(String, usize, u32)> = ba
+        .witnesses
+        .iter()
+        .map(|w| (w.doc_key.clone(), w.bead_id, w.score.to_bits()))
+        .collect();
+    assert_eq!(ab_rows, ba_rows, "bridge year filtering must be symmetric");
+    assert!(
+        ab.witnesses.iter().all(|w| w.year == Some(1910) || w.year == Some(1911) || w.year.is_none()),
+        "bridge witnesses must respect intersected year range: {:?}",
+        ab.witnesses
+    );
+}

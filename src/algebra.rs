@@ -397,13 +397,9 @@ pub fn crystal_doc_keys(c: &Crystal) -> BTreeSet<String> {
 fn intersect_year(a: Option<(i32, i32)>, b: Option<(i32, i32)>) -> Option<(i32, i32)> {
     match (a, b) {
         (Some((a0, a1)), Some((b0, b1))) => {
-            let lo = a0.max(b0);
-            let hi = a1.min(b1);
-            if lo <= hi {
-                Some((lo, hi))
-            } else {
-                None
-            }
+            // Keep an explicit unsatisfiable interval (`lo > hi`) instead of
+            // collapsing it to None, which would mean "unfiltered".
+            Some((a0.max(b0), a1.min(b1)))
         }
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
@@ -3112,6 +3108,7 @@ pub fn bridge(
             exclude.insert(d.clone());
         }
     }
+    let year = intersect_year(a.core.year, b.core.year);
     let mut scores = vec![0.0f32; n];
     let prep_a = if mode == LawMode::Glas {
         Some(PreparedCenteredCore::new(&a.core, &data.corpus_mean))
@@ -3131,7 +3128,7 @@ pub fn bridge(
         if is_unreferenced_note_any(bead, &[&a.core, &b.core]) {
             continue;
         }
-        if let Some((lo, hi)) = a.core.year.or(b.core.year) {
+        if let Some((lo, hi)) = year {
             match bead.year {
                 Some(y) if y >= lo && y <= hi => {}
                 _ => continue,
@@ -3146,7 +3143,7 @@ pub fn bridge(
     }
     let mut core = CrystalCore::default();
     core.excluded_docs = exclude;
-    core.year = a.core.year.or(b.core.year);
+    core.year = year;
     core.neg.extend(a.core.neg.iter().cloned());
     core.neg.extend(b.core.neg.iter().cloned());
     core.guard.extend(a.core.guard.iter().cloned());

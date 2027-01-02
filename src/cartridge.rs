@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -722,7 +722,7 @@ impl Cartridge {
                     e
                 ))
             })?;
-            let actual = file
+            let mut actual = file
                 .metadata()
                 .map_err(|e| {
                     GlasError::msg(format!(
@@ -732,13 +732,24 @@ impl Cartridge {
                     ))
                 })?
                 .len() as usize;
-            if actual != n * dim * 2 {
+            let expected = n * dim * 2;
+            if actual > expected {
+                // A crash between vector persistence and SQLite commit can
+                // leave an uncommitted trailing vector tail. The SQLite rows
+                // are authoritative, so trim the tail and recover cleanly.
+                if let Ok(rw) = OpenOptions::new().write(true).open(&vec_path) {
+                    if rw.set_len(expected as u64).is_ok() {
+                        let _ = rw.sync_data();
+                    }
+                }
+                // Even if a read-only cartridge cannot be truncated, read only
+                // the committed prefix so the cartridge remains reloadable.
+                actual = expected;
+            }
+            if actual != expected {
                 return Err(GlasError::msg(format!(
                     "vectors.f16 has {} bytes, expected {} ({} beads × {} dims × 2)",
-                    actual,
-                    n * dim * 2,
-                    n,
-                    dim
+                    actual, expected, n, dim
                 )));
             }
             let mmap = if actual > 0 {
@@ -941,7 +952,63 @@ impl Cartridge {
             .conn
             .lock()
             .map_err(|_| GlasError::msg("cartridge connection lock poisoned"))?;
-        {
+        let vec_path = self.dir.join("vectors.f16");
+        let expected_bytes = base * dim * 2;
+        let existing_len = match fs::metadata(&vec_path) {
+            Ok(meta) => meta.len() as usize,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && base == 0 => 0,
+            Err(e) => {
+                return Err(GlasError::msg(format!(
+                    "failed to read {}: {}",
+                    vec_path.display(),
+                    e
+                )))
+            }
+        };
+        if existing_len != expected_bytes {
+            return Err(GlasError::msg(format!(
+                "vectors.f16 has {} bytes, expected {} before append ({} beads × {} dims × 2)",
+                existing_len, expected_bytes, base, dim
+            )));
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&vec_path)
+            .map_err(|e| {
+                GlasError::msg(format!(
+                    "failed to open {} for append: {}",
+                    vec_path.display(),
+                    e
+                ))
+            })?;
+        let orig_len = existing_len;
+        let mut payload = Vec::with_capacity(n * dim * 2);
+        for item in items {
+            let v = normalize(&item.vector);
+            for x in &v {
+                payload.extend_from_slice(&f16::from_f32(*x).to_le_bytes());
+            }
+        }
+        // Persist vectors first; if anything fails, trim back to the last
+        // committed vector prefix so meta.sqlite and vectors.f16 never diverge.
+        let append_result = (|| -> std::io::Result<()> {
+            file.seek(SeekFrom::End(0))?;
+            file.write_all(&payload)?;
+            file.flush()?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(e) = append_result {
+            let _ = file.set_len(orig_len as u64);
+            let _ = file.sync_data();
+            return Err(GlasError::msg(format!(
+                "failed to persist vectors.f16: {}",
+                e
+            )));
+        }
+        let tx_result = (|| -> Result<()> {
             let tx = conn.unchecked_transaction()?;
             let mut stmt = tx.prepare(
                 "INSERT INTO beads(id, doc_key, title, section, year, source_url, snippet, full_text, model, dim)
@@ -969,44 +1036,17 @@ impl Cartridge {
             }
             drop(lstmt);
             tx.commit()?;
-        }
-        drop(conn);
-
-        // Append normalized f16 little-endian vectors without truncating or
-        // rewriting the existing file (old read-only mappings stay valid).
-        let vec_path = self.dir.join("vectors.f16");
-        let expected_bytes = base * dim * 2;
-        let existing_len = match fs::metadata(&vec_path) {
-            Ok(meta) => meta.len() as usize,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && base == 0 => 0,
-            Err(e) => {
-                return Err(GlasError::msg(format!(
-                    "failed to read {}: {}",
-                    vec_path.display(),
-                    e
-                )))
-            }
-        };
-        if existing_len != expected_bytes {
+            Ok(())
+        })();
+        if let Err(e) = tx_result {
+            let _ = file.set_len(orig_len as u64);
+            let _ = file.sync_data();
             return Err(GlasError::msg(format!(
-                "vectors.f16 has {} bytes, expected {} before append ({} beads × {} dims × 2)",
-                existing_len, expected_bytes, base, dim
+                "failed to commit bead metadata after vector append: {}",
+                e
             )));
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&vec_path)?;
-        let mut buf = Vec::with_capacity(dim * 2);
-        for item in items {
-            let v = normalize(&item.vector);
-            buf.clear();
-            for x in &v {
-                buf.extend_from_slice(&f16::from_f32(*x).to_le_bytes());
-            }
-            file.write_all(&buf)?;
-        }
-        file.flush()?;
+        drop(conn);
         let _ = n;
         Ok(())
     }

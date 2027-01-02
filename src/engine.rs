@@ -3378,6 +3378,15 @@ impl Engine {
                         push(id, -sign, &src.name, base_w)?;
                     }
                 }
+                if let Some(rows) = self.poles.get(&src.name) {
+                    for p in rows {
+                        if p.bead_id >= data.len() {
+                            continue;
+                        }
+                        let eff = sign * p.polarity;
+                        push(p.bead_id, eff, &src.name, p.weight)?;
+                    }
+                }
             }
             SymbolKind::Function { .. } => {
                 return Err(GlasError::msg(format!(
@@ -6033,6 +6042,17 @@ fn lens_stub_crystal(core: CrystalCore) -> Crystal {
     }
 }
 
+fn add_neg_poles_to_core_leaves(core: &mut CrystalCore, negs: &[WeightedVec]) {
+    if core.sum_operands.is_empty() {
+        core.neg.extend(negs.iter().cloned());
+    } else {
+        for op in &mut core.sum_operands {
+            add_neg_poles_to_core_leaves(op, negs);
+        }
+        core.neg.extend(negs.iter().cloned());
+    }
+}
+
 fn build_symbol_core(
     data: &CartridgeData,
     poles: &HashMap<String, Vec<PoleRow>>,
@@ -6040,10 +6060,8 @@ fn build_symbol_core(
 ) -> Option<CrystalCore> {
     match &sym.kind {
         SymbolKind::PolesOnly | SymbolKind::Snapshot(_) => {
-            let mut core = match &sym.kind {
-                SymbolKind::Snapshot(c) => c.clone(),
-                _ => CrystalCore::default(),
-            };
+            let mut pos_poles = Vec::new();
+            let mut neg_poles = Vec::new();
             if let Some(ps) = poles.get(&sym.name) {
                 for p in ps {
                     if p.bead_id < data.len() {
@@ -6054,14 +6072,49 @@ fn build_symbol_core(
                             doc_key: Some(b.doc_key.clone()),
                         };
                         if p.polarity > 0 {
-                            core.pos.push(w);
+                            pos_poles.push(w);
                         } else {
-                            core.neg.push(w);
+                            neg_poles.push(w);
                         }
                     }
                 }
             }
-            Some(core)
+            match &sym.kind {
+                SymbolKind::Snapshot(c) if !c.sum_operands.is_empty() => {
+                    if pos_poles.is_empty() && neg_poles.is_empty() {
+                        return Some(c.clone());
+                    }
+                    // Preserve the original balanced-addition tree for
+                    // unmodified snapshots, and fold accumulated poles on top.
+                    let mut base_snapshot = c.clone();
+                    if !neg_poles.is_empty() {
+                        add_neg_poles_to_core_leaves(&mut base_snapshot, &neg_poles);
+                    }
+                    let mut core = base_snapshot.clone();
+                    if pos_poles.is_empty() {
+                        return Some(core);
+                    }
+                    let mut pole_core = CrystalCore::default();
+                    pole_core.pos = pos_poles.clone();
+                    pole_core.neg = neg_poles.clone();
+                    core.pos.extend(pos_poles);
+                    core.sum_operands = vec![base_snapshot, pole_core];
+                    Some(core)
+                }
+                SymbolKind::Snapshot(c) => {
+                    let mut core = c.clone();
+                    core.pos.extend(pos_poles);
+                    core.neg.extend(neg_poles);
+                    Some(core)
+                }
+                SymbolKind::PolesOnly => {
+                    let mut core = CrystalCore::default();
+                    core.pos = pos_poles;
+                    core.neg = neg_poles;
+                    Some(core)
+                }
+                SymbolKind::Function { .. } => None,
+            }
         }
         SymbolKind::Function { .. } => None,
     }
